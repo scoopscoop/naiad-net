@@ -64,16 +64,12 @@ fn sidecar_router_via_settings(sidecar_path: &std::path::Path) -> Router {
         ptr_key: String::new(),
         // Absolute path — resolve_beside_db passes it through unchanged.
         state_db: sidecar_path.to_str().unwrap().to_string(),
+        extra_sidecars: Vec::new(),
     };
-    // db_path is only used to resolve a relative state_db; since state_db is
-    // absolute above, any placeholder value is fine here.
-    let domains = DomainConfig::from_settings(
-        HashDomain::Blake3,
-        &bridge,
-        std::path::Path::new("dummy.db"),
-        1,
-    )
-    .expect("from_settings must succeed for a valid seeded sidecar");
+    // db_path is used only as the resolve_beside_db anchor; it need not exist.
+    let db_path = sidecar_path.parent().unwrap().join("repo.db");
+    let domains = DomainConfig::from_settings(HashDomain::Blake3, &bridge, &db_path, 1)
+        .expect("from_settings must succeed for a valid seeded sidecar");
     let store = Arc::new(Mutex::new(RepoStore::open_in_memory().unwrap()));
     app_domains_budget(store, None, 1, None, None, domains, usize::MAX, false)
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))))
@@ -82,7 +78,7 @@ fn sidecar_router_via_settings(sidecar_path: &std::path::Path) -> Router {
 /// Build a dual-domain sidecar router via struct literal — for the 413 budget
 /// test which needs to inject a raw budget that `from_settings` cannot control.
 fn sidecar_router_with_budget(sidecar_path: &std::path::Path, budget: usize) -> Router {
-    let backend = SidecarBackend::open(sidecar_path, 1).unwrap();
+    let backend = SidecarBackend::open(sidecar_path, 1, &[]).unwrap();
     let domains = DomainConfig {
         native: HashDomain::Blake3,
         added_sha256: Some(Arc::new(backend) as Arc<dyn Sha256Backend>),
@@ -291,4 +287,90 @@ async fn sidecar_budget_exceeded_returns_413() {
         body_str.contains("prefix_bits"),
         "413 body must contain remedy hint: {body_str}"
     );
+}
+
+// ── extra-sidecar union E2E (#264 R3) ─────────────────────────────────────────
+
+/// Headline acceptance case: a hash present ONLY in an extra attribution sidecar
+/// resolves over `/repo/buckets` with `origin == "fuzzysearch"`.
+///
+/// Covers: `BridgeConfig.extra_sidecars` → `from_settings` → `SidecarBackend::open`
+/// with extras → `bucket` union → HTTP response origin field.
+#[tokio::test]
+async fn extra_sidecar_only_hash_resolves_with_fuzzysearch_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    // Seed the PTR sidecar (it does NOT contain the dump-only sha).
+    let sc_path = seeded_sidecar(dir.path());
+
+    // Build an attribution sidecar carrying a dump-only hash.
+    let dump_sha = "dd".repeat(32);
+    let extra_path = dir.path().join("fuzzysearch.db");
+    {
+        let sc = Sidecar::open_or_create_attribution(&extra_path, "fuzzysearch").unwrap();
+        let mut cache = std::collections::HashMap::new();
+        let hash: [u8; 32] = <[u8; 32]>::try_from(hex::decode(&dump_sha).unwrap()).unwrap();
+        let id = sc.intern_tag(&mut cache, "furaffinity id:999").unwrap();
+        sc.merge_tag_ids(&hash, &[id]).unwrap();
+        sc.recompute_bridge_counts().unwrap();
+    }
+
+    let db_path = sc_path.parent().unwrap().join("repo.db");
+    let bridge = BridgeConfig {
+        enabled: true,
+        mode: BridgeMode::Sidecar,
+        snapshot_dir: None,
+        snapshot_service_id: None,
+        max_query_bits: 256,
+        min_query_bits: 8,
+        ptr_url: String::new(),
+        ptr_key: String::new(),
+        state_db: sc_path.to_str().unwrap().to_string(),
+        extra_sidecars: vec![extra_path.to_str().unwrap().to_string()],
+    };
+    let domains = DomainConfig::from_settings(HashDomain::Blake3, &bridge, &db_path, 1)
+        .expect("from_settings must succeed with extra sidecar");
+    let store = Arc::new(Mutex::new(RepoStore::open_in_memory().unwrap()));
+    let router = app_domains_budget(store, None, 1, None, None, domains, usize::MAX, false)
+        .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))));
+
+    // Drive /repo/buckets at 256-bit precision for the dump-only hash.
+    let req_body = serde_json::json!({
+        "version": PROTOCOL_VERSION,
+        "prefix_bits": 256,
+        "buckets": [dump_sha],
+        "domain": "sha256",
+    });
+    let resp = router
+        .oneshot(
+            Request::post("/repo/buckets")
+                .header("content-type", "application/json")
+                .body(Body::from(req_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "bucket query for dump-only hash must succeed"
+    );
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let snap: Snapshot = serde_json::from_slice(&body).unwrap();
+    let tags = snap
+        .tags
+        .get(&dump_sha)
+        .expect("dump-only hash must appear in bucket response");
+    assert!(
+        !tags.is_empty(),
+        "dump-only hash must have at least one tag"
+    );
+    for ot in tags {
+        assert_eq!(
+            ot.origin.as_deref(),
+            Some("fuzzysearch"),
+            "dump-only tags must carry origin=fuzzysearch; got {ot:?}"
+        );
+    }
 }

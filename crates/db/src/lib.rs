@@ -30,6 +30,16 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// `Some` for value-tags (e.g. `"rating:5"`) and `None` for plain tags.
 pub type TaggedEntries<'a> = &'a [(Hash, Vec<(Tag, Option<String>)>)];
 
+/// One tagger-session proposal: `(tag, vetoed, applied)`.
+pub type SessionProposal = (String, bool, bool);
+
+/// One tagger-session cursor row: `(file_hash, plugin_id, outcome, error_msg)`.
+pub type SessionCursorRow = (String, String, String, Option<String>);
+
+/// One rehydrated tagger-session pair row:
+/// `(file_hash, plugin_id, outcome, error_msg, proposals)`.
+pub type SessionPairRow = (String, String, String, Option<String>, Vec<SessionProposal>);
+
 /// Embedded, ordered schema migrations. Append new `M::up(...)` entries; never
 /// edit a released one.
 static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
@@ -94,6 +104,8 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
         M::up(include_str!(
             "../migrations/0037_service_store_generation.sql"
         )),
+        M::up(include_str!("../migrations/0038_plugin_settings.sql")),
+        M::up(include_str!("../migrations/0039_tag_sessions.sql")),
     ])
 });
 
@@ -379,6 +391,16 @@ pub struct SharedService {
     pub id: i64,
     pub name: String,
     pub url: String,
+}
+
+/// A detached shared service: unsubscribed (URL cleared) but keeping every tag
+/// it contributed — the non-purge removal path. `kept_mappings` is the number
+/// of mapping rows it still contributes to reads (#240).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetachedService {
+    pub id: i64,
+    pub name: String,
+    pub kept_mappings: u64,
 }
 
 /// Which relation table an edge came from. The read-side counterpart to
@@ -800,6 +822,19 @@ pub struct TagDetail {
     /// pulled mapping's `origin_id → origins.name`. `None` = manual/local. Purely
     /// display metadata — asserted, not proven; never read by trust logic.
     pub origin: Option<String>,
+}
+
+/// One literal stored mapping row for a file: the tag, the display name of the
+/// service storing it, and the row status. The raw provenance view reads these;
+/// unlike [`TagDetail`] there is no relation resolution and no status/service
+/// filtering — a tag stored by N services yields N rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawMappingRow {
+    pub tag: Tag,
+    /// Display name of the service holding this mapping (local or shared).
+    pub service: String,
+    /// Literal mapping status, e.g. `current` or `deleted`.
+    pub status: String,
 }
 
 /// One related tag with its count. Count semantics depend on the section (see
@@ -2033,6 +2068,51 @@ impl Db {
     ///
     /// # Errors
     /// Returns an error if the query fails.
+    /// Detached shared services (unsubscribed, tags kept — see
+    /// [`Db::detach_service`]), with the number of mapping rows each still
+    /// contributes. These are invisible to [`Db::list_shared_services`] by
+    /// design; this listing is what lets the UI surface them for purge or
+    /// re-attach (#240) instead of leaving orphaned tags unaddressable.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn list_detached_shared_services(&self) -> Result<Vec<DetachedService>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.name,
+                    (SELECT COUNT(*) FROM mappings m WHERE m.service_id = s.id)
+             FROM services s
+             WHERE s.scope = 'shared' AND s.url IS NULL
+             ORDER BY s.id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(DetachedService {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    kept_mappings: r.get::<_, i64>(2)? as u64,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The id of the detached shared service named `name`, if one exists.
+    /// Counterpart to [`Db::shared_service_by_name`], which sees only
+    /// subscribed (attached) services.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn detached_service_by_name(&self, name: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM services WHERE scope = 'shared' AND url IS NULL AND name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn shared_service_by_name(&self, name: &str) -> Result<Option<SharedService>> {
         let svc = self
             .conn
@@ -3386,16 +3466,24 @@ impl Db {
     ///
     /// # Errors
     /// Returns an error if a statement fails.
-    pub fn drop_service(&self, service_id: i64) -> Result<()> {
-        self.conn.execute(
+    /// Drop a service and every row it owns (mappings, siblings, parents, pull
+    /// state, the service row). Returns the number of mappings deleted.
+    ///
+    /// A purge on a large repo deletes hundreds of thousands of rows in one
+    /// statement, which can take seconds; it logs start/done (target `sync`)
+    /// so the operation is never silent — see CLAUDE.md "Progress & logging".
+    pub fn drop_service(&self, service_id: i64) -> Result<u64> {
+        let started = Instant::now();
+        tracing::info!(target: "sync", service_id, "purge: dropping service and its rows");
+        let mappings = self.conn.execute(
             "DELETE FROM mappings WHERE service_id = ?1",
             params![service_id],
         )?;
-        self.conn.execute(
+        let siblings = self.conn.execute(
             "DELETE FROM tag_siblings WHERE service_id = ?1",
             params![service_id],
         )?;
-        self.conn.execute(
+        let parents = self.conn.execute(
             "DELETE FROM tag_parents WHERE service_id = ?1",
             params![service_id],
         )?;
@@ -3405,7 +3493,16 @@ impl Db {
         )?;
         self.conn
             .execute("DELETE FROM services WHERE id = ?1", params![service_id])?;
-        Ok(())
+        tracing::info!(
+            target: "sync",
+            service_id,
+            mappings,
+            siblings,
+            parents,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "purge: service dropped"
+        );
+        Ok(mappings as u64)
     }
 
     /// Attach `tag_id` to `file_id` within `service_id`. Idempotent: re-adding an
@@ -3423,18 +3520,48 @@ impl Db {
         Ok(())
     }
 
-    /// Remove the mapping of `tag_id` to `file_id` within `service_id`. A no-op if
-    /// it does not exist. (Local removal deletes the row; networked services will
-    /// track deletions via `status` in a later spec.)
+    /// Like [`Db::add_mapping`] but stamps `origin_id` on the INSERT path only.
+    ///
+    /// `origin_id` is set in the INSERT columns and is therefore recorded when
+    /// the mapping is first written.  The `ON CONFLICT DO NOTHING` clause means
+    /// an existing row is left unchanged — `origin_id` is **never** updated.
+    /// This is the no-index guard from ADR 0034/#151: `origin_id` must not
+    /// appear in any index, trigger column list, or `ON CONFLICT DO UPDATE SET`.
+    ///
+    /// Returns the number of rows inserted (`1`, or `0` when the mapping
+    /// already existed and the conflict clause skipped it).
     ///
     /// # Errors
     /// Returns an error if the statement fails.
-    pub fn remove_mapping(&self, file_id: i64, tag_id: i64, service_id: i64) -> Result<()> {
-        self.conn.execute(
+    pub fn add_mapping_with_origin(
+        &self,
+        file_id: i64,
+        tag_id: i64,
+        service_id: i64,
+        origin_id: Option<i64>,
+    ) -> Result<u64> {
+        let n = self.conn.execute(
+            "INSERT INTO mappings (file_id, tag_id, service_id, status, created_at, origin_id)
+             VALUES (?1, ?2, ?3, 'current', ?4, ?5)
+             ON CONFLICT(file_id, tag_id, service_id) DO NOTHING",
+            params![file_id, tag_id, service_id, unix_now(), origin_id],
+        )?;
+        Ok(n as u64)
+    }
+
+    /// Remove the mapping of `tag_id` to `file_id` within `service_id`, returning
+    /// the number of rows deleted (`0` if it did not exist). (Local removal
+    /// deletes the row; networked services will track deletions via `status` in
+    /// a later spec.)
+    ///
+    /// # Errors
+    /// Returns an error if the statement fails.
+    pub fn remove_mapping(&self, file_id: i64, tag_id: i64, service_id: i64) -> Result<u64> {
+        let n = self.conn.execute(
             "DELETE FROM mappings WHERE file_id = ?1 AND tag_id = ?2 AND service_id = ?3",
             params![file_id, tag_id, service_id],
         )?;
-        Ok(())
+        Ok(n as u64)
     }
 
     /// All tags mapped to `file_id` (across services, any status), ordered by
@@ -3454,6 +3581,35 @@ impl Db {
         )?;
         let rows = stmt
             .query_map(params![file_id], row_to_tag)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// [`Db::tags_of`] with provenance: one row per literal stored mapping,
+    /// carrying the display name of the service that stores it and the row
+    /// status. Same raw contract — no relation resolution, no status or service
+    /// filtering — ordered by namespace, subtag, then service name so rows for
+    /// the same tag are adjacent.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn tags_of_with_provenance(&self, file_id: i64) -> Result<Vec<RawMappingRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.namespace, t.subtag, s.name, m.status
+             FROM mappings m
+             JOIN tags t ON t.id = m.tag_id
+             JOIN services s ON s.id = m.service_id
+             WHERE m.file_id = ?1
+             ORDER BY t.namespace, t.subtag, s.name",
+        )?;
+        let rows = stmt
+            .query_map(params![file_id], |row| {
+                Ok(RawMappingRow {
+                    tag: row_to_tag(row)?,
+                    service: row.get(2)?,
+                    status: row.get(3)?,
+                })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -5004,6 +5160,21 @@ impl Db {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Set a service's origin, only if it is currently NULL.
+    ///
+    /// Lets callers heal service rows created before origin attribution
+    /// existed without clobbering an origin that was set deliberately.
+    ///
+    /// # Errors
+    /// Returns an error if the statement fails.
+    pub fn set_service_origin_if_null(&self, service_id: i64, origin: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE services SET origin = ?2 WHERE id = ?1 AND origin IS NULL",
+            params![service_id, origin],
+        )?;
+        Ok(())
+    }
+
     /// How many files in the library have no SHA-256 interop hash, regardless
     /// of whether they are currently present on disk.
     ///
@@ -5181,7 +5352,7 @@ impl Db {
     ///
     /// # Errors
     /// Returns an error if any statement fails (the transaction is rolled back).
-    pub fn apply_hydrus_mappings(&self, service_id: i64, items: &[(i64, Tag)]) -> Result<u64> {
+    pub fn apply_mappings_batch(&self, service_id: i64, items: &[(i64, Tag)]) -> Result<u64> {
         let started = Instant::now();
         let tx = self.conn.unchecked_transaction()?;
         let now = unix_now();
@@ -5195,10 +5366,10 @@ impl Db {
                 params![file_id, tag_id, service_id, now],
             )?;
             applied += n as u64;
-            tracing::trace!(target: "hydrus", file_id, %tag, "apply hydrus mapping row");
+            tracing::trace!(target: "db", file_id, %tag, "apply mapping row");
         }
         tx.commit()?;
-        tracing::debug!(target: "hydrus", target_service = service_id, applied, submitted = items.len() as u64, elapsed_ms = started.elapsed().as_millis() as u64, "applied hydrus mapping batch");
+        tracing::debug!(target: "db", target_service = service_id, applied, submitted = items.len() as u64, elapsed_ms = started.elapsed().as_millis() as u64, "applied mapping batch");
         Ok(applied)
     }
 
@@ -5469,19 +5640,60 @@ impl Db {
     /// # Errors
     /// Returns an error if any statement fails.
     pub fn resolve_staged_mappings(&self, service_id: i64, domain: &str) -> Result<u64> {
+        self.resolve_staged_mappings_with_origin(service_id, domain, None)
+    }
+
+    /// Like [`Db::resolve_staged_mappings`] but stamps `origin_id` on the
+    /// INSERT path only (never on the `ON CONFLICT DO UPDATE` path).
+    ///
+    /// Used by the external-plugin bulk-import path so that `mappings.origin_id`
+    /// is set immediately for consume-side origin filters (`system:origin=…`)
+    /// without violating the no-index guard (ADR 0034/#151): `origin_id` is
+    /// absent from the conflict-update expression.
+    ///
+    /// When `origin_id` is `None` this degenerates to the standard
+    /// [`Db::resolve_staged_mappings`] behaviour.
+    ///
+    /// # Errors
+    /// Returns an error if any statement fails.
+    pub fn resolve_staged_mappings_with_origin(
+        &self,
+        service_id: i64,
+        domain: &str,
+        origin_id: Option<i64>,
+    ) -> Result<u64> {
         let started = Instant::now();
         let bit = domain_bit(domain);
-        self.conn.execute(
-            "INSERT INTO mappings (file_id, tag_id, service_id, status, created_at, domains)
-             SELECT f.id, s.tag_id, s.service_id, 'current', s.created_at, ?2
-             FROM staged_mappings s
-             JOIN files f ON f.sha256 = s.sha256
-             WHERE s.service_id = ?1 AND s.status = 'current'
-             ON CONFLICT(file_id, tag_id, service_id) DO UPDATE SET
-                 status = 'current',
-                 domains = domains | ?2",
-            params![service_id, bit],
-        )?;
+        // When origin_id is Some, add it to the INSERT column list but keep it
+        // absent from the DO UPDATE expression — origin_id rides the INSERT only.
+        match origin_id {
+            None => {
+                self.conn.execute(
+                    "INSERT INTO mappings (file_id, tag_id, service_id, status, created_at, domains)
+                     SELECT f.id, s.tag_id, s.service_id, 'current', s.created_at, ?2
+                     FROM staged_mappings s
+                     JOIN files f ON f.sha256 = s.sha256
+                     WHERE s.service_id = ?1 AND s.status = 'current'
+                     ON CONFLICT(file_id, tag_id, service_id) DO UPDATE SET
+                         status = 'current',
+                         domains = domains | ?2",
+                    params![service_id, bit],
+                )?;
+            }
+            Some(oid) => {
+                self.conn.execute(
+                    "INSERT INTO mappings (file_id, tag_id, service_id, status, created_at, domains, origin_id)
+                     SELECT f.id, s.tag_id, s.service_id, 'current', s.created_at, ?2, ?3
+                     FROM staged_mappings s
+                     JOIN files f ON f.sha256 = s.sha256
+                     WHERE s.service_id = ?1 AND s.status = 'current'
+                     ON CONFLICT(file_id, tag_id, service_id) DO UPDATE SET
+                         status = 'current',
+                         domains = domains | ?2",
+                    params![service_id, bit, oid],
+                )?;
+            }
+        };
         // Retract this domain's claim on staged deletes, then reap rows whose
         // mask reached 0 — mirroring merge_mapping_delta's delete path so a row
         // both domains supply survives a sha256 retraction with its blake3 bit.
@@ -5854,6 +6066,775 @@ impl Db {
         }
         Ok(())
     }
+
+    // ── plugin_settings (M4) ─────────────────────────────────────────────────
+
+    /// Retrieve one non-secret plugin setting value.
+    ///
+    /// Returns `Ok(None)` when the key has no configured value (caller should
+    /// fall back to the manifest default).
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn get_plugin_setting(&self, plugin_id: &str, key: &str) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT value FROM plugin_settings WHERE plugin_id = ?1 AND key = ?2",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![plugin_id, key])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Store or update one non-secret plugin setting value.
+    ///
+    /// This is a raw upsert: type/range/enum validation against the manifest
+    /// schema is the caller's responsibility (the daemon runs `validate_value`
+    /// before calling this).
+    ///
+    /// # Errors
+    /// Returns an error if the insert fails.
+    pub fn set_plugin_setting(&self, plugin_id: &str, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO plugin_settings (plugin_id, key, value) VALUES (?1, ?2, ?3)
+             ON CONFLICT(plugin_id, key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![plugin_id, key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Delete a stored plugin setting value, reverting the key to its manifest
+    /// default. A no-op if the key was not set.
+    ///
+    /// # Errors
+    /// Returns an error if the delete fails.
+    pub fn delete_plugin_setting(&self, plugin_id: &str, key: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM plugin_settings WHERE plugin_id = ?1 AND key = ?2",
+            rusqlite::params![plugin_id, key],
+        )?;
+        Ok(())
+    }
+
+    /// List all stored non-secret settings for a plugin as `(key, value)` pairs.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn list_plugin_settings(&self, plugin_id: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT key, value FROM plugin_settings WHERE plugin_id = ?1 ORDER BY key",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![plugin_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Delete ALL stored settings for a plugin (e.g. on manifest reload).
+    ///
+    /// # Errors
+    /// Returns an error if the delete fails.
+    pub fn delete_all_plugin_settings(&self, plugin_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM plugin_settings WHERE plugin_id = ?1",
+            rusqlite::params![plugin_id],
+        )?;
+        Ok(())
+    }
+
+    // ── tag_sessions (spec 2026-08-25-tag-session-resilience, M1) ────────────
+
+    /// Insert a new durable tag-curation session.
+    ///
+    /// `file_hashes` and `plugin_ids` are stored as JSON arrays. `label`
+    /// defaults to `"tag: N files"` when `None`. Returns the new session id.
+    ///
+    /// # Errors
+    /// Returns an error if the insert fails.
+    pub fn create_session(
+        &self,
+        file_hashes: &[String],
+        plugin_ids: &[String],
+        label: Option<&str>,
+    ) -> Result<i64> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let hashes_json =
+            serde_json::to_string(file_hashes).map_err(|e| Error::Invalid(e.to_string()))?;
+        let plugins_json =
+            serde_json::to_string(plugin_ids).map_err(|e| Error::Invalid(e.to_string()))?;
+        let default_label;
+        let label = match label {
+            Some(l) => l,
+            None => {
+                default_label = format!("tag: {} files", file_hashes.len());
+                &default_label
+            }
+        };
+        self.conn.execute(
+            "INSERT INTO tag_sessions (file_hashes, plugin_ids, status, label, created_at, updated_at)
+             VALUES (?1, ?2, 'active', ?3, ?4, ?4)",
+            rusqlite::params![hashes_json, plugins_json, label, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// List unfinished sessions (`status IN ('active','stalled')`), newest first.
+    ///
+    /// Returns lightweight summary rows; proposals are not loaded.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn list_unfinished_sessions(&self) -> Result<Vec<TagSessionRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, file_hashes, plugin_ids, status, label, created_at, updated_at, held_by
+             FROM tag_sessions
+             WHERE status IN ('active', 'stalled')
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(TagSessionRow {
+                    id: r.get(0)?,
+                    file_hashes_json: r.get(1)?,
+                    plugin_ids_json: r.get(2)?,
+                    status: r.get(3)?,
+                    label: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                    held_by: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Load a single session row by id.
+    ///
+    /// Returns `Ok(None)` when not found.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn get_session(&self, session_id: i64) -> Result<Option<TagSessionRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, file_hashes, plugin_ids, status, label, created_at, updated_at, held_by
+             FROM tag_sessions WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![session_id])?;
+        match rows.next()? {
+            Some(r) => Ok(Some(TagSessionRow {
+                id: r.get(0)?,
+                file_hashes_json: r.get(1)?,
+                plugin_ids_json: r.get(2)?,
+                status: r.get(3)?,
+                label: r.get(4)?,
+                created_at: r.get(5)?,
+                updated_at: r.get(6)?,
+                held_by: r.get(7)?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// Load just the persisted file-hash list for a session, parsed from the
+    /// stored JSON. Returns `Ok(None)` when the session does not exist.
+    ///
+    /// Durable sessions persist their full file list at create time, so the
+    /// stream/reconnect request can omit the (up to ~6MB at 90k files) hash
+    /// array and have the daemon load it here instead of re-uploading it on
+    /// every run start and backoff reconnect (spec §9.8).
+    ///
+    /// # Errors
+    /// Returns an error if the query fails or the stored JSON is malformed.
+    pub fn session_file_hashes(&self, session_id: i64) -> Result<Option<Vec<String>>> {
+        match self.get_session(session_id)? {
+            Some(row) => {
+                let hashes: Vec<String> = serde_json::from_str(&row.file_hashes_json)
+                    .map_err(|e| Error::Invalid(e.to_string()))?;
+                Ok(Some(hashes))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Delete a session and its proposals + cursor (ON DELETE CASCADE handles
+    /// child rows). Applied mappings are **not** removed.
+    ///
+    /// # Errors
+    /// Returns an error if the delete fails.
+    pub fn delete_session(&self, session_id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM tag_sessions WHERE id = ?1",
+            rusqlite::params![session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Set the `status` column of a session and bump `updated_at`.
+    ///
+    /// # Errors
+    /// Returns an error if the update fails.
+    pub fn set_session_status(&self, session_id: i64, status: &str) -> Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.conn.execute(
+            "UPDATE tag_sessions SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            rusqlite::params![status, now, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Add `plugin_id` to the session's `plugin_ids` JSON array, deduplicating.
+    /// If the plugin is already present this is a no-op. Bumps `updated_at`.
+    ///
+    /// Used by the stream handler's durable-setup block so that a session
+    /// created with `plugin_ids=[]` (UI creates before the plugin is known)
+    /// is updated when the first stream request arrives.
+    ///
+    /// # Errors
+    /// Returns an error if the read or update fails.
+    pub fn add_session_plugin(&self, session_id: i64, plugin_id: &str) -> Result<()> {
+        let row = self.get_session(session_id)?;
+        let Some(sess) = row else { return Ok(()) };
+        let mut ids: Vec<String> = serde_json::from_str(&sess.plugin_ids_json).unwrap_or_default();
+        if !ids.iter().any(|p| p == plugin_id) {
+            ids.push(plugin_id.to_string());
+            let new_json =
+                serde_json::to_string(&ids).map_err(|e| Error::Invalid(e.to_string()))?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            self.conn.execute(
+                "UPDATE tag_sessions SET plugin_ids = ?1, updated_at = ?2 WHERE id = ?3",
+                rusqlite::params![new_json, now, session_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Bump `updated_at` on a session without changing its status. Used by the
+    /// curation sync handler to keep the resume-list timestamp fresh.
+    ///
+    /// # Errors
+    /// Returns an error if the update fails.
+    pub fn touch_session(&self, session_id: i64) -> Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.conn.execute(
+            "UPDATE tag_sessions SET updated_at = ?1 WHERE id = ?2",
+            rusqlite::params![now, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Insert a proposal row, or do nothing on conflict (preserves existing
+    /// `vetoed`/`applied` on re-stream — spec §6.2 pitfall).
+    ///
+    /// # Errors
+    /// Returns an error if the insert fails.
+    pub fn upsert_proposal(
+        &self,
+        session_id: i64,
+        file_hash: &str,
+        plugin_id: &str,
+        tag: &str,
+    ) -> Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.conn.execute(
+            "INSERT INTO tag_session_proposals
+                 (session_id, file_hash, plugin_id, tag, vetoed, applied, created_at)
+             VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)
+             ON CONFLICT(session_id, file_hash, plugin_id, tag) DO NOTHING",
+            rusqlite::params![session_id, file_hash, plugin_id, tag, now],
+        )?;
+        Ok(())
+    }
+
+    /// Write or update the terminal outcome for a `(file, plugin)` pair (the
+    /// stream cursor). Overwrites any prior outcome for the same triple.
+    ///
+    /// # Errors
+    /// Returns an error if the upsert fails.
+    pub fn mark_stream_pair(
+        &self,
+        session_id: i64,
+        file_hash: &str,
+        plugin_id: &str,
+        outcome: &str,
+        error_msg: Option<&str>,
+    ) -> Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.conn.execute(
+            "INSERT INTO tag_session_stream_state
+                 (session_id, file_hash, plugin_id, outcome, error_msg, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(session_id, file_hash, plugin_id)
+             DO UPDATE SET outcome = excluded.outcome,
+                           error_msg = excluded.error_msg,
+                           updated_at = excluded.updated_at",
+            rusqlite::params![session_id, file_hash, plugin_id, outcome, error_msg, now],
+        )?;
+        Ok(())
+    }
+
+    /// Return all `(file_hash, plugin_id, outcome, error_msg)` cursor rows for a
+    /// session and plugin — the "done pairs" the resume-skip logic reads.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn stream_pairs_done(
+        &self,
+        session_id: i64,
+        plugin_id: &str,
+    ) -> Result<Vec<SessionCursorRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT file_hash, plugin_id, outcome, error_msg
+             FROM tag_session_stream_state
+             WHERE session_id = ?1 AND plugin_id = ?2",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![session_id, plugin_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Load the resume-skip map for `(session, plugin)`: `file_hash → tags` for
+    /// every cursor pair whose outcome is `'done'` (a no-result 'done' pair maps
+    /// to an empty vec, so it is still skipped on resume). 'error' pairs are
+    /// intentionally excluded — they are re-streamed live.
+    ///
+    /// Runs exactly two set-based queries regardless of session size, replacing
+    /// the resume path's former N+1 loop (`stream_pairs_done` then one
+    /// `file_proposals` per done file — up to ~90k round-trips under a single
+    /// DB-lock hold on a large-session reconnect, which froze unrelated UI
+    /// queries every time the stream reconnected).
+    ///
+    /// # Errors
+    /// Returns an error if the queries fail.
+    pub fn stream_done_proposals(
+        &self,
+        session_id: i64,
+        plugin_id: &str,
+    ) -> Result<std::collections::HashMap<String, Vec<String>>> {
+        // 1) Seed the map with every 'done' file_hash (incl. no-result pairs
+        //    that have no proposal rows) so those are skipped on resume too.
+        let mut done_stmt = self.conn.prepare_cached(
+            "SELECT file_hash FROM tag_session_stream_state
+             WHERE session_id = ?1 AND plugin_id = ?2 AND outcome = 'done'",
+        )?;
+        let mut map: std::collections::HashMap<String, Vec<String>> = done_stmt
+            .query_map(rusqlite::params![session_id, plugin_id], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|h| (h, Vec::new()))
+            .collect();
+
+        // 2) Append tags for those files in ONE set-based query, grouped in
+        //    memory. ORDER BY tag matches `file_proposals`' lexicographic order.
+        //    Proposals whose file_hash is not a 'done' pair (e.g. an 'error'
+        //    pair) are ignored — the map already omits their key.
+        let mut prop_stmt = self.conn.prepare_cached(
+            "SELECT file_hash, tag FROM tag_session_proposals
+             WHERE session_id = ?1 AND plugin_id = ?2
+             ORDER BY tag",
+        )?;
+        let prop_rows = prop_stmt.query_map(rusqlite::params![session_id, plugin_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in prop_rows {
+            let (file_hash, tag) = row?;
+            if let Some(tags) = map.get_mut(&file_hash) {
+                tags.push(tag);
+            }
+        }
+        Ok(map)
+    }
+
+    /// Update the `vetoed` flag on **all** proposal rows matching
+    /// `(session_id, file_hash, tag)`, regardless of which plugin proposed the
+    /// tag. This is intentional: the UI deduplicates tags to one chip per
+    /// (file, tag), so a veto or un-veto must propagate to every plugin that
+    /// also proposed the same tag — otherwise a vetoed tag can still apply
+    /// through a second plugin's accepted row (spec §7.3).
+    ///
+    /// Returns `Ok(())` even if no rows match (idempotent).
+    ///
+    /// # Errors
+    /// Returns an error if the update fails.
+    pub fn set_veto(
+        &self,
+        session_id: i64,
+        file_hash: &str,
+        _plugin_id: &str,
+        tag: &str,
+        vetoed: bool,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tag_session_proposals SET vetoed = ?1
+             WHERE session_id = ?2 AND file_hash = ?3 AND tag = ?4",
+            rusqlite::params![vetoed as i64, session_id, file_hash, tag],
+        )?;
+        Ok(())
+    }
+
+    /// Flip `applied = 1` on a proposal row (called after a successful apply).
+    ///
+    /// # Errors
+    /// Returns an error if the update fails.
+    pub fn mark_applied(
+        &self,
+        session_id: i64,
+        file_hash: &str,
+        plugin_id: &str,
+        tag: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tag_session_proposals SET applied = 1
+             WHERE session_id = ?1 AND file_hash = ?2 AND plugin_id = ?3 AND tag = ?4",
+            rusqlite::params![session_id, file_hash, plugin_id, tag],
+        )?;
+        Ok(())
+    }
+
+    /// Clear `applied = 0` on a proposal row (called after unapply).
+    ///
+    /// # Errors
+    /// Returns an error if the update fails.
+    pub fn clear_applied(
+        &self,
+        session_id: i64,
+        file_hash: &str,
+        plugin_id: &str,
+        tag: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tag_session_proposals SET applied = 0
+             WHERE session_id = ?1 AND file_hash = ?2 AND plugin_id = ?3 AND tag = ?4",
+            rusqlite::params![session_id, file_hash, plugin_id, tag],
+        )?;
+        Ok(())
+    }
+
+    /// Load all stream-state cursor rows plus their proposals for a session,
+    /// for the GET /api/tagger/session/{id} rehydrate response.
+    ///
+    /// Returns `(file_hash, plugin_id, outcome, error_msg, proposals)` where
+    /// proposals is `(tag, vetoed, applied)`.
+    ///
+    /// Runs exactly two queries regardless of session size (cursor rows, then
+    /// all proposals grouped in memory) — never one query per pair.
+    ///
+    /// # Errors
+    /// Returns an error if the queries fail.
+    pub fn get_session_pairs(&self, session_id: i64) -> Result<Vec<SessionPairRow>> {
+        // Load cursor rows.
+        let mut state_stmt = self.conn.prepare_cached(
+            "SELECT file_hash, plugin_id, outcome, error_msg
+             FROM tag_session_stream_state
+             WHERE session_id = ?1
+             ORDER BY plugin_id, file_hash",
+        )?;
+        let pairs: Vec<(String, String, String, Option<String>)> = state_stmt
+            .query_map(rusqlite::params![session_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        // All proposals for the session in ONE set-based query, grouped in
+        // memory. A per-pair query loop here would issue one round-trip per
+        // cursor row (90k+ for a large session) inside a single DB-lock hold.
+        // The ORDER BY keeps each pair's tags lexicographic in scan order.
+        let mut prop_stmt = self.conn.prepare_cached(
+            "SELECT file_hash, plugin_id, tag, vetoed, applied
+             FROM tag_session_proposals
+             WHERE session_id = ?1
+             ORDER BY plugin_id, file_hash, tag",
+        )?;
+        let mut by_pair: std::collections::HashMap<(String, String), Vec<SessionProposal>> =
+            std::collections::HashMap::new();
+        let prop_rows = prop_stmt.query_map(rusqlite::params![session_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? != 0,
+                r.get::<_, i64>(4)? != 0,
+            ))
+        })?;
+        for row in prop_rows {
+            let (file_hash, plugin_id, tag, vetoed, applied) = row?;
+            by_pair
+                .entry((file_hash, plugin_id))
+                .or_default()
+                .push((tag, vetoed, applied));
+        }
+
+        // Proposals without a matching cursor row are dropped, same as the
+        // previous per-pair loop (which only queried cursor pairs).
+        let mut result = Vec::with_capacity(pairs.len());
+        for (file_hash, plugin_id, outcome, error_msg) in pairs {
+            let proposals = by_pair
+                .remove(&(file_hash.clone(), plugin_id.clone()))
+                .unwrap_or_default();
+            result.push((file_hash, plugin_id, outcome, error_msg, proposals));
+        }
+        Ok(result)
+    }
+
+    /// Count streamed pairs and total pairs for the list summary.
+    ///
+    /// Returns `(streamed_pairs, proposals_total)`.
+    ///
+    /// # Errors
+    /// Returns an error if the queries fail.
+    pub fn session_counts(&self, session_id: i64) -> Result<(i64, i64)> {
+        let streamed: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tag_session_stream_state WHERE session_id = ?1",
+            rusqlite::params![session_id],
+            |r| r.get(0),
+        )?;
+        let proposals: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tag_session_proposals WHERE session_id = ?1",
+            rusqlite::params![session_id],
+            |r| r.get(0),
+        )?;
+        Ok((streamed, proposals))
+    }
+
+    /// Delete stale `active`/`stalled` sessions older than `older_than_secs`
+    /// unix-seconds. Returns the number of sessions reaped.
+    ///
+    /// Applied sessions are never reaped by this method.
+    ///
+    /// # Errors
+    /// Returns an error if the delete fails.
+    pub fn gc_stale_sessions(&self, older_than_secs: i64) -> Result<u64> {
+        let n = self.conn.execute(
+            "DELETE FROM tag_sessions
+             WHERE status IN ('active', 'stalled') AND updated_at < ?1",
+            rusqlite::params![older_than_secs],
+        )?;
+        Ok(n as u64)
+    }
+
+    // ── tag_session M3/M4 helpers ─────────────────────────────────────────────
+
+    /// Return all tags proposed for a `(session, plugin, file)` triple, in
+    /// lexicographic order. Used by the stream handler to build replay events.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn file_proposals(
+        &self,
+        session_id: i64,
+        plugin_id: &str,
+        file_hash: &str,
+    ) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT tag FROM tag_session_proposals
+             WHERE session_id = ?1 AND plugin_id = ?2 AND file_hash = ?3
+             ORDER BY tag",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![session_id, plugin_id, file_hash], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Return accepted (vetoed=0) proposals for `(session, plugin_id)`, grouped
+    /// by file. Used by the durable apply path to load what the user kept.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn accepted_proposals_for_plugin(
+        &self,
+        session_id: i64,
+        plugin_id: &str,
+    ) -> Result<Vec<(String, Vec<String>)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT file_hash, tag FROM tag_session_proposals
+             WHERE session_id = ?1 AND plugin_id = ?2 AND vetoed = 0
+             ORDER BY file_hash, tag",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![session_id, plugin_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Group by file_hash.
+        let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
+        for (file_hash, tag) in rows {
+            match grouped.last_mut() {
+                Some((h, tags)) if *h == file_hash => tags.push(tag),
+                _ => grouped.push((file_hash, vec![tag])),
+            }
+        }
+        Ok(grouped)
+    }
+
+    /// Return applied (applied=1) proposals for `(session, plugin_id)`, grouped
+    /// by file. Used by the durable unapply path to read what was written.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn applied_proposals_for_plugin(
+        &self,
+        session_id: i64,
+        plugin_id: &str,
+    ) -> Result<Vec<(String, Vec<String>)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT file_hash, tag FROM tag_session_proposals
+             WHERE session_id = ?1 AND plugin_id = ?2 AND applied = 1
+             ORDER BY file_hash, tag",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![session_id, plugin_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Group by file_hash.
+        let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
+        for (file_hash, tag) in rows {
+            match grouped.last_mut() {
+                Some((h, tags)) if *h == file_hash => tags.push(tag),
+                _ => grouped.push((file_hash, vec![tag])),
+            }
+        }
+        Ok(grouped)
+    }
+
+    /// Clear `applied = 0` on ALL `applied=1` rows for `(session, plugin_id)`.
+    /// Called after a successful durable unapply to reset the per-row undo state.
+    /// Returns the number of rows cleared.
+    ///
+    /// # Errors
+    /// Returns an error if the update fails.
+    pub fn clear_applied_for_plugin(&self, session_id: i64, plugin_id: &str) -> Result<u64> {
+        let n = self.conn.execute(
+            "UPDATE tag_session_proposals SET applied = 0
+             WHERE session_id = ?1 AND plugin_id = ?2 AND applied = 1",
+            rusqlite::params![session_id, plugin_id],
+        )?;
+        Ok(n as u64)
+    }
+
+    /// Returns `true` when the session has at least one accepted (`vetoed=0`,
+    /// `applied=0`) proposal row — i.e. some proposals still need to be applied.
+    /// Used after a durable apply to decide whether to set `status='applied'`.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn has_pending_proposals(&self, session_id: i64) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tag_session_proposals
+             WHERE session_id = ?1 AND vetoed = 0 AND applied = 0",
+            rusqlite::params![session_id],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Returns `true` when every `(file, plugin)` pair in the session has a
+    /// `'done'` stream-state row — i.e. the full `file × plugin` matrix has
+    /// been streamed to completion. Used by `apply_session` to gate the
+    /// `status='applied'` promotion: a partial stream must not be treated as
+    /// complete even if no accepted proposals remain (spec §6.4, finding 1).
+    ///
+    /// Returns `false` when the session row does not exist or the JSON arrays
+    /// are malformed.
+    ///
+    /// # Errors
+    /// Returns an error if any query fails.
+    pub fn session_is_fully_streamed(&self, session_id: i64) -> Result<bool> {
+        let row = self.get_session(session_id)?;
+        let Some(sess) = row else { return Ok(false) };
+        let file_hashes: Vec<String> =
+            serde_json::from_str(&sess.file_hashes_json).unwrap_or_default();
+        let plugin_ids: Vec<String> =
+            serde_json::from_str(&sess.plugin_ids_json).unwrap_or_default();
+        let expected = (file_hashes.len() * plugin_ids.len()) as i64;
+        if expected == 0 {
+            // A session whose plugin_ids list is empty was created before any
+            // plugin ran (UI sends [] on create; the stream handler back-fills
+            // via add_session_plugin). Treating this as trivially complete
+            // caused premature status='applied' promotion — always incomplete.
+            return Ok(false);
+        }
+        let done: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tag_session_stream_state
+             WHERE session_id = ?1 AND outcome = 'done'",
+            rusqlite::params![session_id],
+            |r| r.get(0),
+        )?;
+        Ok(done >= expected)
+    }
+
+    /// Delete stale `applied` sessions older than `older_than_secs` unix-seconds.
+    /// Called at daemon startup (spec §8, default 30-day horizon).
+    /// Returns the number of sessions reaped.
+    ///
+    /// Unlike [`gc_stale_sessions`][Self::gc_stale_sessions], this targets only
+    /// `status='applied'` rows — the durable undo history that outlives the
+    /// active-session window.
+    ///
+    /// # Errors
+    /// Returns an error if the delete fails.
+    pub fn gc_applied_sessions(&self, older_than_secs: i64) -> Result<u64> {
+        let n = self.conn.execute(
+            "DELETE FROM tag_sessions WHERE status = 'applied' AND updated_at < ?1",
+            rusqlite::params![older_than_secs],
+        )?;
+        Ok(n as u64)
+    }
+}
+
+/// One row from `tag_sessions`, as returned by [`Db::get_session`] and
+/// [`Db::list_unfinished_sessions`]. JSON-encoded arrays are kept as raw
+/// strings so the daemon can forward them into wire DTOs without re-parsing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagSessionRow {
+    pub id: i64,
+    /// Raw JSON array of BLAKE3-hex strings.
+    pub file_hashes_json: String,
+    /// Raw JSON array of plugin id strings.
+    pub plugin_ids_json: String,
+    pub status: String,
+    pub label: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub held_by: Option<String>,
 }
 
 /// A listing row for the CLI `List` command: content identity plus one of its
@@ -6541,7 +7522,8 @@ mod tests {
         let file_id = db.file_id_by_hash(&owned).unwrap().unwrap();
         assert_eq!(db.tags_of(file_id).unwrap().len(), 1);
 
-        db.drop_service(service_id).unwrap();
+        let purged = db.drop_service(service_id).unwrap();
+        assert_eq!(purged, 1, "returns the count of mappings deleted");
 
         assert!(db.shared_service_by_name("ptr").unwrap().is_none());
         assert!(
@@ -7334,6 +8316,46 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert_eq!(raw, vec!["samus"]);
+    }
+
+    #[test]
+    fn tags_of_with_provenance_names_each_storing_service() {
+        let db = Db::open_in_memory().unwrap();
+        let local = db.local_service_id().unwrap();
+        let svc = db.add_shared_service("vps", "http://v/", None).unwrap();
+
+        let hash = hash_bytes(b"prov");
+        db.insert_file(&rec(b"prov", "prov.png"), 1).unwrap();
+        let file_id = db
+            .file_id_by_path(std::path::Path::new("prov.png"))
+            .unwrap()
+            .unwrap();
+
+        // `anthro` stored locally AND pulled from the shared repo; one
+        // local-only tag alongside.
+        let anthro = db.intern_tag(&Tag::parse("anthro").unwrap()).unwrap();
+        db.add_mapping(file_id, anthro, local).unwrap();
+        let mine = db.intern_tag(&Tag::parse("creator:me").unwrap()).unwrap();
+        db.add_mapping(file_id, mine, local).unwrap();
+        db.merge_pulled_mappings(svc, &[(hash, vec![Tag::parse("anthro").unwrap()])])
+            .unwrap();
+
+        let rows = db.tags_of_with_provenance(file_id).unwrap();
+        let flat: Vec<(String, String, String)> = rows
+            .into_iter()
+            .map(|r| (r.tag.to_string(), r.service, r.status))
+            .collect();
+        // Ordered by tag then service name; rows for the same tag adjacent.
+        assert_eq!(
+            flat,
+            vec![
+                ("anthro".into(), "my tags".into(), "current".into()),
+                ("anthro".into(), "vps".into(), "current".into()),
+                ("creator:me".into(), "my tags".into(), "current".into()),
+            ]
+        );
+        // Same rows as the plain raw view, one per mapping.
+        assert_eq!(db.tags_of(file_id).unwrap().len(), 3);
     }
 
     #[test]
@@ -8861,7 +9883,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_hydrus_mappings_interns_and_dedups() {
+    fn apply_mappings_batch_interns_and_dedups() {
         use naiad_core::{FileRecord, Tag, hash_bytes};
         let db = Db::open_in_memory().unwrap();
         let rec = FileRecord::new(hash_bytes(b"f"), "/f.png".into(), 1, None);
@@ -8874,11 +9896,11 @@ mod tests {
             (file_id, Tag::parse("maid").unwrap()),
             (file_id, Tag::parse("character:samus").unwrap()),
         ];
-        let applied = db.apply_hydrus_mappings(svc, &items).unwrap();
+        let applied = db.apply_mappings_batch(svc, &items).unwrap();
         assert_eq!(applied, 2, "two new mappings");
 
         // Re-applying the same batch is idempotent (no duplicates).
-        let again = db.apply_hydrus_mappings(svc, &items).unwrap();
+        let again = db.apply_mappings_batch(svc, &items).unwrap();
         assert_eq!(again, 0, "no new rows on re-apply");
 
         let tags = db.tags_of(file_id).unwrap();
@@ -12442,6 +13464,49 @@ mod tests {
 
     /// `detach_service` must clear `service_domain_pull_state` (#160 item 8b).
     #[test]
+    fn detached_services_are_listed_with_kept_mapping_counts() {
+        let db = Db::open_in_memory().unwrap();
+        let svc = db.add_shared_service("vps", "http://v/", None).unwrap();
+        let other = db.add_shared_service("ptr", "http://p/", None).unwrap();
+
+        let hash = hash_bytes(b"detlist");
+        db.insert_file(&rec(b"detlist", "d.png"), 1).unwrap();
+        let file_id = db
+            .file_id_by_path(std::path::Path::new("d.png"))
+            .unwrap()
+            .unwrap();
+        let t1 = db.intern_tag(&Tag::parse("anthro").unwrap()).unwrap();
+        let t2 = db.intern_tag(&Tag::parse("solo").unwrap()).unwrap();
+        db.add_mapping(file_id, t1, svc).unwrap();
+        db.add_mapping(file_id, t2, svc).unwrap();
+        let _ = hash;
+
+        // Nothing detached yet.
+        assert!(db.list_detached_shared_services().unwrap().is_empty());
+        assert_eq!(db.detached_service_by_name("vps").unwrap(), None);
+
+        db.detach_service(svc).unwrap();
+
+        // The detached row surfaces with its kept mapping count; the attached
+        // one does not. Name lookups split by attachment the same way.
+        let detached = db.list_detached_shared_services().unwrap();
+        assert_eq!(detached.len(), 1);
+        assert_eq!(detached[0].id, svc);
+        assert_eq!(detached[0].name, "vps");
+        assert_eq!(detached[0].kept_mappings, 2);
+        assert_eq!(db.detached_service_by_name("vps").unwrap(), Some(svc));
+        assert_eq!(db.detached_service_by_name("ptr").unwrap(), None);
+        assert!(db.shared_service_by_name("vps").unwrap().is_none());
+        assert!(db.shared_service_by_name("ptr").unwrap().is_some());
+        let _ = other;
+
+        // Purge: the row and its kept tags go together.
+        db.drop_service(svc).unwrap();
+        assert!(db.list_detached_shared_services().unwrap().is_empty());
+        assert!(db.tags_of(file_id).unwrap().is_empty());
+    }
+
+    #[test]
     fn detach_service_keeps_domain_pull_state_for_reattach() {
         let db = Db::open_in_memory().unwrap();
         let svc = db.add_shared_service("repo", "http://r:1", None).unwrap();
@@ -13747,6 +14812,887 @@ mod tests {
         assert!(
             hashes.contains(&hash_bytes(b"scope-test-b")),
             "LocalOnly manual must return local file"
+        );
+    }
+
+    // ── M5: add_mapping_with_origin ──────────────────────────────────────────
+
+    #[test]
+    fn add_mapping_with_origin_stamps_origin_id_on_insert() {
+        let db = test_db();
+        let m = db.next_scan_marker().unwrap();
+        db.insert_file(&rec_with_hash(h(1), "a"), m).unwrap();
+        let file_id: i64 = db
+            .raw_conn_for_test()
+            .query_row(
+                "SELECT id FROM files WHERE blake3 = ?1",
+                [h(1).to_hex()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let svc = db
+            .add_local_service("plugin-svc", Some("test-origin"))
+            .unwrap();
+        let tag = Tag::parse("test:tag").unwrap();
+        let tag_id = db.intern_tag(&tag).unwrap();
+        let origin_id = db.intern_origin("test-origin").unwrap();
+
+        db.add_mapping_with_origin(file_id, tag_id, svc, Some(origin_id))
+            .unwrap();
+
+        let stored: Option<i64> = db
+            .raw_conn_for_test()
+            .query_row(
+                "SELECT origin_id FROM mappings WHERE file_id=?1 AND tag_id=?2 AND service_id=?3",
+                [file_id, tag_id, svc],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored,
+            Some(origin_id),
+            "origin_id should be stamped on INSERT"
+        );
+    }
+
+    #[test]
+    fn add_mapping_with_origin_does_not_overwrite_on_conflict() {
+        // INSERT with origin_id, then try to INSERT again — DO NOTHING means the
+        // origin_id on the existing row must be preserved unchanged.
+        let db = test_db();
+        let m = db.next_scan_marker().unwrap();
+        db.insert_file(&rec_with_hash(h(2), "b"), m).unwrap();
+        let file_id: i64 = db
+            .raw_conn_for_test()
+            .query_row(
+                "SELECT id FROM files WHERE blake3 = ?1",
+                [h(2).to_hex()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let svc = db
+            .add_local_service("plugin-svc2", Some("danbooru"))
+            .unwrap();
+        let tag = Tag::parse("artist:x").unwrap();
+        let tag_id = db.intern_tag(&tag).unwrap();
+        let oid1 = db.intern_origin("danbooru").unwrap();
+        let oid2 = db.intern_origin("gelbooru").unwrap();
+
+        // First insert: stamps danbooru.
+        db.add_mapping_with_origin(file_id, tag_id, svc, Some(oid1))
+            .unwrap();
+        // Second insert with a different origin: must DO NOTHING (origin_id unchanged).
+        db.add_mapping_with_origin(file_id, tag_id, svc, Some(oid2))
+            .unwrap();
+
+        let stored: Option<i64> = db
+            .raw_conn_for_test()
+            .query_row(
+                "SELECT origin_id FROM mappings WHERE file_id=?1 AND tag_id=?2 AND service_id=?3",
+                [file_id, tag_id, svc],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // Must still be oid1 — the second INSERT did nothing.
+        assert_eq!(
+            stored,
+            Some(oid1),
+            "origin_id must not be overwritten on conflict"
+        );
+        assert_ne!(stored, Some(oid2), "second origin must not overwrite first");
+    }
+
+    #[test]
+    fn add_mapping_with_origin_null_origin_is_accepted() {
+        // A null origin_id is valid (manual / unattested mapping).
+        let db = test_db();
+        let m = db.next_scan_marker().unwrap();
+        db.insert_file(&rec_with_hash(h(3), "c"), m).unwrap();
+        let file_id: i64 = db
+            .raw_conn_for_test()
+            .query_row(
+                "SELECT id FROM files WHERE blake3 = ?1",
+                [h(3).to_hex()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let svc = db.add_local_service("plugin-svc3", None).unwrap();
+        let tag = Tag::parse("meta:test").unwrap();
+        let tag_id = db.intern_tag(&tag).unwrap();
+
+        db.add_mapping_with_origin(file_id, tag_id, svc, None)
+            .unwrap();
+
+        let stored: Option<i64> = db
+            .raw_conn_for_test()
+            .query_row(
+                "SELECT origin_id FROM mappings WHERE file_id=?1 AND tag_id=?2 AND service_id=?3",
+                [file_id, tag_id, svc],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, None, "null origin_id must be stored as NULL");
+    }
+
+    #[test]
+    fn origin_id_is_not_in_any_index_or_trigger() {
+        // Verify that origin_id is not in any index definition (the no-index
+        // guard from ADR 0034 / #151). We inspect sqlite_master for any index
+        // that references "origin_id".
+        let db = test_db();
+        let conn = db.raw_conn_for_test();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                  WHERE type = 'index'
+                    AND sql IS NOT NULL
+                    AND sql LIKE '%origin_id%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count, 0,
+            "origin_id must not appear in any index (no-index guard)"
+        );
+    }
+
+    // ── tag_sessions M1 tests ─────────────────────────────────────────────────
+
+    #[test]
+    fn tag_session_create_and_get_round_trips() {
+        let db = Db::open_in_memory().unwrap();
+        let hashes = vec!["aabb".to_string(), "ccdd".to_string()];
+        let plugins = vec!["e621".to_string()];
+        let id = db
+            .create_session(&hashes, &plugins, Some("my session"))
+            .unwrap();
+        let row = db.get_session(id).unwrap().expect("session must exist");
+        assert_eq!(row.id, id);
+        assert_eq!(row.status, "active");
+        assert_eq!(row.label, "my session");
+        let fh: Vec<String> = serde_json::from_str(&row.file_hashes_json).unwrap();
+        assert_eq!(fh, hashes);
+        let pi: Vec<String> = serde_json::from_str(&row.plugin_ids_json).unwrap();
+        assert_eq!(pi, plugins);
+    }
+
+    #[test]
+    fn tag_session_default_label_uses_file_count() {
+        let db = Db::open_in_memory().unwrap();
+        let hashes = vec!["aa".to_string(), "bb".to_string(), "cc".to_string()];
+        let id = db.create_session(&hashes, &[], None).unwrap();
+        let row = db.get_session(id).unwrap().unwrap();
+        assert_eq!(row.label, "tag: 3 files");
+    }
+
+    #[test]
+    fn tag_session_proposals_round_trip() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_session(&["aabb".to_string()], &["e621".to_string()], None)
+            .unwrap();
+        db.upsert_proposal(id, "aabb", "e621", "cat").unwrap();
+        db.upsert_proposal(id, "aabb", "e621", "dog").unwrap();
+
+        // Cursor mark.
+        db.mark_stream_pair(id, "aabb", "e621", "done", None)
+            .unwrap();
+
+        let pairs = db.get_session_pairs(id).unwrap();
+        assert_eq!(pairs.len(), 1, "one (file,plugin) pair");
+        let (fh, pi, outcome, err, props) = &pairs[0];
+        assert_eq!(fh, "aabb");
+        assert_eq!(pi, "e621");
+        assert_eq!(outcome, "done");
+        assert!(err.is_none());
+        assert_eq!(props.len(), 2);
+        assert!(props.iter().all(|(_, vetoed, applied)| !vetoed && !applied));
+    }
+
+    #[test]
+    fn tag_session_pairs_grouped_query_matches_per_pair_semantics() {
+        // Regression for the rehydrate N+1 fix: the single grouped proposals
+        // query must attach the right (ordered) tag list to each cursor pair,
+        // leave proposal-less pairs empty, and drop orphan proposals that
+        // have no cursor row — exactly what the old per-pair loop produced.
+        let db = Db::open_in_memory().unwrap();
+        let files = vec!["aa".to_string(), "bb".to_string(), "cc".to_string()];
+        let plugins = vec!["p1".to_string(), "p2".to_string()];
+        let id = db.create_session(&files, &plugins, None).unwrap();
+
+        // aa/p1: two tags (inserted out of order — must come back sorted),
+        // one of them applied.
+        db.upsert_proposal(id, "aa", "p1", "zebra").unwrap();
+        db.upsert_proposal(id, "aa", "p1", "cat").unwrap();
+        db.mark_applied(id, "aa", "p1", "cat").unwrap();
+        db.mark_stream_pair(id, "aa", "p1", "done", None).unwrap();
+        // aa/p2: cursor row with no proposals (no-results file).
+        db.mark_stream_pair(id, "aa", "p2", "done", None).unwrap();
+        // bb/p1: error outcome, no proposals.
+        db.mark_stream_pair(id, "bb", "p1", "error", Some("timeout"))
+            .unwrap();
+        // bb/p2: one tag, vetoed.
+        db.upsert_proposal(id, "bb", "p2", "dog").unwrap();
+        db.set_veto(id, "bb", "p2", "dog", true).unwrap();
+        db.mark_stream_pair(id, "bb", "p2", "done", None).unwrap();
+        // cc/p2: second tag-bearing pair under the SAME plugin as bb/p2 —
+        // adjacent same-plugin groups must not bleed tags into each other.
+        db.upsert_proposal(id, "cc", "p2", "eel").unwrap();
+        db.upsert_proposal(id, "cc", "p2", "fish").unwrap();
+        db.mark_stream_pair(id, "cc", "p2", "done", None).unwrap();
+        // cc/p1: orphan proposal WITHOUT a cursor row — must not surface.
+        db.upsert_proposal(id, "cc", "p1", "ghost").unwrap();
+
+        let pairs = db.get_session_pairs(id).unwrap();
+        // Ordered by plugin_id then file_hash; cc/p1 absent (no cursor row).
+        let keys: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(f, p, ..)| (f.as_str(), p.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("aa", "p1"),
+                ("bb", "p1"),
+                ("aa", "p2"),
+                ("bb", "p2"),
+                ("cc", "p2")
+            ]
+        );
+
+        let (_, _, outcome, err, props) = &pairs[0];
+        assert_eq!(outcome, "done");
+        assert!(err.is_none());
+        let tags: Vec<&str> = props.iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(tags, vec!["cat", "zebra"], "per-pair tags must be sorted");
+        assert_eq!(
+            props[0],
+            ("cat".to_string(), false, true),
+            "applied flag round-trips"
+        );
+
+        let (_, _, outcome, err, props) = &pairs[1];
+        assert_eq!(outcome, "error");
+        assert_eq!(err.as_deref(), Some("timeout"));
+        assert!(props.is_empty());
+
+        assert!(pairs[2].4.is_empty(), "no-proposal pair must be empty");
+
+        let (_, _, _, _, props) = &pairs[3];
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0], ("dog".to_string(), true, false));
+
+        let (_, _, _, _, props) = &pairs[4];
+        let tags: Vec<&str> = props.iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(
+            tags,
+            vec!["eel", "fish"],
+            "same-plugin neighbour must not bleed"
+        );
+    }
+
+    #[test]
+    fn tag_session_cursor_scan_returns_done_pairs() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_session(
+                &["aa".to_string(), "bb".to_string()],
+                &["p1".to_string()],
+                None,
+            )
+            .unwrap();
+        db.mark_stream_pair(id, "aa", "p1", "done", None).unwrap();
+        db.mark_stream_pair(id, "bb", "p1", "error", Some("timeout"))
+            .unwrap();
+
+        let done = db.stream_pairs_done(id, "p1").unwrap();
+        assert_eq!(done.len(), 2);
+        let done_aa = done.iter().find(|(f, _, _, _)| f == "aa").unwrap();
+        assert_eq!(done_aa.2, "done");
+        assert!(done_aa.3.is_none());
+        let done_bb = done.iter().find(|(f, _, _, _)| f == "bb").unwrap();
+        assert_eq!(done_bb.2, "error");
+        assert_eq!(done_bb.3.as_deref(), Some("timeout"));
+    }
+
+    #[test]
+    fn stream_done_proposals_set_based_skip_map() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_session(
+                &[
+                    "aa".to_string(),
+                    "bb".to_string(),
+                    "cc".to_string(),
+                    "dd".to_string(),
+                ],
+                &["p1".to_string(), "p2".to_string()],
+                None,
+            )
+            .unwrap();
+        // p1: aa done with two tags (inserted out of order), bb done no-results,
+        //     cc error (must be excluded even though it has a stray proposal).
+        db.upsert_proposal(id, "aa", "p1", "zebra").unwrap();
+        db.upsert_proposal(id, "aa", "p1", "cat").unwrap();
+        db.mark_stream_pair(id, "aa", "p1", "done", None).unwrap();
+        db.mark_stream_pair(id, "bb", "p1", "done", None).unwrap();
+        db.upsert_proposal(id, "cc", "p1", "orphan").unwrap();
+        db.mark_stream_pair(id, "cc", "p1", "error", Some("boom"))
+            .unwrap();
+        // p2 neighbour that must not bleed into p1's map.
+        db.upsert_proposal(id, "aa", "p2", "otherplugin").unwrap();
+        db.mark_stream_pair(id, "aa", "p2", "done", None).unwrap();
+
+        let map = db.stream_done_proposals(id, "p1").unwrap();
+        // Only the two 'done' p1 files are keys; the 'error' file is excluded.
+        assert_eq!(
+            map.len(),
+            2,
+            "error pair must be excluded from the skip map"
+        );
+        assert_eq!(
+            map.get("aa").map(|v| v.as_slice()),
+            Some(["cat".to_string(), "zebra".to_string()].as_slice()),
+            "done pair tags must be present and sorted"
+        );
+        assert_eq!(
+            map.get("bb"),
+            Some(&Vec::<String>::new()),
+            "no-result 'done' pair must still be a key (mapped to empty) so it is skipped on resume"
+        );
+        assert!(
+            !map.contains_key("cc"),
+            "error pair must be re-streamed, not skipped"
+        );
+        assert!(
+            !map.get("aa").unwrap().contains(&"otherplugin".to_string()),
+            "another plugin's proposal must not bleed into p1's map"
+        );
+    }
+
+    #[test]
+    fn tag_session_veto_update() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_session(&["aa".to_string()], &["p1".to_string()], None)
+            .unwrap();
+        db.upsert_proposal(id, "aa", "p1", "fox").unwrap();
+        db.mark_stream_pair(id, "aa", "p1", "done", None).unwrap();
+
+        // Veto it.
+        db.set_veto(id, "aa", "p1", "fox", true).unwrap();
+        let pairs = db.get_session_pairs(id).unwrap();
+        let (_, _, _, _, props) = &pairs[0];
+        assert!(props[0].1, "fox must be vetoed");
+
+        // Un-veto it.
+        db.set_veto(id, "aa", "p1", "fox", false).unwrap();
+        let pairs = db.get_session_pairs(id).unwrap();
+        let (_, _, _, _, props) = &pairs[0];
+        assert!(!props[0].1, "fox must no longer be vetoed");
+    }
+
+    #[test]
+    fn tag_session_applied_flag_set_and_clear() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_session(&["aa".to_string()], &["p1".to_string()], None)
+            .unwrap();
+        db.upsert_proposal(id, "aa", "p1", "wolf").unwrap();
+        db.mark_stream_pair(id, "aa", "p1", "done", None).unwrap();
+
+        db.mark_applied(id, "aa", "p1", "wolf").unwrap();
+        let pairs = db.get_session_pairs(id).unwrap();
+        assert!(pairs[0].4[0].2, "wolf must be applied");
+
+        db.clear_applied(id, "aa", "p1", "wolf").unwrap();
+        let pairs = db.get_session_pairs(id).unwrap();
+        assert!(!pairs[0].4[0].2, "wolf must no longer be applied");
+    }
+
+    #[test]
+    fn tag_session_cascade_delete() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_session(&["aa".to_string()], &["p1".to_string()], None)
+            .unwrap();
+        db.upsert_proposal(id, "aa", "p1", "bear").unwrap();
+        db.mark_stream_pair(id, "aa", "p1", "done", None).unwrap();
+
+        db.delete_session(id).unwrap();
+
+        // Session row gone.
+        assert!(
+            db.get_session(id).unwrap().is_none(),
+            "session must be deleted"
+        );
+
+        // Child rows gone (verify via raw connection).
+        let conn = db.raw_conn_for_test();
+        let prop_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tag_session_proposals WHERE session_id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(prop_count, 0, "proposals must cascade-delete");
+        let cursor_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tag_session_stream_state WHERE session_id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cursor_count, 0, "stream state must cascade-delete");
+    }
+
+    #[test]
+    fn tag_session_gc_deletes_only_stale_non_applied() {
+        let db = Db::open_in_memory().unwrap();
+
+        // Create an active session with old updated_at (simulate stale).
+        let id_stale = db
+            .create_session(&["aa".to_string()], &["p1".to_string()], None)
+            .unwrap();
+        // Backdate updated_at to 30 days ago.
+        let thirty_days_ago = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64)
+            - 30 * 86400;
+        db.raw_conn_for_test()
+            .execute(
+                "UPDATE tag_sessions SET updated_at = ?1 WHERE id = ?2",
+                rusqlite::params![thirty_days_ago, id_stale],
+            )
+            .unwrap();
+
+        // Create a fresh active session (should survive GC).
+        let id_fresh = db
+            .create_session(&["bb".to_string()], &["p1".to_string()], None)
+            .unwrap();
+
+        // Create an applied session with old updated_at (must NOT be reaped).
+        let id_applied = db
+            .create_session(&["cc".to_string()], &["p2".to_string()], None)
+            .unwrap();
+        db.set_session_status(id_applied, "applied").unwrap();
+        db.raw_conn_for_test()
+            .execute(
+                "UPDATE tag_sessions SET updated_at = ?1 WHERE id = ?2",
+                rusqlite::params![thirty_days_ago, id_applied],
+            )
+            .unwrap();
+
+        // GC threshold: 14 days ago.
+        let threshold = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64)
+            - 14 * 86400;
+        let reaped = db.gc_stale_sessions(threshold).unwrap();
+        assert_eq!(reaped, 1, "only the stale active session must be reaped");
+        assert!(
+            db.get_session(id_stale).unwrap().is_none(),
+            "stale session must be gone"
+        );
+        assert!(
+            db.get_session(id_fresh).unwrap().is_some(),
+            "fresh session must survive"
+        );
+        assert!(
+            db.get_session(id_applied).unwrap().is_some(),
+            "applied session must survive GC"
+        );
+    }
+
+    #[test]
+    fn tag_session_upsert_proposal_preserves_veto_on_restream() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_session(&["aa".to_string()], &["p1".to_string()], None)
+            .unwrap();
+        db.upsert_proposal(id, "aa", "p1", "cat").unwrap();
+        db.set_veto(id, "aa", "p1", "cat", true).unwrap();
+
+        // Re-stream the same proposal — must not reset vetoed.
+        db.upsert_proposal(id, "aa", "p1", "cat").unwrap();
+        let pairs = db.get_session_pairs(id).unwrap();
+        // No stream-state row yet so pairs is empty — check via proposals directly.
+        let conn = db.raw_conn_for_test();
+        let vetoed: i64 = conn
+            .query_row(
+                "SELECT vetoed FROM tag_session_proposals
+                 WHERE session_id = ?1 AND file_hash = 'aa' AND plugin_id = 'p1' AND tag = 'cat'",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(vetoed, 1, "veto must be preserved on re-upsert");
+        drop(pairs);
+    }
+
+    #[test]
+    fn tag_session_list_unfinished_excludes_applied() {
+        let db = Db::open_in_memory().unwrap();
+        let id_active = db
+            .create_session(&["aa".to_string()], &["p1".to_string()], None)
+            .unwrap();
+        let id_applied = db
+            .create_session(&["bb".to_string()], &["p1".to_string()], None)
+            .unwrap();
+        db.set_session_status(id_applied, "applied").unwrap();
+
+        let list = db.list_unfinished_sessions().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, id_active);
+    }
+
+    // ── M3/M4 DB method tests ──────────────────────────────────────────────────
+
+    #[test]
+    fn file_proposals_returns_all_tags_for_pair() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_session(&["aa".to_string()], &["p1".to_string()], None)
+            .unwrap();
+        db.upsert_proposal(id, "aa", "p1", "cat").unwrap();
+        db.upsert_proposal(id, "aa", "p1", "dog").unwrap();
+        // Vetoed tag still included (file_proposals is not filtered by veto).
+        db.upsert_proposal(id, "aa", "p1", "fox").unwrap();
+        db.set_veto(id, "aa", "p1", "fox", true).unwrap();
+
+        let tags = db.file_proposals(id, "p1", "aa").unwrap();
+        assert_eq!(tags, vec!["cat", "dog", "fox"]);
+    }
+
+    #[test]
+    fn accepted_proposals_for_plugin_filters_vetoed() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_session(
+                &["aa".to_string(), "bb".to_string()],
+                &["p1".to_string()],
+                None,
+            )
+            .unwrap();
+        db.upsert_proposal(id, "aa", "p1", "cat").unwrap();
+        db.upsert_proposal(id, "aa", "p1", "dog").unwrap();
+        db.set_veto(id, "aa", "p1", "dog", true).unwrap(); // vetoed
+        db.upsert_proposal(id, "bb", "p1", "wolf").unwrap();
+
+        let result = db.accepted_proposals_for_plugin(id, "p1").unwrap();
+        // Only non-vetoed rows.
+        assert_eq!(result.len(), 2, "two files with accepted proposals");
+        let aa = result.iter().find(|(h, _)| h == "aa").unwrap();
+        assert_eq!(aa.1, vec!["cat"]);
+        let bb = result.iter().find(|(h, _)| h == "bb").unwrap();
+        assert_eq!(bb.1, vec!["wolf"]);
+    }
+
+    #[test]
+    fn applied_proposals_for_plugin_returns_only_applied_rows() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_session(&["aa".to_string()], &["p1".to_string()], None)
+            .unwrap();
+        db.upsert_proposal(id, "aa", "p1", "cat").unwrap();
+        db.upsert_proposal(id, "aa", "p1", "dog").unwrap();
+        // Mark only cat as applied.
+        db.mark_applied(id, "aa", "p1", "cat").unwrap();
+
+        let result = db.applied_proposals_for_plugin(id, "p1").unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, "aa");
+        assert_eq!(result[0].1, vec!["cat"]);
+    }
+
+    #[test]
+    fn clear_applied_for_plugin_resets_only_plugin_rows() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_session(
+                &["aa".to_string()],
+                &["p1".to_string(), "p2".to_string()],
+                None,
+            )
+            .unwrap();
+        db.upsert_proposal(id, "aa", "p1", "cat").unwrap();
+        db.mark_applied(id, "aa", "p1", "cat").unwrap();
+        db.upsert_proposal(id, "aa", "p2", "dog").unwrap();
+        db.mark_applied(id, "aa", "p2", "dog").unwrap();
+
+        let cleared = db.clear_applied_for_plugin(id, "p1").unwrap();
+        assert_eq!(cleared, 1, "one row cleared for p1");
+
+        // p1 is cleared, p2 is not.
+        let p1_applied = db.applied_proposals_for_plugin(id, "p1").unwrap();
+        assert!(p1_applied.is_empty(), "p1 applied rows must be cleared");
+        let p2_applied = db.applied_proposals_for_plugin(id, "p2").unwrap();
+        assert_eq!(p2_applied.len(), 1, "p2 applied rows must be untouched");
+    }
+
+    #[test]
+    fn has_pending_proposals_true_when_unapplied_accepted_exist() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_session(&["aa".to_string()], &["p1".to_string()], None)
+            .unwrap();
+        db.upsert_proposal(id, "aa", "p1", "cat").unwrap();
+        // accepted but not applied
+        assert!(db.has_pending_proposals(id).unwrap());
+
+        db.mark_applied(id, "aa", "p1", "cat").unwrap();
+        assert!(
+            !db.has_pending_proposals(id).unwrap(),
+            "no pending after apply"
+        );
+    }
+
+    #[test]
+    fn has_pending_proposals_vetoed_row_does_not_count() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_session(&["aa".to_string()], &["p1".to_string()], None)
+            .unwrap();
+        db.upsert_proposal(id, "aa", "p1", "cat").unwrap();
+        db.set_veto(id, "aa", "p1", "cat", true).unwrap();
+        // Only row is vetoed, so no pending accepted proposals.
+        assert!(
+            !db.has_pending_proposals(id).unwrap(),
+            "vetoed row must not count as pending"
+        );
+    }
+
+    // ── Finding-1 regression: session_is_fully_streamed ──────────────────────
+
+    /// A session with all pairs done must report fully streamed.
+    #[test]
+    fn session_is_fully_streamed_true_when_all_done() {
+        let db = Db::open_in_memory().unwrap();
+        // 2 files × 1 plugin = 2 expected pairs.
+        let id = db
+            .create_session(
+                &["aa".to_string(), "bb".to_string()],
+                &["p1".to_string()],
+                None,
+            )
+            .unwrap();
+        db.mark_stream_pair(id, "aa", "p1", "done", None).unwrap();
+        db.mark_stream_pair(id, "bb", "p1", "done", None).unwrap();
+        assert!(
+            db.session_is_fully_streamed(id).unwrap(),
+            "all pairs done → fully streamed"
+        );
+    }
+
+    /// Regression (finding 1, partial-stream path): a session where only a
+    /// subset of (file, plugin) pairs have been streamed must NOT report
+    /// fully streamed, even if no accepted proposals remain.
+    #[test]
+    fn session_is_fully_streamed_false_when_partial() {
+        let db = Db::open_in_memory().unwrap();
+        // 2 files × 1 plugin = 2 expected pairs; only 1 streamed.
+        let id = db
+            .create_session(
+                &["aa".to_string(), "bb".to_string()],
+                &["p1".to_string()],
+                None,
+            )
+            .unwrap();
+        db.mark_stream_pair(id, "aa", "p1", "done", None).unwrap();
+        // "bb" never streamed.
+        assert!(
+            !db.session_is_fully_streamed(id).unwrap(),
+            "partial stream must not be treated as fully streamed"
+        );
+    }
+
+    /// Regression (finding 1, un-streamed second plugin): if a session has two
+    /// plugins but only one plugin's pairs have been streamed, the session must
+    /// not report fully streamed.
+    #[test]
+    fn session_is_fully_streamed_false_when_second_plugin_not_streamed() {
+        let db = Db::open_in_memory().unwrap();
+        // 1 file × 2 plugins = 2 expected pairs.
+        let id = db
+            .create_session(
+                &["aa".to_string()],
+                &["p1".to_string(), "p2".to_string()],
+                None,
+            )
+            .unwrap();
+        db.mark_stream_pair(id, "aa", "p1", "done", None).unwrap();
+        // p2 never streamed.
+        assert!(
+            !db.session_is_fully_streamed(id).unwrap(),
+            "un-streamed second plugin must not count as fully streamed"
+        );
+    }
+
+    // ── Finding-3: gc_applied_sessions ───────────────────────────────────────
+
+    /// Applied sessions older than the threshold must be reaped; newer applied
+    /// sessions and non-applied sessions must survive.
+    #[test]
+    fn gc_applied_sessions_reaps_old_applied_only() {
+        let db = Db::open_in_memory().unwrap();
+        let thirty_days_ago = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64)
+            - 30 * 86400;
+
+        // Stale applied session — must be reaped.
+        let id_old = db
+            .create_session(&["aa".to_string()], &["p1".to_string()], None)
+            .unwrap();
+        db.set_session_status(id_old, "applied").unwrap();
+        db.raw_conn_for_test()
+            .execute(
+                "UPDATE tag_sessions SET updated_at = ?1 WHERE id = ?2",
+                rusqlite::params![thirty_days_ago, id_old],
+            )
+            .unwrap();
+
+        // Fresh applied session — must survive.
+        let id_fresh = db
+            .create_session(&["bb".to_string()], &["p1".to_string()], None)
+            .unwrap();
+        db.set_session_status(id_fresh, "applied").unwrap();
+
+        // Active session with old updated_at — must NOT be reaped by this GC.
+        let id_active = db
+            .create_session(&["cc".to_string()], &["p1".to_string()], None)
+            .unwrap();
+        db.raw_conn_for_test()
+            .execute(
+                "UPDATE tag_sessions SET updated_at = ?1 WHERE id = ?2",
+                rusqlite::params![thirty_days_ago, id_active],
+            )
+            .unwrap();
+
+        let threshold = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64)
+            - 29 * 86400; // 29 days ago
+        let reaped = db.gc_applied_sessions(threshold).unwrap();
+        assert_eq!(reaped, 1, "only the stale applied session must be reaped");
+        assert!(
+            db.get_session(id_old).unwrap().is_none(),
+            "stale applied session must be gone"
+        );
+        assert!(
+            db.get_session(id_fresh).unwrap().is_some(),
+            "fresh applied session must survive"
+        );
+        assert!(
+            db.get_session(id_active).unwrap().is_some(),
+            "active session must not be reaped by gc_applied_sessions"
+        );
+    }
+
+    // ── Finding-fix: add_session_plugin ──────────────────────────────────────
+
+    /// add_session_plugin persists the plugin id into the session row; a second
+    /// call with a different plugin unions it in.
+    #[test]
+    fn add_session_plugin_persists_and_unions() {
+        let db = Db::open_in_memory().unwrap();
+        // Session created with empty plugin list (mirrors what the UI does).
+        let id = db.create_session(&["aa".to_string()], &[], None).unwrap();
+
+        // First stream request arrives with "e621".
+        db.add_session_plugin(id, "e621").unwrap();
+        let row = db.get_session(id).unwrap().unwrap();
+        let ids: Vec<String> = serde_json::from_str(&row.plugin_ids_json).unwrap();
+        assert_eq!(ids, vec!["e621"], "first plugin must be persisted");
+
+        // Second stream request arrives with "danbooru" (second plugin).
+        db.add_session_plugin(id, "danbooru").unwrap();
+        let row = db.get_session(id).unwrap().unwrap();
+        let ids: Vec<String> = serde_json::from_str(&row.plugin_ids_json).unwrap();
+        assert!(
+            ids.contains(&"e621".to_string()),
+            "e621 must still be present"
+        );
+        assert!(
+            ids.contains(&"danbooru".to_string()),
+            "danbooru must be unioned in"
+        );
+        assert_eq!(ids.len(), 2, "no duplicates");
+
+        // Calling again with an existing plugin is a no-op (no duplicates).
+        db.add_session_plugin(id, "e621").unwrap();
+        let row = db.get_session(id).unwrap().unwrap();
+        let ids: Vec<String> = serde_json::from_str(&row.plugin_ids_json).unwrap();
+        assert_eq!(ids.len(), 2, "repeated add must not duplicate");
+    }
+
+    /// A session created with empty plugin_ids must never be reported as fully
+    /// streamed, even before any stream has run (regression: was returning true
+    /// because expected == 0 triggered trivially-complete).
+    #[test]
+    fn session_is_fully_streamed_false_when_plugin_ids_empty() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db.create_session(&["aa".to_string()], &[], None).unwrap();
+        assert!(
+            !db.session_is_fully_streamed(id).unwrap(),
+            "empty plugin_ids must never be trivially complete"
+        );
+    }
+
+    // ── Finding-fix: cross-plugin veto leak ──────────────────────────────────
+
+    /// Regression: when two plugins both propose the same tag T1, vetoing T1
+    /// via one plugin's entry must veto it in all plugin rows (tag-scoped).
+    /// Durable apply for the second plugin must then write only the non-vetoed tags.
+    #[test]
+    fn set_veto_is_tag_scoped_across_plugins() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_session(
+                &["aa".to_string()],
+                &["plug-a".to_string(), "plug-b".to_string()],
+                None,
+            )
+            .unwrap();
+
+        // Both plugins propose T1; plug-b alone proposes T2.
+        db.upsert_proposal(id, "aa", "plug-a", "T1").unwrap();
+        db.upsert_proposal(id, "aa", "plug-b", "T1").unwrap();
+        db.upsert_proposal(id, "aa", "plug-b", "T2").unwrap();
+
+        // Veto T1 through plug-a's curation entry.
+        db.set_veto(id, "aa", "plug-a", "T1", true).unwrap();
+
+        // plug-b's T1 row must also be vetoed (tag-scoped veto).
+        let plug_b_accepted = db.accepted_proposals_for_plugin(id, "plug-b").unwrap();
+        // Only T2 should be accepted for plug-b.
+        assert_eq!(
+            plug_b_accepted.len(),
+            1,
+            "one file with accepted proposals for plug-b"
+        );
+        assert_eq!(
+            plug_b_accepted[0].1,
+            vec!["T2".to_string()],
+            "T1 must be vetoed for plug-b too; only T2 must remain accepted"
+        );
+
+        // Un-veto T1 — both plugins' rows must revert.
+        db.set_veto(id, "aa", "plug-a", "T1", false).unwrap();
+        let plug_b_accepted = db.accepted_proposals_for_plugin(id, "plug-b").unwrap();
+        let tags: Vec<&str> = plug_b_accepted
+            .iter()
+            .flat_map(|(_, ts)| ts.iter().map(|s| s.as_str()))
+            .collect();
+        assert!(
+            tags.contains(&"T1"),
+            "T1 must be un-vetoed for plug-b after un-veto"
         );
     }
 }

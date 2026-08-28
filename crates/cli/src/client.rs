@@ -444,4 +444,88 @@ impl Client {
             )),
         }
     }
+
+    /// `GET /api/plugins` — list all registered plugins.
+    pub fn plugin_list(&self) -> Result<Vec<naiad_api::PluginDto>> {
+        self.parse(self.send("GET", naiad_api::API_PLUGINS, || {
+            self.agent.get(&self.url(naiad_api::API_PLUGINS)).call()
+        }))
+    }
+
+    /// `POST /api/plugins/reload` — re-scan the plugins dir and hot-swap
+    /// the external plugin set.
+    pub fn plugin_reload(&self) -> Result<()> {
+        self.check(self.send("POST", naiad_api::API_PLUGINS_RELOAD, || {
+            self.agent
+                .post(&self.url(naiad_api::API_PLUGINS_RELOAD))
+                .send_json(serde_json::Value::Null)
+        }))
+    }
+
+    /// `GET /api/plugins/config/<id>` — list resolved settings (secrets masked).
+    pub fn plugin_config_get(&self, plugin_id: &str) -> Result<naiad_api::PluginConfigResponse> {
+        let url = format!("{}/{}", self.url(naiad_api::API_PLUGINS_CONFIG), plugin_id);
+        self.parse(self.send("GET", naiad_api::API_PLUGINS_CONFIG, || {
+            self.agent.get(&url).call()
+        }))
+    }
+
+    /// `POST /api/plugins/config/<id>` — set one plugin setting.
+    pub fn plugin_config_set(&self, plugin_id: &str, key: &str, value: &str) -> Result<()> {
+        let url = format!("{}/{}", self.url(naiad_api::API_PLUGINS_CONFIG), plugin_id);
+        self.check(self.send("POST", naiad_api::API_PLUGINS_CONFIG, || {
+            self.agent
+                .post(&url)
+                .send_json(naiad_api::SetPluginConfigReq {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                })
+        }))
+    }
+
+    /// `POST /api/source/import` — run a bulk import from `plugin_id`.
+    ///
+    /// Synchronous: waits for the full import to complete and returns the
+    /// final summary.  For SSE-streamed progress, use the streaming endpoint
+    /// directly.
+    pub fn plugin_import(&self, plugin_id: &str) -> Result<naiad_api::SourceImportSummary> {
+        self.parse(self.send("POST", naiad_api::API_SOURCE_IMPORT, || {
+            self.agent
+                .post(&self.url(naiad_api::API_SOURCE_IMPORT))
+                .send_json(naiad_api::SourceImportReq {
+                    plugin_id: plugin_id.to_owned(),
+                    library_only: false,
+                })
+        }))
+    }
+
+    /// `POST /api/tagger/lookup` — look up tags for `hashes` via `plugin_id`.
+    ///
+    /// `runtime` carries per-invocation overrides for settings marked `runtime
+    /// = true` in the plugin manifest.  Pass an empty map for defaults.
+    /// When `apply` is true, the tags are staged and committed to the library
+    /// with full origin stamping (external plugins) or the Hydrus service
+    /// (the compiled-in plugin).
+    pub fn plugin_tag(
+        &self,
+        plugin_id: &str,
+        hashes: &[String],
+        runtime: std::collections::HashMap<String, serde_json::Value>,
+        apply: bool,
+    ) -> Result<Vec<naiad_api::TaggerLookupItem>> {
+        self.parse(self.send("POST", naiad_api::API_TAGGER_LOOKUP, || {
+            self.agent
+                .post(&self.url(naiad_api::API_TAGGER_LOOKUP))
+                .send_json(naiad_api::TaggerLookupReq {
+                    plugin_id: plugin_id.to_owned(),
+                    files: hashes.to_vec(),
+                    apply,
+                    runtime: if runtime.is_empty() {
+                        None
+                    } else {
+                        Some(runtime.clone())
+                    },
+                })
+        }))
+    }
 }

@@ -194,6 +194,10 @@ struct RepoState {
     /// `caps_handler` advertises the sidecar's cached distinct-hash count instead
     /// of the (empty) native count, so clients see the real repo size (#236 parity).
     sidecar_count_path: Option<Arc<std::path::PathBuf>>,
+    /// #264: extra attribution sidecars whose cached distinct-hash counts also
+    /// feed the advertised `max` (parallel to `sidecar_count_path`). Empty off
+    /// a sidecar node.
+    extra_sidecar_count_paths: Vec<Arc<std::path::PathBuf>>,
 }
 
 impl RepoState {
@@ -321,6 +325,7 @@ pub fn app_domains_budget(
         read_only,
         None,
         None,
+        Vec::new(),
     )
 }
 
@@ -343,6 +348,7 @@ pub(crate) fn app_domains_with_pool(
     read_only: bool,
     stats_layer: Option<crate::stats::middleware::StatsLayer>,
     sidecar_count_path: Option<Arc<std::path::PathBuf>>,
+    extra_sidecar_count_paths: Vec<Arc<std::path::PathBuf>>,
 ) -> Router {
     build_app(
         store,
@@ -355,6 +361,7 @@ pub(crate) fn app_domains_with_pool(
         read_only,
         stats_layer,
         sidecar_count_path,
+        extra_sidecar_count_paths,
     )
 }
 
@@ -373,6 +380,7 @@ fn build_app(
     read_only: bool,
     stats_layer: Option<crate::stats::middleware::StatsLayer>,
     sidecar_count_path: Option<Arc<std::path::PathBuf>>,
+    extra_sidecar_count_paths: Vec<Arc<std::path::PathBuf>>,
 ) -> Router {
     let ref_bits = domains
         .added_sha256
@@ -389,6 +397,7 @@ fn build_app(
         serve_stats: Arc::new(ServeStats::new(ref_bits)),
         read_only,
         sidecar_count_path,
+        extra_sidecar_count_paths,
     };
     // Submissions and reports are small JSON; cap at 64 KB to avoid surprising
     // memory growth from oversized payloads (default axum limit is 2 MB).
@@ -706,30 +715,37 @@ async fn caps_handler(
     };
     // Internal use only: advise() and the snapshot-floor lift need a u64.
     let count = count_opt.unwrap_or(CAPS_FALLBACK_COUNT);
-    // Sidecar nodes have an empty native store; source the advertised count from
-    // the sidecar's cached distinct-hash count when available (#236 parity).
-    let wire_count = if let Some(sc_path) = st.sidecar_count_path.clone() {
+    // Sidecar nodes source the advertised count from cached distinct-hash counts.
+    // #264: fold the PTR sidecar AND every extra attribution sidecar into the
+    // native count with `max` — a sum would double-count files present in more
+    // than one source; `max` is the conservative lower bound of the union.
+    let wire_count = {
         let native = count_opt;
-        tokio::task::spawn_blocking(move || {
-            match crate::bridge::sidecar::Sidecar::open_readonly(sc_path.as_ref().as_path()) {
-                Ok(sc) => match sc.cached_bridge_counts() {
-                    Ok(Some((hashes, _, _))) => Some(hashes),
-                    Ok(None) => native,
-                    Err(e) => {
-                        tracing::warn!(target: "repo", err = %e, "caps: sidecar cached_bridge_counts failed; using native count");
-                        native
+        let ptr = st.sidecar_count_path.clone();
+        let extras = st.extra_sidecar_count_paths.clone();
+        if ptr.is_none() && extras.is_empty() {
+            native
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let mut best: u64 = native.unwrap_or(0);
+                let mut any = native.is_some();
+                let mut fold = |path: &std::path::Path| {
+                    match crate::bridge::sidecar::Sidecar::open_readonly(path) {
+                        Ok(sc) => match sc.cached_bridge_counts() {
+                            Ok(Some((hashes, _, _))) => { best = best.max(hashes); any = true; }
+                            Ok(None) => {}
+                            Err(e) => tracing::warn!(target: "repo", err = %e, path = %path.display(), "caps: cached_bridge_counts failed; skipping source"),
+                        },
+                        Err(e) => tracing::warn!(target: "repo", err = %e, path = %path.display(), "caps: sidecar open_readonly failed; skipping source"),
                     }
-                },
-                Err(e) => {
-                    tracing::warn!(target: "repo", err = %e, "caps: sidecar open_readonly failed; using native count");
-                    native
-                }
-            }
-        })
-        .await
-        .unwrap_or(count_opt)
-    } else {
-        count_opt
+                };
+                if let Some(p) = &ptr { fold(p.as_ref().as_path()); }
+                for p in &extras { fold(p.as_ref().as_path()); }
+                if any { Some(best) } else { native }
+            })
+            .await
+            .unwrap_or(count_opt)
+        }
     };
     let caps = Caps {
         version: PROTOCOL_VERSION,
@@ -945,14 +961,8 @@ fn stream_snapshot_domain(
                     remaining = remaining.saturating_sub(spent);
                     served_any = true;
                     processed_buckets += 1;
-                    for (hash, tag_strings) in part {
-                        let row = StreamRow {
-                            h: hash,
-                            t: tag_strings
-                                .into_iter()
-                                .map(|tag| OriginTag { tag, origin: None })
-                                .collect(),
-                        };
+                    for (hash, tags) in part {
+                        let row = StreamRow { h: hash, t: tags };
                         let Some(bytes) = ndjson_line(&row) else {
                             continue;
                         };
@@ -1309,15 +1319,8 @@ async fn buckets_handler(
             for b in &masked_buckets {
                 let (part, spent) = backend.bucket(b, bits, remaining)?;
                 remaining = remaining.saturating_sub(spent);
-                // Snapshot-backend returns plain tag strings with no origin
-                // (Hydrus PTR has no generation-source concept). Wrap each
-                // string as an OriginTag with origin = None.
-                for (hash, tag_strings) in part {
-                    tags.entry(hash).or_default().extend(
-                        tag_strings
-                            .into_iter()
-                            .map(|tag| OriginTag { tag, origin: None }),
-                    );
+                for (hash, origin_tags) in part {
+                    tags.entry(hash).or_default().extend(origin_tags);
                 }
             }
             // A static snapshot has no sequence: cursor 0 tells the client
@@ -4796,9 +4799,10 @@ mod tests {
                 None,
                 None,
                 crate::domain::DomainConfig::native_only(HashDomain::Blake3),
-                false, // read_only = false
-                None,  // stats_layer
-                None,  // sidecar_count_path
+                false,      // read_only = false
+                None,       // stats_layer
+                None,       // sidecar_count_path
+                Vec::new(), // extra_sidecar_count_paths
             );
 
             // POST /repo/submit with a valid signed submission → 204 No Content.
@@ -4843,9 +4847,10 @@ mod tests {
             None,
             None,
             crate::domain::DomainConfig::native_only(HashDomain::Blake3),
-            true, // read_only
-            None, // stats_layer
-            None, // sidecar_count_path
+            true,       // read_only
+            None,       // stats_layer
+            None,       // sidecar_count_path
+            Vec::new(), // extra_sidecar_count_paths
         );
 
         // GET /repo/caps must succeed (200) — reads are unaffected.
@@ -4971,6 +4976,7 @@ mod tests {
             false,
             None,
             sidecar_count_path,
+            Vec::new(),
         );
 
         let resp = router
@@ -5021,6 +5027,7 @@ mod tests {
             false,
             None,
             sidecar_count_path,
+            Vec::new(),
         );
 
         let resp = router
@@ -5039,6 +5046,141 @@ mod tests {
         assert_eq!(
             caps.count, None,
             "unpopulated sidecar cache with empty native store must yield count: None, got {:?}",
+            caps.count
+        );
+    }
+
+    /// When `sidecar_count_path` is set and the sidecar cached count is lower
+    /// than the native distinct-hash count, caps must advertise the native count
+    /// (#264: max rather than sidecar-only).
+    #[tokio::test]
+    async fn caps_sidecar_advertises_max_of_sidecar_and_native_counts() {
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sc_path = dir.path().join("sidecar_max.db");
+
+        // Build a sidecar with 5 hashes in its count cache (fewer than native).
+        {
+            let s = crate::bridge::sidecar::Sidecar::create(&sc_path).unwrap();
+            // Write 5 distinct hash entries so recompute_bridge_counts → hashes=5.
+            for i in 0u8..5 {
+                let mut h = [0u8; 32];
+                h[0] = i + 1;
+                s.write_tag_set(&h, &[10]).unwrap();
+            }
+            let tx = s.conn().unchecked_transaction().unwrap();
+            s.insert_defs_tags(&[(10, "rating:safe".into())]).unwrap();
+            tx.commit().unwrap();
+            s.recompute_bridge_counts().unwrap();
+            // cache now: hashes=5
+        }
+
+        // Native store with distinct_hash_count = 9 (greater than sidecar's 5).
+        let store_inner = RepoStore::open_in_memory().unwrap();
+        store_inner.write_distinct_hash_count(9).unwrap();
+        let store = Arc::new(Mutex::new(store_inner));
+        let pool = Arc::new(ReadPool::new(vec![Arc::clone(&store)]));
+        let sidecar_count_path = Some(Arc::new(sc_path));
+        let router = app_domains_with_pool(
+            store,
+            pool,
+            1000,
+            None,
+            None,
+            crate::domain::DomainConfig::native_only(HashDomain::Blake3),
+            false,
+            None,
+            sidecar_count_path,
+            Vec::new(),
+        );
+
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri(REPO_CAPS)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "caps must return 200");
+        let body = to_bytes(resp.into_body(), 1024 * 16).await.unwrap();
+        let caps: naiad_netproto::Caps = serde_json::from_slice(&body).unwrap();
+        // sidecar=5, native=9 → must advertise 9 (native wins).
+        assert_eq!(
+            caps.count,
+            Some(9),
+            "caps must advertise max(sidecar=5, native=9)=9, got {:?}",
+            caps.count
+        );
+    }
+
+    /// caps must advertise the max across native, the PTR sidecar, and an extra
+    /// attribution sidecar — here the extra's cached count (7) is the largest.
+    #[tokio::test]
+    async fn caps_folds_extra_sidecar_count_into_max() {
+        use crate::bridge::sidecar::Sidecar;
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        // PTR sidecar cached hashes = 2.
+        let ptr_path = dir.path().join("ptr.db");
+        {
+            let s = Sidecar::create(&ptr_path).unwrap();
+            s.write_tag_set(&[0x01; 32], &[1]).unwrap();
+            s.write_tag_set(&[0x02; 32], &[1]).unwrap();
+            let tx = s.conn().unchecked_transaction().unwrap();
+            s.insert_defs_tags(&[(1, "t".into())]).unwrap();
+            tx.commit().unwrap();
+            s.recompute_bridge_counts().unwrap();
+        }
+        // Extra attribution sidecar cached hashes = 7.
+        let extra_path = dir.path().join("fs.db");
+        {
+            let s = Sidecar::open_or_create_attribution(&extra_path, "fuzzysearch").unwrap();
+            let mut cache = std::collections::HashMap::new();
+            for i in 0u8..7 {
+                let id = s.intern_tag(&mut cache, "artist:x").unwrap();
+                s.merge_tag_ids(&[i; 32], &[id]).unwrap();
+            }
+            s.recompute_bridge_counts().unwrap();
+        }
+
+        let store = Arc::new(Mutex::new(RepoStore::open_in_memory().unwrap()));
+        let pool = Arc::new(ReadPool::new(vec![Arc::clone(&store)]));
+        let router = app_domains_with_pool(
+            store,
+            pool,
+            1000,
+            None,
+            None,
+            crate::domain::DomainConfig::native_only(HashDomain::Blake3),
+            false,
+            None,
+            Some(Arc::new(ptr_path)),
+            vec![Arc::new(extra_path)],
+        );
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri(REPO_CAPS)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = to_bytes(resp.into_body(), 1024 * 16).await.unwrap();
+        let caps: naiad_netproto::Caps = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            caps.count,
+            Some(7),
+            "caps must advertise the max (extra sidecar's 7), got {:?}",
             caps.count
         );
     }

@@ -80,6 +80,12 @@ describe('matchHotkey', () => {
     expect(matchHotkey(ev(' ', { ctrlKey: true }), false)).toBeNull();
   });
 
+  it('bare t opens a tag session when not editable; Ctrl+T stays new-gallery', () => {
+    expect(matchHotkey(new KeyboardEvent('keydown', { key: 't' }), false)).toEqual({ kind: 'tag-files' });
+    expect(matchHotkey(new KeyboardEvent('keydown', { key: 't' }), true)).toBeNull();
+    expect(matchHotkey(new KeyboardEvent('keydown', { key: 't', ctrlKey: true }), false)).toEqual({ kind: 'new-gallery' });
+  });
+
   it('alt/meta disqualify; shift only valid on ctrl+tab; bare keys do not match', () => {
     expect(matchHotkey(ev('w', { ctrlKey: true, altKey: true }), false)).toBeNull();
     expect(matchHotkey(ev('w', { ctrlKey: true, metaKey: true }), false)).toBeNull();

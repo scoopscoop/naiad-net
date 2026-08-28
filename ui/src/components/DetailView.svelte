@@ -1,6 +1,8 @@
 <script lang="ts">
-  import type { FileDto, TagDetail } from '../lib/types';
-  import { tagsDetailed, addTags, removeTags, report as sendReport } from '../lib/api';
+  import type { FileDto, RawTagRow, TagDetail } from '../lib/types';
+  import { tagsDetailed, fileTagsRaw, addTags, removeTags, report as sendReport } from '../lib/api';
+  import { contextMenu } from '../lib/context-menu.svelte';
+  import { buildRawTagMenu } from '../lib/menu-items';
   import { createRejectFlow } from '../lib/reject-flow.svelte';
   import { createPullRemote } from '../lib/pull-remote.svelte';
   import { pullFailure } from '../lib/pull-failure.svelte';
@@ -42,6 +44,63 @@
 
   let tags = $state<TagDetail[]>([]);
   let groups = $derived(groupByCategory(tags, categories.list, (t) => t.tag));
+
+  /** Raw view: the literal stored mapping rows — no sibling/parent resolution,
+   *  all services and statuses. View-only; mutations stay on the display list. */
+  let showRaw = $state(false);
+  let rawTags = $state<RawTagRow[]>([]);
+  let rawSeq = 0;
+  // Server returns one entry per mapping row (sorted by tag then service), so a
+  // tag on N services appears N times — fold to (tag, rows) for display; the
+  // rows carry provenance for the chip's context menu.
+  const rawCounts = $derived.by(() => {
+    const m = new Map<string, RawTagRow[]>();
+    for (const r of rawTags) {
+      const a = m.get(r.tag);
+      if (a) a.push(r);
+      else m.set(r.tag, [r]);
+    }
+    return [...m.entries()];
+  });
+
+  async function copyRawTag(tag: string) {
+    try {
+      await navigator.clipboard.writeText(tag);
+    } catch {
+      // Non-fatal: clipboard permission denial is not actionable from here.
+    }
+  }
+
+  /** Right-click / menu-key on a raw chip: provenance rows + Copy. */
+  function openRawMenu(anchor: { x: number; y: number }, tag: string, rows: RawTagRow[], invoker: HTMLElement) {
+    const items = buildRawTagMenu(tag, rows, { onCopy: () => copyRawTag(tag) });
+    contextMenu.openAt(anchor, items, invoker);
+  }
+
+  function rawChipContext(e: MouseEvent, tag: string, rows: RawTagRow[]) {
+    e.preventDefault();
+    openRawMenu({ x: e.clientX, y: e.clientY }, tag, rows, e.currentTarget as HTMLElement);
+  }
+
+  function rawChipKey(e: KeyboardEvent, tag: string, rows: RawTagRow[]) {
+    if ((e.key === 'F10' && e.shiftKey) || e.key === 'ContextMenu') {
+      e.preventDefault();
+      const el = e.currentTarget as HTMLElement;
+      const r = el.getBoundingClientRect();
+      openRawMenu({ x: r.left, y: r.bottom }, tag, rows, el);
+    }
+  }
+  $effect(() => {
+    const hash = file.hash;
+    // Track `tags` so a mutation's refresh also re-fetches the raw rows.
+    void tags;
+    if (!showRaw) return;
+    rawSeq += 1;
+    const seq = rawSeq;
+    fileTagsRaw(hash)
+      .then((r) => { if (seq === rawSeq && file.hash === hash) rawTags = r; })
+      .catch((e) => { if (seq === rawSeq && file.hash === hash) report(e); });
+  });
   let paneEl = $state<HTMLElement>();
   let paneH = $state(0);
   let newTag = $state('');
@@ -245,8 +304,15 @@
     <h2 title={file.name}>{file.name}</h2>
 
     <h3 class="section between">
-      <span>TAGS · {tags.length}</span>
+      <span>TAGS · {showRaw ? rawCounts.length : tags.length}</span>
       <div class="section-actions">
+        <button
+          class="raw-toggle"
+          class:on={showRaw}
+          onclick={() => (showRaw = !showRaw)}
+          aria-pressed={showRaw}
+          title="Show the literal stored tags — no sibling or parent resolution"
+          aria-label="toggle raw tags">raw</button>
         {#if pull.repoCount > 0}
           <button
             class="pull-remote"
@@ -258,15 +324,38 @@
         {/if}
       </div>
     </h3>
-    <TagGroupList
-      {groups}
-      {busyTag}
-      mutating={busy}
-      fileHash={file.hash}
-      onremove={remove}
-      onreject={reject}
-      {onsearchtag}
-    />
+    {#if showRaw}
+      <ul class="raw-list" aria-label="raw stored tags">
+        {#each rawCounts as [tag, rows] (tag)}
+          <li>
+            <button
+              type="button"
+              class="raw-tag"
+              aria-haspopup="menu"
+              title="Right-click for provenance"
+              oncontextmenu={(e) => rawChipContext(e, tag, rows)}
+              onkeydown={(e) => rawChipKey(e, tag, rows)}
+            >
+              <span class="raw-name">{tag}</span>
+              {#if rows.length > 1}<span class="raw-n">×{rows.length}</span>{/if}
+            </button>
+          </li>
+        {/each}
+        {#if rawCounts.length === 0}
+          <li class="raw-empty">no stored tags</li>
+        {/if}
+      </ul>
+    {:else}
+      <TagGroupList
+        {groups}
+        {busyTag}
+        mutating={busy}
+        fileHash={file.hash}
+        onremove={remove}
+        onreject={reject}
+        {onsearchtag}
+      />
+    {/if}
 
     {#if flow.flash}
       <!-- Transient "Rejected {tag} · Undo" flash — FLASH_MS auto-dismiss, Esc dismisses
@@ -422,6 +511,61 @@
     margin: 6px 0;
     font: 500 11.5px/1.4 var(--mono);
     color: var(--ok);
+  }
+  .raw-toggle {
+    background: none;
+    border: 0;
+    color: var(--text-mute);
+    font: 11px/1 var(--mono);
+    cursor: pointer;
+    padding: 0;
+  }
+  .raw-toggle:hover {
+    color: var(--accent);
+  }
+  .raw-toggle.on {
+    color: var(--accent);
+  }
+  .raw-toggle:focus-visible {
+    outline: 1px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .raw-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  /* Chip style lives on the button so the li stays a pure list slot. */
+  .raw-list li {
+    display: contents;
+  }
+  .raw-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 25px;
+    padding: 0 9px;
+    background: none;
+    border: 1px dashed var(--chip-line);
+    border-radius: 6px;
+    color: var(--text-dim);
+    font: 500 12px/1 var(--mono);
+    cursor: default;
+  }
+  .raw-tag:focus-visible {
+    outline: 1px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .raw-n {
+    font: 600 10px/1 var(--mono);
+    color: var(--text-mute);
+  }
+  .raw-empty {
+    font: 500 11.5px/1.4 var(--mono);
+    color: var(--text-faint);
   }
   /* shared with Inspector.svelte — extract PullButton.svelte if a third consumer appears */
   .pull-remote {

@@ -367,6 +367,62 @@ describe('api client', () => {
     const calledUrl = fetchMock.mock.calls[0][0] as string;
     expect(calledUrl).not.toContain('file=');
   });
+
+  it('reloadPlugins POSTs to /api/plugins/reload', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    await api.reloadPlugins();
+    expect(fetchMock).toHaveBeenCalledWith('/api/plugins/reload', { method: 'POST' });
+  });
+
+  it('pluginConfig GETs /api/plugins/config/<encoded id> and parses response', async () => {
+    const payload = {
+      plugin_id: 'a b',
+      settings: [
+        {
+          key: 'api_key',
+          type: 'string',
+          secret: true,
+          runtime: false,
+          required: true,
+          description: 'API key',
+          value: 'secret123',
+          is_default: false,
+        },
+      ],
+    };
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(jsonResponse(payload));
+    const result = await api.pluginConfig('a b');
+    expect(fetchMock).toHaveBeenCalledWith('/api/plugins/config/a%20b');
+    expect(result.plugin_id).toBe('a b');
+    expect(result.settings).toHaveLength(1);
+    expect(result.settings[0].key).toBe('api_key');
+    expect(result.settings[0].value).toBe('secret123');
+  });
+
+  it('setPluginConfig POSTs {key, value} with JSON content-type', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    await api.setPluginConfig('my-plugin', 'rate_limit', '60');
+    expect(fetchMock).toHaveBeenCalledWith('/api/plugins/config/my-plugin', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key: 'rate_limit', value: '60' }),
+    });
+  });
+
+  it('setPluginConfig surfaces the server error body on non-2xx', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('setting "rate_limit_per_min": value 5000 exceeds maximum 60', { status: 400 }),
+    );
+    await expect(api.setPluginConfig('my-plugin', 'rate_limit_per_min', '5000')).rejects.toThrow(
+      /exceeds maximum 60/,
+    );
+  });
 });
 
 describe('scanStream', () => {
@@ -623,5 +679,356 @@ describe('pullFileTagsStream', () => {
     expect(arg.window).toBeUndefined();
     // Core fields still intact.
     expect(arg).toMatchObject({ repo: 'r1', phase: 'chunk', bytes: 300000 });
+  });
+});
+
+describe('tagSessionStream', () => {
+  function sseResponse(frames: string[]): Response {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const enc = new TextEncoder();
+        for (const f of frames) controller.enqueue(enc.encode(f));
+        controller.close();
+      },
+    });
+    return new Response(body, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  }
+
+  it('dispatches result then summary, no callbacks after summary (terminal)', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      sseResponse([
+        'event: result\ndata: {"hash":"abc","tags":["character:samus"],"index":1,"total":2}\n\n',
+        'event: result\ndata: {"hash":"def","tags":[],"index":2,"total":2}\n\n',
+        'event: summary\ndata: {"files":2,"results":1,"no_results":1,"errors":0}\n\n',
+      ]),
+    );
+    const onResult = vi.fn();
+    const summary = await new Promise<unknown>((resolve) => {
+      api.tagSessionStream('plug-1', ['abc', 'def'], {
+        onResult,
+        onFileError: vi.fn(),
+        onSummary: (s) => resolve(s),
+        onError: (m) => resolve(new Error(m)),
+      });
+    });
+
+    expect(onResult).toHaveBeenCalledTimes(2);
+    expect(onResult).toHaveBeenNthCalledWith(1, { hash: 'abc', tags: ['character:samus'], index: 1, total: 2 });
+    expect(onResult).toHaveBeenNthCalledWith(2, { hash: 'def', tags: [], index: 2, total: 2 });
+    expect(summary).toMatchObject({ files: 2, results: 1, no_results: 1, errors: 0 });
+  });
+
+  it('POSTs plugin_id and hashes to the correct endpoint', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      sseResponse([
+        'event: summary\ndata: {"files":0,"results":0,"no_results":0,"errors":0}\n\n',
+      ]),
+    );
+    await new Promise<void>((resolve) => {
+      api.tagSessionStream('my-plugin', ['hash1', 'hash2'], {
+        onResult: vi.fn(),
+        onFileError: vi.fn(),
+        onSummary: () => resolve(),
+        onError: () => resolve(),
+      });
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/tagger/session/stream',
+      expect.objectContaining({
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ plugin_id: 'my-plugin', hashes: ['hash1', 'hash2'] }),
+      }),
+    );
+  });
+
+  it('durable session omits hashes from the body and sends only plugin_id + session_id', async () => {
+    // §9.8: the daemon persists the file list at create time, so a durable stream
+    // request carries no `hashes` — dropping the ~6MB JSON.stringify of a 90k-file
+    // array off the main thread on the initial open and on every reconnect.
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      sseResponse([
+        'event: summary\ndata: {"files":0,"results":0,"no_results":0,"errors":0}\n\n',
+      ]),
+    );
+    await new Promise<void>((resolve) => {
+      api.tagSessionStream('my-plugin', ['hash1', 'hash2', 'hash3'], {
+        onResult: vi.fn(),
+        onFileError: vi.fn(),
+        onSummary: () => resolve(),
+        onError: () => resolve(),
+      }, 42);
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/tagger/session/stream',
+      expect.objectContaining({
+        body: JSON.stringify({ plugin_id: 'my-plugin', session_id: 42 }),
+      }),
+    );
+    // The hashes array must not appear anywhere in the serialized body.
+    const sentBody = fetchMock.mock.calls[0]![1]!.body as string;
+    expect(sentBody).not.toContain('hash1');
+    expect(sentBody).not.toContain('hashes');
+  });
+
+  it('durable session with sendHashes=true sends the explicit subset alongside session_id', async () => {
+    // §9.22: an errored-only retry must stream just the failed hashes, so it
+    // overrides the §9.8 omission and sends both session_id and the subset —
+    // the daemon streams only those files and still persists their cursor rows.
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      sseResponse([
+        'event: summary\ndata: {"files":0,"results":0,"no_results":0,"errors":0}\n\n',
+      ]),
+    );
+    await new Promise<void>((resolve) => {
+      api.tagSessionStream('my-plugin', ['bad1', 'bad2'], {
+        onResult: vi.fn(),
+        onFileError: vi.fn(),
+        onSummary: () => resolve(),
+        onError: () => resolve(),
+      }, 42, true);
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/tagger/session/stream',
+      expect.objectContaining({
+        body: JSON.stringify({ plugin_id: 'my-plugin', session_id: 42, hashes: ['bad1', 'bad2'] }),
+      }),
+    );
+  });
+
+  it('file_error is non-fatal — stream continues to subsequent result and summary', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      sseResponse([
+        'event: file_error\ndata: {"hash":"bad","message":"tagger failed","index":1,"total":2}\n\n',
+        'event: result\ndata: {"hash":"good","tags":["tag:a"],"index":2,"total":2}\n\n',
+        'event: summary\ndata: {"files":2,"results":1,"no_results":0,"errors":1}\n\n',
+      ]),
+    );
+    const onFileError = vi.fn();
+    const onResult = vi.fn();
+    const summary = await new Promise<unknown>((resolve) => {
+      api.tagSessionStream('plug-1', ['bad', 'good'], {
+        onResult,
+        onFileError,
+        onSummary: (s) => resolve(s),
+        onError: (m) => resolve(new Error(m)),
+      });
+    });
+
+    expect(onFileError).toHaveBeenCalledOnce();
+    expect(onFileError).toHaveBeenCalledWith({ hash: 'bad', message: 'tagger failed', index: 1, total: 2 });
+    expect(onResult).toHaveBeenCalledOnce();
+    expect(onResult).toHaveBeenCalledWith({ hash: 'good', tags: ['tag:a'], index: 2, total: 2 });
+    expect(summary).toMatchObject({ files: 2, results: 1, errors: 1 });
+  });
+
+  it('error event dispatches onError once and is terminal', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      sseResponse(['event: error\ndata: {"message":"unknown plugin"}\n\n']),
+    );
+    const onResult = vi.fn();
+    const message = await new Promise<string>((resolve) => {
+      api.tagSessionStream('bad-plugin', ['x'], {
+        onResult,
+        onFileError: vi.fn(),
+        onSummary: () => resolve('unexpected summary'),
+        onError: (m) => resolve(m),
+      });
+    });
+    expect(message).toBe('unknown plugin');
+    expect(onResult).not.toHaveBeenCalled();
+  });
+
+  it('abort closer suppresses callbacks for frames arriving after close', async () => {
+    // Stream never enqueues — simulates a long-running session.
+    const body = new ReadableStream<Uint8Array>({ start() { /* never enqueues */ } });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    );
+    const onError = vi.fn();
+    const close = api.tagSessionStream('plug-1', ['x'], {
+      onResult: vi.fn(),
+      onFileError: vi.fn(),
+      onSummary: vi.fn(),
+      onError,
+    });
+    // Abort synchronously before any microtask reads from the stream.
+    close();
+    // Drain the microtask queue so the async IIFE can run to completion.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  // Regression (Fix 3): durable sessions must retry on HTTP 5xx; 4xx fails fast.
+  it('durable session retries on HTTP 503 then succeeds', async () => {
+    vi.useFakeTimers();
+    const enc = new TextEncoder();
+    let call = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      call++;
+      if (call === 1) return new Response('Service Unavailable', { status: 503 });
+      const successBody = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(enc.encode(
+            'event: summary\ndata: {"files":1,"results":1,"no_results":0,"errors":0}\n\n',
+          ));
+          controller.close();
+        },
+      });
+      return new Response(successBody, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+    const onError = vi.fn();
+    let resolveResult!: (v: unknown) => void;
+    const resultP = new Promise<unknown>((resolve) => { resolveResult = resolve; });
+    api.tagSessionStream(
+      'plug-1',
+      ['x'],
+      {
+        onResult: vi.fn(),
+        onFileError: vi.fn(),
+        onSummary: (s) => resolveResult(s),
+        onError: (m) => { onError(m); resolveResult(new Error(m)); },
+        onReconnecting: vi.fn(),
+      },
+      /* sessionId */ 42,
+    );
+    // Run all pending timers (the backoff setTimeout) then drain microtasks.
+    await vi.runAllTimersAsync();
+    const summary = await resultP;
+    vi.useRealTimers();
+    expect(onError).not.toHaveBeenCalled();
+    expect(summary).toMatchObject({ files: 1, results: 1 });
+  });
+
+  it('non-durable session (sessionId null) fails fast on HTTP 503', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('error body', { status: 503 }),
+    );
+    const message = await new Promise<string>((resolve) => {
+      api.tagSessionStream('plug-1', ['x'], {
+        onResult: vi.fn(),
+        onFileError: vi.fn(),
+        onSummary: () => resolve('unexpected summary'),
+        onError: (m) => resolve(m),
+      }); // no sessionId → null/undefined
+    });
+    // Must fail immediately without retrying.
+    expect(message).toBe('error body');
+  });
+
+  it('durable session fails fast on HTTP 404 (4xx, not retryable)', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('not found', { status: 404 }),
+    );
+    const message = await new Promise<string>((resolve) => {
+      api.tagSessionStream(
+        'plug-1',
+        ['x'],
+        {
+          onResult: vi.fn(),
+          onFileError: vi.fn(),
+          onSummary: () => resolve('unexpected summary'),
+          onError: (m) => resolve(m),
+        },
+        /* sessionId */ 42,
+      );
+    });
+    expect(message).toBe('not found');
+  });
+
+  // Regression: a large-session reconnect replays every done pair up front, so a
+  // single read chunk can carry thousands of frames. The drain loop yields the
+  // main thread every FRAME_YIELD_N frames; this must not drop, reorder, or
+  // duplicate any frame across the yields.
+  it('delivers every frame in order when one chunk exceeds the yield batch', async () => {
+    const N = 600; // > FRAME_YIELD_N (256) → forces two mid-chunk yields
+    const frames: string[] = [];
+    for (let i = 0; i < N; i++) {
+      frames.push(`event: result\ndata: {"hash":"h${i}","tags":[],"index":${i + 1},"total":${N}}\n\n`);
+    }
+    frames.push(`event: summary\ndata: {"files":${N},"results":0,"no_results":${N},"errors":0}\n\n`);
+    // Enqueue the entire replay as ONE chunk so all frames land in a single
+    // reader.read() and the yield path is exercised.
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(frames.join('')));
+        controller.close();
+      },
+    });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    );
+    const seen: number[] = [];
+    const summary = await new Promise<unknown>((resolve) => {
+      api.tagSessionStream(
+        'plug-1',
+        frames.map((_, i) => `h${i}`),
+        {
+          onResult: (r) => seen.push(r.index),
+          onFileError: vi.fn(),
+          onSummary: (s) => resolve(s),
+          onError: (m) => resolve(new Error(m)),
+        },
+        /* sessionId */ 7,
+      );
+    });
+    expect(summary).toMatchObject({ files: N });
+    expect(seen).toHaveLength(N);
+    // Strictly increasing 1..N — no drops, dupes, or reordering across yields.
+    expect(seen).toEqual(Array.from({ length: N }, (_, i) => i + 1));
+  });
+
+  // Regression: the durable request body is serialized once and the identical
+  // string is reused on every reconnect attempt (no repeated main-thread
+  // JSON.stringify). Since §9.8 the durable body omits `hashes` (the daemon loads
+  // them from the session), so the reused string is tiny — but the reuse invariant
+  // still holds and matters for any body the client does build.
+  it('reuses the identical request body across a reconnect', async () => {
+    vi.useFakeTimers();
+    const enc = new TextEncoder();
+    let call = 0;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      call++;
+      if (call === 1) {
+        // Body ends with no terminal event → durable session reconnects.
+        const b = new ReadableStream<Uint8Array>({ start(c) { c.close(); } });
+        return new Response(b, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      const b = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(enc.encode('event: summary\ndata: {"files":1,"results":1,"no_results":0,"errors":0}\n\n'));
+          c.close();
+        },
+      });
+      return new Response(b, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    });
+    let resolveDone!: (v: unknown) => void;
+    const doneP = new Promise<unknown>((resolve) => { resolveDone = resolve; });
+    api.tagSessionStream(
+      'plug-1',
+      ['aaa', 'bbb'],
+      {
+        onResult: vi.fn(),
+        onFileError: vi.fn(),
+        onSummary: (s) => resolveDone(s),
+        onError: (m) => resolveDone(new Error(m)),
+        onReconnecting: vi.fn(),
+      },
+      /* sessionId */ 9,
+    );
+    await vi.runAllTimersAsync();
+    await doneP;
+    vi.useRealTimers();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const body1 = (fetchMock.mock.calls[0][1] as RequestInit).body;
+    const body2 = (fetchMock.mock.calls[1][1] as RequestInit).body;
+    expect(body1).toBe(JSON.stringify({ plugin_id: 'plug-1', session_id: 9 }));
+    expect(body2).toBe(body1); // identical string reused, not re-serialized differently
   });
 });

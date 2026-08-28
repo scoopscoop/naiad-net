@@ -42,6 +42,8 @@
     oncopyhashes?: (hashes: string[]) => void;
     /** Copy filesystem paths to the clipboard (menu "Copy path(s)"). */
     oncopypaths?: (paths: string[]) => void;
+    /** Open a tag session for a set of hashes (menu "Tag files…"). */
+    ontagfiles?: (hashes: string[]) => void;
     /** Select every file in the active gallery (menu "Select all"). */
     onselectall?: () => void;
     /** Re-run the current tab's search (menu "Refresh"). */
@@ -68,6 +70,7 @@
     onpulltags = () => {},
     oncopyhashes = () => {},
     oncopypaths = () => {},
+    ontagfiles = () => {},
     onselectall = () => {},
     onrefresh = () => {},
   }: Props = $props();
@@ -399,6 +402,7 @@
       onOpen: () => open(file, index),
       onQuickLook: () => { focus(file, index); onquicklook(file, index); },
       onPullTags: () => onpulltags(hashes),
+      onTagFiles: () => ontagfiles(hashes),
       onCopyHashes: () => oncopyhashes(hashes),
       onCopyPaths: () => oncopypaths(paths),
     });

@@ -33,4 +33,29 @@ describe('createPullFailure', () => {
     pf.dismiss();
     expect(pf.current).toBeNull();
   });
+
+  // A6: retry thunk plumbing.
+  it('retry starts null and stays null when raise() is given no thunk', () => {
+    const pf = createPullFailure();
+    expect(pf.retry).toBeNull();
+    pf.raise({ kind: 'fatal', message: 'boom' });
+    expect(pf.retry).toBeNull();
+  });
+
+  it('raise() stores the retry thunk and dismiss() clears it', () => {
+    const pf = createPullFailure();
+    const thunk = () => {};
+    pf.raise({ kind: 'repo', repos: ['ptr'], message: 'err' }, thunk);
+    expect(pf.retry).toBe(thunk);
+    pf.dismiss();
+    expect(pf.retry).toBeNull();
+  });
+
+  it('a raise() without a thunk clears a previously stored retry (latest wins)', () => {
+    const pf = createPullFailure();
+    pf.raise({ kind: 'repo', repos: ['a'], message: 'err a' }, () => {});
+    expect(pf.retry).not.toBeNull();
+    pf.raise({ kind: 'fatal', message: 'fatal err' });
+    expect(pf.retry).toBeNull();
+  });
 });

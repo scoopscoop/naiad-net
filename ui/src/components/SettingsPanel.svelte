@@ -2,13 +2,14 @@
   import { onMount, tick } from 'svelte';
   import type { BackupSummary, ImportProgress, RelationsImportSummary, RelationsProgress, RepoDto, ScanSummary, SourceImportSummary } from '../lib/types';
   import { view, LEVEL_MIN, LEVEL_MAX } from '../lib/settings.svelte';
-  import { addRepo, backup, hydrusConfig, hydrusConfigure, hydrusRelationsStream, listRepos, removeRepo, setRepoQueryBits, sourceImport, sourceImportStream } from '../lib/api';
-  import { crowdForBits, effectiveBits, softCapBits, bytesPerLookup, formatBytes,
+  import { addRepo, backup, hydrusConfig, hydrusConfigure, hydrusRelationsStream, listRepos, reattachRepo, removeRepo, setRepoQueryBits, sourceImport, sourceImportStream } from '../lib/api';
+  import { crowdForBits, crowdStops, effectiveBits, bytesPerLookup, formatBytes,
            CROWD_FLOOR, SERVER_FLOOR_BITS, MAX_BITS } from '../lib/crowd';
   import { activity } from '../lib/activity.svelte';
   import FoldersSection from './FoldersSection.svelte';
   import TagCategoriesSection from './TagCategoriesSection.svelte';
   import Icon from './Icon.svelte';
+  import PluginList from './PluginList.svelte';
   import { trapFocus } from '../lib/focus-trap';
 
   interface Props {
@@ -250,6 +251,53 @@
     }
   }
 
+  // Detached services (#240): unsubscribed rows whose kept tags still show in
+  // every read. Purge is the only removal that means anything for them; the
+  // confirm state is separate from confirmRemove so the copy can be explicit
+  // about deleting kept tags.
+  let confirmPurge = $state<string | null>(null);
+  let reattachFor = $state<string | null>(null);
+  let reattachUrl = $state('');
+
+  async function doPurgeDetached(name: string) {
+    // Purging a large repo deletes hundreds of thousands of rows and can take
+    // seconds; flag busy so the confirm button reads "purging…" and never
+    // looks idle mid-delete (CLAUDE.md "Progress & logging for long / bulk work").
+    repoBusy = true;
+    repoError = null;
+    try {
+      await removeRepo(name, true);
+      confirmPurge = null;
+      markSaved();
+      await refreshRepos();
+    } catch (e) {
+      repoError = e instanceof Error ? e.message : String(e);
+    } finally {
+      repoBusy = false;
+    }
+  }
+
+  async function doReattach(name: string) {
+    const url = reattachUrl.trim();
+    if (!url) {
+      repoError = 'url is required';
+      return;
+    }
+    repoBusy = true;
+    repoError = null;
+    try {
+      await reattachRepo(name, url);
+      reattachFor = null;
+      reattachUrl = '';
+      markSaved();
+      await refreshRepos();
+    } catch (e) {
+      repoError = e instanceof Error ? e.message : String(e);
+    } finally {
+      repoBusy = false;
+    }
+  }
+
   $effect(() => {
     if (tab === 'sync') void refreshRepos();
   });
@@ -463,6 +511,55 @@
             {/if}
             {#each repos as repo (repo.name)}
               <div class="row repo-row">
+                {#if repo.detached}
+                  <!-- Detached service (#240): unsubscribed, but its kept tags
+                       still show in every read. Surface it so the tags are
+                       addressable: purge deletes them, re-attach re-subscribes
+                       under the kept name (same URL rules as add). -->
+                  <span class="repo-id"><span class="repo-name">{repo.name}</span> <span class="repo-detached">detached</span></span>
+                  <span class="repo-width">{(repo.kept_mappings ?? 0).toLocaleString()} tags kept and still shown</span>
+                  {#if confirmPurge === repo.name}
+                    <span class="repo-confirm">
+                      <span class="purge-opt">delete its {(repo.kept_mappings ?? 0).toLocaleString()} kept tags?</span>
+                      <button
+                        class="action-btn"
+                        aria-label={`confirm purge ${repo.name}`}
+                        use:focusOnMount
+                        disabled={repoBusy}
+                        onclick={() => doPurgeDetached(repo.name)}>{repoBusy ? 'purging…' : 'confirm'}</button>
+                      <button
+                        class="ghost-btn"
+                        aria-label={`cancel purge ${repo.name}`}
+                        disabled={repoBusy}
+                        onclick={() => (confirmPurge = null)}>cancel</button>
+                    </span>
+                  {:else if reattachFor === repo.name}
+                    <span class="repo-confirm">
+                      <input type="text" class="text-input" aria-label={`re-attach url for ${repo.name}`}
+                        placeholder="http://host:port" bind:value={reattachUrl} use:focusOnMount />
+                      <button
+                        class="action-btn"
+                        aria-label={`confirm re-attach ${repo.name}`}
+                        disabled={repoBusy}
+                        onclick={() => doReattach(repo.name)}>re-attach</button>
+                      <button
+                        class="ghost-btn"
+                        aria-label={`cancel re-attach ${repo.name}`}
+                        onclick={() => { reattachFor = null; reattachUrl = ''; }}>cancel</button>
+                    </span>
+                  {:else}
+                    <span class="repo-confirm">
+                      <button
+                        class="ghost-btn"
+                        aria-label={`re-attach repo ${repo.name}`}
+                        onclick={() => { reattachFor = repo.name; reattachUrl = ''; confirmPurge = null; }}>re-attach</button>
+                      <button
+                        class="ghost-btn danger"
+                        aria-label={`purge repo ${repo.name}`}
+                        onclick={() => { confirmPurge = repo.name; reattachFor = null; }}>purge tags</button>
+                    </span>
+                  {/if}
+                {:else}
                 <span class="repo-id"><span class="repo-name">{repo.name}</span> <span class="repo-url">{repo.url}</span></span>
                 {#if repo.advertised_bits == null}
                   <span class="repo-width">no bucketing yet — pulled whole, or awaiting first handshake</span>
@@ -487,26 +584,35 @@
                   {@const N = repo.count}
                   {@const eff = effectiveBits(repo.advertised_bits, currentBits(repo), repo.min_query_bits)}
                   {@const naked = nakedFor(repo)}
-                  <!-- The slider tracks the EFFECTIVE width (what actually sets the
-                       crowd), not the raw ceiling — so the handle and the readout
-                       always agree. floorBits: can't pull coarser than the server
-                       floor. hiNonNaked: finest width still ≥ CROWD_FLOOR that the
-                       repo serves. Inverted axis: dragging right = coarser = more
-                       cover crowd. Saving stores the chosen width as the ceiling. -->
+                  <!-- Bit widths quantize the crowd by powers of two, so the real
+                       choice set is a handful of discrete stops (#241), coarsest
+                       (biggest crowd) first: bounded by the server floor (it refuses
+                       coarser — that's the crowd cap) and the advertised width, and
+                       truncated after the first "≈1 file" stop so there is no dead
+                       zone. Saving stores the chosen width as the ceiling. -->
                   {@const floorBits = Math.max(SERVER_FLOOR_BITS, repo.min_query_bits ?? SERVER_FLOOR_BITS)}
-                  {@const hiNonNaked = Math.max(floorBits, Math.min(repo.advertised_bits ?? MAX_BITS, softCapBits(N)))}
-                  {@const hi = naked ? MAX_BITS : hiNonNaked}
-                  {@const displayBits = Math.min(Math.max(eff, floorBits), hi)}
+                  {@const stops = crowdStops(N, floorBits, repo.advertised_bits)}
+                  {@const nonNaked = stops.filter((s) => !s.naked)}
+                  {@const hiNonNaked = nonNaked.length > 0 ? nonNaked[nonNaked.length - 1].bits : floorBits}
+                  {@const visible = naked ? stops : nonNaked}
+                  {@const selBits = Math.min(Math.max(eff, (visible[0]?.bits ?? floorBits)), visible[visible.length - 1]?.bits ?? floorBits)}
                   <div class="repo-crowd">
-                    <label>Cover crowd
-                      <input type="range" min={floorBits} max={hi}
-                        value={floorBits + hi - displayBits}
-                        onchange={(e) => saveBits(repo, floorBits + hi - +e.currentTarget.value)} />
-                    </label>
+                    <span class="crowd-label">Cover crowd</span>
+                    <div class="crowd-stops" role="radiogroup" aria-label="cover crowd for {repo.name}">
+                      {#each visible as s (s.bits)}
+                        <label class="crowd-stop" class:naked={s.naked} class:on={s.bits === selBits}
+                          title="{s.bits}-bit buckets · ~{formatBytes(bytesPerLookup(N, s.bits))} per file looked up">
+                          <input type="radio" name="crowd-{repo.name}" value={s.bits}
+                            checked={s.bits === selBits}
+                            onchange={() => saveBits(repo, s.bits)} />
+                          {s.crowd.toLocaleString()}
+                        </label>
+                      {/each}
+                    </div>
                     <span class="crowd-readout">
-                      ≈ {crowdForBits(N, eff).toLocaleString()} cover files · ~{formatBytes(bytesPerLookup(N, eff))} per file looked up
-                      {#if currentBits(repo) > (repo.advertised_bits ?? currentBits(repo))}
-                        <span class="soon">(repo serves {repo.advertised_bits}-bit buckets — larger ceiling has no effect here)</span>
+                      ≈ {crowdForBits(N, selBits).toLocaleString()} cover files hide each hash · ~{formatBytes(bytesPerLookup(N, selBits))} per file looked up
+                      {#if selBits === floorBits}
+                        <span class="soon">(server floor — the repo refuses coarser buckets)</span>
                       {/if}
                     </span>
                     <label class="naked-opt">
@@ -542,6 +648,7 @@
                     aria-label={`remove repo ${repo.name}`}
                     onclick={() => { confirmRemove = repo.name; purgeOnRemove = false; }}>remove</button>
                 {/if}
+                {/if}
               </div>
             {/each}
             <div class="row repo-add">
@@ -553,106 +660,109 @@
             {/if}
           </section>
         {:else if tab === 'plugins'}
-          <section>
-            <h3>Hydrus import</h3>
-            <div class="row">
-              <span>Hydrus DB directory</span>
-              <span class="dir-pick">
-                {#if isTauri}
-                  <button
-                    type="button"
-                    class="action-btn"
-                    aria-label="choose Hydrus DB folder"
-                    onclick={chooseHydrusDir}>Choose folder</button>
-                {/if}
+          {#snippet hydrusBody()}
+            <section>
+              <h3>Hydrus import</h3>
+              <div class="row">
+                <span>Hydrus DB directory</span>
+                <span class="dir-pick">
+                  {#if isTauri}
+                    <button
+                      type="button"
+                      class="action-btn"
+                      aria-label="choose Hydrus DB folder"
+                      onclick={chooseHydrusDir}>Choose folder</button>
+                  {/if}
+                  <input
+                    type="text"
+                    class="text-input"
+                    aria-label="Hydrus DB directory"
+                    bind:value={hydrusDir}
+                    placeholder="/path/to/hydrus/db" />
+                </span>
+              </div>
+              <label class="row">
+                <span>Tag service IDs (comma-separated, empty = all)</span>
                 <input
                   type="text"
                   class="text-input"
-                  aria-label="Hydrus DB directory"
-                  bind:value={hydrusDir}
-                  placeholder="/path/to/hydrus/db" />
-              </span>
-            </div>
-            <label class="row">
-              <span>Tag service IDs (comma-separated, empty = all)</span>
-              <input
-                type="text"
-                class="text-input"
-                aria-label="tag service IDs"
-                bind:value={hydrusServices}
-                placeholder="1, 2, 3" />
-            </label>
-            <div class="row">
-              <span></span>
-              <button class="action-btn" onclick={saveHydrusConfig}>Save</button>
-            </div>
-            {#if configError}
-              <p class="import-error">{configError}</p>
-            {/if}
-          </section>
-          <section>
-            <h3>Import tags</h3>
-            <div class="row">
-              <span>Pull Hydrus tags for files already in my library</span>
-              <button
-                class="action-btn"
-                onclick={() => runImport(true)}
-                disabled={importBusy}>
-                {importBusy ? 'Importing…' : 'Import for my library'}
-              </button>
-            </div>
-            <div class="row">
-              <span>Import every Hydrus-owned file plus the tag-relation graph</span>
-              <button
-                class="action-btn"
-                onclick={() => runImport(false)}
-                disabled={importBusy}>
-                {importBusy ? 'Importing…' : 'Import all files'}
-              </button>
-            </div>
-            <div class="row">
-              <span>Pull the tag alias/hierarchy graph (typo→canonical merges for all your tags)</span>
-              <button
-                class="action-btn"
-                onclick={runRelationsPull}
-                disabled={importBusy}>
-                {importBusy ? 'Importing…' : 'Pull tag relations'}
-              </button>
-            </div>
-            <p class="import-note">
-              The library import is bounded by your collection and applies tags file-by-file; the
-              full import can be very large on big sources like the PTR. The UI stays responsive
-              either way. Relations are independent of the tag imports and canonicalize tags
-              pulled before or after; safe to re-run.
-            </p>
-            {#if importProgress}
-              <p class="import-result" role="status">
-                Importing… {importProgress.files}/{importProgress.total} files,
-                {importProgress.mappings} tags applied.
+                  aria-label="tag service IDs"
+                  bind:value={hydrusServices}
+                  placeholder="1, 2, 3" />
+              </label>
+              <div class="row">
+                <span></span>
+                <button class="action-btn" onclick={saveHydrusConfig}>Save</button>
+              </div>
+              {#if configError}
+                <p class="import-error">{configError}</p>
+              {/if}
+            </section>
+            <section>
+              <h3>Import tags</h3>
+              <div class="row">
+                <span>Pull Hydrus tags for files already in my library</span>
+                <button
+                  class="action-btn"
+                  onclick={() => runImport(true)}
+                  disabled={importBusy}>
+                  {importBusy ? 'Importing…' : 'Import for my library'}
+                </button>
+              </div>
+              <div class="row">
+                <span>Import every Hydrus-owned file plus the tag-relation graph</span>
+                <button
+                  class="action-btn"
+                  onclick={() => runImport(false)}
+                  disabled={importBusy}>
+                  {importBusy ? 'Importing…' : 'Import all files'}
+                </button>
+              </div>
+              <div class="row">
+                <span>Pull the tag alias/hierarchy graph (typo→canonical merges for all your tags)</span>
+                <button
+                  class="action-btn"
+                  onclick={runRelationsPull}
+                  disabled={importBusy}>
+                  {importBusy ? 'Importing…' : 'Pull tag relations'}
+                </button>
+              </div>
+              <p class="import-note">
+                The library import is bounded by your collection and applies tags file-by-file; the
+                full import can be very large on big sources like the PTR. The UI stays responsive
+                either way. Relations are independent of the tag imports and canonicalize tags
+                pulled before or after; safe to re-run.
               </p>
-            {/if}
-            {#if importResult}
-              <p class="import-result">
-                Imported: {importResult.siblings} siblings, {importResult.parents} parents,
-                {importResult.mappings_staged} mappings ({importResult.mappings_resolved} resolved),
-                {importResult.sha256_backfilled} files hashed.
-              </p>
-            {/if}
-            {#if relationsProgress}
-              <p class="import-result" role="status">
-                Pulling relations… {relationsProgress.edges_done}/{relationsProgress.edges_total} edges,
-                {relationsProgress.siblings} siblings, {relationsProgress.parents} parents.
-              </p>
-            {/if}
-            {#if relationsResult}
-              <p class="import-result">
-                Imported {relationsResult.siblings} siblings, {relationsResult.parents} parents.
-              </p>
-            {/if}
-            {#if importError}
-              <p class="import-error">{importError}</p>
-            {/if}
-          </section>
+              {#if importProgress}
+                <p class="import-result" role="status">
+                  Importing… {importProgress.files}/{importProgress.total} files,
+                  {importProgress.mappings} tags applied.
+                </p>
+              {/if}
+              {#if importResult}
+                <p class="import-result">
+                  Imported: {importResult.siblings} siblings, {importResult.parents} parents,
+                  {importResult.mappings_staged} mappings ({importResult.mappings_resolved} resolved),
+                  {importResult.sha256_backfilled} files hashed.
+                </p>
+              {/if}
+              {#if relationsProgress}
+                <p class="import-result" role="status">
+                  Pulling relations… {relationsProgress.edges_done}/{relationsProgress.edges_total} edges,
+                  {relationsProgress.siblings} siblings, {relationsProgress.parents} parents.
+                </p>
+              {/if}
+              {#if relationsResult}
+                <p class="import-result">
+                  Imported {relationsResult.siblings} siblings, {relationsResult.parents} parents.
+                </p>
+              {/if}
+              {#if importError}
+                <p class="import-error">{importError}</p>
+              {/if}
+            </section>
+          {/snippet}
+          <PluginList {hydrusBody} />
         {/if}
       </div>
     </div>
@@ -964,6 +1074,18 @@
     outline: 1px solid var(--accent);
     outline-offset: 2px;
   }
+  .ghost-btn.danger:hover {
+    color: var(--err);
+  }
+  /* Detached badge (#240): a muted dashed tag marking an unsubscribed row. */
+  .repo-detached {
+    font: 600 10px/1 var(--mono);
+    letter-spacing: 0.06em;
+    color: var(--warn);
+    border: 1px dashed var(--warn);
+    border-radius: 5px;
+    padding: 2px 5px;
+  }
   .purge-opt {
     display: inline-flex;
     gap: 6px;
@@ -994,6 +1116,53 @@
   .crowd-readout {
     font: 11px/1.4 var(--mono);
     color: var(--text-faint);
+  }
+  .crowd-label {
+    font: 11px/1 var(--mono);
+    color: var(--text-faint);
+  }
+  .crowd-stops {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  /* Chip-style radio stop; the input stays for keyboard/AT, visually hidden. */
+  .crowd-stop {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
+    padding: 0 8px;
+    border: 1px solid var(--line-soft);
+    border-radius: 6px;
+    font: 500 11px/1 var(--mono);
+    color: var(--text-mute);
+    cursor: pointer;
+  }
+  .crowd-stop input[type='radio'] {
+    position: absolute;
+    opacity: 0;
+    width: 1px;
+    height: 1px;
+  }
+  .crowd-stop:hover {
+    color: var(--text);
+    border-color: var(--chip-line);
+  }
+  .crowd-stop.on {
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+  .crowd-stop.naked {
+    border-style: dashed;
+    color: var(--warn);
+  }
+  .crowd-stop.naked.on {
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+  .crowd-stop:focus-within {
+    outline: 1px solid var(--accent);
+    outline-offset: 2px;
   }
   .naked-opt {
     display: inline-flex;

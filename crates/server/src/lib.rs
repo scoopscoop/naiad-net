@@ -119,6 +119,7 @@ pub async fn serve_with_shutdown_domains(
     read_only: bool,
     stats_layer: Option<StatsLayer>,
     sidecar_count_path: Option<Arc<std::path::PathBuf>>,
+    extra_sidecar_count_paths: Vec<Arc<std::path::PathBuf>>,
     shutdown: impl Future<Output = ()> + Send + 'static,
     drain_cap: Duration,
 ) -> anyhow::Result<()> {
@@ -190,7 +191,7 @@ pub async fn serve_with_shutdown_domains(
         result = async {
             axum::serve(
                 listener,
-                http::app_domains_with_pool(shared, read_pool, k, repo_key, name, domains, read_only, stats_layer, sidecar_count_path)
+                http::app_domains_with_pool(shared, read_pool, k, repo_key, name, domains, read_only, stats_layer, sidecar_count_path, extra_sidecar_count_paths)
                     .into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(graceful_fut)
@@ -257,6 +258,7 @@ pub async fn serve_with_shutdown(
         false,
         None,
         None,
+        Vec::new(),
         shutdown,
         drain_cap,
     )

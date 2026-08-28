@@ -148,6 +148,66 @@ describe('PullFailureModal', () => {
     document.body.removeChild(trigger);
   });
 
+  // A6: retry affordance.
+  it('no Retry pull button when onretry is absent', async () => {
+    render(PullFailureModal, { kind: 'fatal', message: 'stream error', ondismiss: vi.fn() });
+    await tick();
+    expect(screen.queryByRole('button', { name: 'Retry pull' })).toBeNull();
+  });
+
+  it('renders a Retry pull button that calls onretry when onretry is provided', async () => {
+    const onretry = vi.fn();
+    render(PullFailureModal, {
+      kind: 'repo',
+      repos: ['ptr'],
+      message: 'connection refused',
+      ondismiss: vi.fn(),
+      onretry,
+    });
+    await tick();
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry pull' }));
+    expect(onretry).toHaveBeenCalledTimes(1);
+  });
+
+  it('Retry pull button (not Dismiss) has focus after mount when retry is offered', async () => {
+    render(PullFailureModal, {
+      kind: 'fatal',
+      message: 'stream error',
+      ondismiss: vi.fn(),
+      onretry: vi.fn(),
+    });
+    await tick();
+    expect(screen.getByRole('button', { name: 'Retry pull' })).toHaveFocus();
+  });
+
+  it('Enter does not dismiss when a Retry action is present (lets the focused CTA activate)', async () => {
+    const ondismiss = vi.fn();
+    render(PullFailureModal, {
+      kind: 'fatal',
+      message: 'stream error',
+      ondismiss,
+      onretry: vi.fn(),
+    });
+    await tick();
+    const dialog = screen.getByRole('alertdialog');
+    await fireEvent.keyDown(dialog, { key: 'Enter' });
+    expect(ondismiss).not.toHaveBeenCalled();
+  });
+
+  it('Escape still dismisses even when a Retry action is present', async () => {
+    const ondismiss = vi.fn();
+    render(PullFailureModal, {
+      kind: 'fatal',
+      message: 'stream error',
+      ondismiss,
+      onretry: vi.fn(),
+    });
+    await tick();
+    const dialog = screen.getByRole('alertdialog');
+    await fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(ondismiss).toHaveBeenCalledTimes(1);
+  });
+
   it('does not error when previously focused element is detached before unmount', async () => {
     const trigger = document.createElement('button');
     document.body.appendChild(trigger);

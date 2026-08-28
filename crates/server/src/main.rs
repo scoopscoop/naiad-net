@@ -317,6 +317,31 @@ enum BridgeAction {
         #[arg(long)]
         service_id: Option<i64>,
     },
+    /// One-shot ingest of the FuzzySearch public dump (#264) into an attribution sidecar.
+    #[command(after_help = r#"Examples:
+  naiad-repo bridge ingest-fuzzysearch dump.csv --sidecar fa.db
+  naiad-repo bridge ingest-fuzzysearch dump.csv --sidecar fa.db --site furaffinity
+  naiad-repo bridge ingest-fuzzysearch dump.csv --sidecar fa.db --restart
+
+Streams the CSV once, writing `artist:` / `<site> id:` / `posted:` tags into the
+attribution sidecar. Resumable: a kill re-runs from the last committed chunk.
+Re-running the same dump is a no-op (idempotent merge)."#)]
+    IngestFuzzysearch {
+        /// Path to the FuzzySearch dump CSV (12.7 GiB dump or a slice).
+        csv: PathBuf,
+        /// Destination attribution sidecar (created if absent; one origin per file).
+        #[arg(long)]
+        sidecar: PathBuf,
+        /// Comma-separated sites to ingest (default: furaffinity,e621,weasyl).
+        #[arg(long)]
+        site: Option<String>,
+        /// Origin string stamped on the sidecar and every tag it serves.
+        #[arg(long, default_value = "fuzzysearch")]
+        origin: String,
+        /// Discard a mismatched/stale checkpoint and start over.
+        #[arg(long)]
+        restart: bool,
+    },
     /// Sync PTR update deltas newer than the stored cursor.
     Sync {
         /// Keep running and poll for new updates.
@@ -831,6 +856,21 @@ fn main() -> anyhow::Result<()> {
                             &bridge.state_db,
                         ))
                     });
+                let extra_sidecar_count_paths: Vec<std::sync::Arc<std::path::PathBuf>> =
+                    if bridge.enabled && bridge.mode == naiad_server::settings::BridgeMode::Sidecar
+                    {
+                        bridge
+                            .extra_sidecars
+                            .iter()
+                            .map(|s| {
+                                std::sync::Arc::new(naiad_server::settings::resolve_beside_db(
+                                    &db_serve, s,
+                                ))
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 serve_with_shutdown_domains(
                     store,
                     read_stores,
@@ -842,6 +882,7 @@ fn main() -> anyhow::Result<()> {
                     is_read_only,
                     stats_layer,
                     sidecar_count_path,
+                    extra_sidecar_count_paths,
                     async move {
                         // On Err the signal-watcher task was dropped unexpectedly;
                         // keep the server running rather than triggering a spurious
@@ -1033,6 +1074,37 @@ fn main() -> anyhow::Result<()> {
                         &bridge_author,
                     )
                     .context("seeding relations from snapshot")
+                }
+                BridgeAction::IngestFuzzysearch {
+                    csv,
+                    sidecar,
+                    site,
+                    origin,
+                    restart,
+                } => {
+                    let sites = match site {
+                        Some(s) => naiad_server::bridge::fuzzysearch_ingest::parse_sites(&s)?,
+                        None => naiad_server::bridge::fuzzysearch_ingest::SiteFilter::all(),
+                    };
+                    let sc = naiad_server::bridge::sidecar::Sidecar::open_or_create_attribution(
+                        &sidecar, &origin,
+                    )
+                    .with_context(|| {
+                        format!("opening attribution sidecar {}", sidecar.display())
+                    })?;
+                    let summary = naiad_server::bridge::fuzzysearch_ingest::run(
+                        &csv, &sites, &origin, restart, &sc,
+                    )
+                    .context("ingesting fuzzysearch dump into attribution sidecar")?;
+                    tracing::info!(
+                        target: "bridge",
+                        rows_read = summary.rows_read,
+                        mapped = summary.mapped,
+                        mappings_written = summary.mappings_written,
+                        distinct_hashes = summary.distinct_hashes,
+                        "fuzzysearch ingest done"
+                    );
+                    Ok(())
                 }
                 BridgeAction::Sync { follow } => {
                     if bridge.ptr_key.trim().is_empty() {

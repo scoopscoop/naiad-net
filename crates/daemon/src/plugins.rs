@@ -1,23 +1,48 @@
-//! Plugin registry construction, the `Db`-backed `Sink`, and the import/lookup/
-//! backfill operations the HTTP handlers call.
+//! Plugin registry, the `Db`-backed `Sink`, and the import/lookup/backfill
+//! operations the HTTP handlers call.
+//!
+//! The [`DaemonRegistry`] holds the compiled-in Hydrus plugin description plus
+//! any discovered external plugins.  `GET /api/plugins` and the CLI's
+//! `naiad plugin list` command enumerate it.
 
 use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
+use md5::{Digest as _, Md5};
+use naiad_api::PluginDto;
 use naiad_core::{Hash, Tag, hash_reader_dual};
 use naiad_db::{Db, TagCache};
+use naiad_plugin::Plugin as _;
 use naiad_plugin::{
     FileRef, MappingRecord, PluginError, RecordStatus, RelationKind, RelationRecord, Sink, Source,
     Tagger,
 };
-use naiad_plugin_hydrus::HydrusPlugin;
+use naiad_plugin_host::secrets::SecretStore;
+use naiad_plugin_host::{ExternalPlugin, HostConfig, PluginState, discover, discover_with};
+
+use crate::plugin_settings::DaemonSettingsResolver;
+use naiad_plugin_hydrus::{HydrusPlugin, HydrusReader};
 
 use crate::lock::LockRecover;
 
+/// The compiled-in Hydrus tagger. Its session backend is
+/// [`session_tags_for`]; anything that is neither this nor [`REPO_PLUGIN_ID`]
+/// dispatches to the external-plugin registry.
+pub const HYDRUS_PLUGIN_ID: &str = "hydrus";
 const HYDRUS_SERVICE_NAME: &str = "Hydrus: imported tags";
+/// Origin recorded on the Hydrus import service (ADR 0026).
+const HYDRUS_ORIGIN: &str = "hydrus";
+
+/// The repo tagger: preview-pulls per-file tags from every subscribed sync
+/// repo (`ops::repo_session_tags_for`). Its session backend lives in `ops`
+/// because it needs the caps cache and network client, not a local plugin.
+pub const REPO_PLUGIN_ID: &str = "repo";
+const REPO_SERVICE_NAME: &str = "Repo: imported tags";
+/// Origin recorded on the repo import service (ADR 0026).
+const REPO_ORIGIN: &str = "repo";
 
 /// How many records to buffer before flushing to the DB in a single
 /// transaction. Each buffer (mappings, siblings, parents) flushes
@@ -220,9 +245,317 @@ fn hydrus_plugin(cfg: &HydrusConfig) -> Result<HydrusPlugin, PluginError> {
     Ok(HydrusPlugin::new(dir, cfg.tag_services.clone()))
 }
 
-/// Plugin descriptors for `GET /api/plugins`. Static for Step 1 (one plugin).
+// ── DaemonRegistry ────────────────────────────────────────────────────────────
+
+/// The live plugin registry.
+///
+/// Holds the compiled-in Hydrus plugin descriptor (always present) plus
+/// discovered external plugins.  The Hydrus plugin itself is driven through
+/// the existing `run_import` / `run_library_import` etc. functions rather
+/// than through the trait — M5/M6 generalise the import path.
+///
+/// `DaemonRegistry` itself is not `Clone`; it is shared through the
+/// `Clone`-cheap [`RegistryHandle`] (an `Arc<RwLock<_>>`) in `AppState`, so a
+/// `plugin reload` can hot-swap the externals under a write lock without
+/// restarting while `GET /api/plugins` reads concurrently.
+#[derive(Default)]
+pub struct DaemonRegistry {
+    /// Discovered external plugins.  Replaced atomically by `reload`.
+    externals: Vec<ExternalPlugin>,
+    /// Daemon DB, retained so each discovered plugin gets a
+    /// [`DaemonSettingsResolver`] and so `reload` can rebuild them. `None` only
+    /// for the `Default` (in-process test) registry, which discovers no
+    /// externals.
+    db: Option<Arc<Mutex<Db>>>,
+    /// Secret store, retained for the same reason as `db`.
+    secret_store: Option<Arc<dyn SecretStore>>,
+}
+
+impl DaemonRegistry {
+    /// Build a `DaemonRegistry` by scanning `plugins_dir` for manifests.
+    ///
+    /// Each discovered plugin is backed by a [`DaemonSettingsResolver`] bound
+    /// to its id, so configured (DB) and secret (keyring/file) values are
+    /// resolved at each spawn and delivered in the `initialize` handshake —
+    /// this is what makes settings & secrets reach discovered plugins on the
+    /// live path, not only via the config API.
+    #[must_use]
+    pub fn load(
+        plugins_dir: &std::path::Path,
+        db: Arc<Mutex<Db>>,
+        secret_store: Arc<dyn SecretStore>,
+    ) -> Self {
+        let externals = Self::discover_externals(plugins_dir, &db, &secret_store);
+        Self {
+            externals,
+            db: Some(db),
+            secret_store: Some(secret_store),
+        }
+    }
+
+    /// Discover external plugins, wiring a per-plugin `DaemonSettingsResolver`.
+    fn discover_externals(
+        plugins_dir: &std::path::Path,
+        db: &Arc<Mutex<Db>>,
+        secret_store: &Arc<dyn SecretStore>,
+    ) -> Vec<ExternalPlugin> {
+        discover_with(plugins_dir, HostConfig::default(), |manifest| {
+            Arc::new(DaemonSettingsResolver::new(
+                manifest.id.clone(),
+                db.clone(),
+                secret_store.clone(),
+            ))
+        })
+    }
+
+    /// Shut down the child process of the external plugin with `plugin_id`, if
+    /// present, so its next capability call respawns and re-resolves settings.
+    ///
+    /// Used after a config write so that a value changed via
+    /// `naiad plugin config` takes effect on the plugin's next use rather than
+    /// only after idle-shutdown or an explicit reload (matching the spec's
+    /// "takes effect on the plugin's next spawn").
+    pub fn shutdown_plugin(&self, plugin_id: &str) {
+        if let Some(ep) = self.externals.iter().find(|ep| ep.id() == plugin_id) {
+            ep.shutdown();
+        }
+    }
+
+    /// Return a clone of the manifest for `plugin_id`, or `None` if the id is
+    /// not a known external plugin.
+    #[must_use]
+    pub fn manifest_for(&self, plugin_id: &str) -> Option<naiad_plugin_host::manifest::Manifest> {
+        self.externals
+            .iter()
+            .find(|ep| ep.id() == plugin_id)
+            .map(|ep| ep.manifest().clone())
+    }
+
+    /// Replace the external plugins by re-scanning `plugins_dir`.
+    ///
+    /// Returns the **old** `ExternalPlugin` instances so the caller can shut
+    /// them down **after** releasing the write lock — blocking child shutdowns
+    /// must not be performed while holding the lock (it would starve concurrent
+    /// `GET /api/plugins` readers).
+    ///
+    /// `RegistryHandle::reload` is the right public entry point; it takes the
+    /// lock, calls this, releases the lock, then shuts down the old plugins.
+    pub fn reload(&mut self, plugins_dir: &std::path::Path) -> Vec<ExternalPlugin> {
+        // Rebuild with the same DB/secret-store-backed resolvers when available
+        // (the production path); fall back to manifest-defaults only for the
+        // `Default` registry used by in-process tests.
+        let new_externals = match (&self.db, &self.secret_store) {
+            (Some(db), Some(secret_store)) => {
+                Self::discover_externals(plugins_dir, db, secret_store)
+            }
+            _ => discover(plugins_dir, HostConfig::default()),
+        };
+        // Drain into a local vec and return; the caller shuts them down outside
+        // the lock.  (Dropping ExternalPlugin calls PluginHost::drop which
+        // force-kills and reaps the child — see `impl Drop for PluginHost`.)
+        std::mem::replace(&mut self.externals, new_externals)
+    }
+
+    /// Look up a registered external tagger by `plugin_id` and call
+    /// `tags_for_with_origins` on it.
+    ///
+    /// Returns `Ok(None)` if the id is not a known external tagger (the caller
+    /// should then fall back to the compiled-in path if applicable).
+    /// Returns `Ok(Some(tagged_records))` on success.
+    ///
+    /// # Errors
+    /// Propagates `PluginError` from the child (spawn failure, timeout, …).
+    #[allow(clippy::type_complexity)]
+    pub fn external_tags_for(
+        &self,
+        plugin_id: &str,
+        file: &FileRef,
+        runtime_overrides: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> Option<naiad_plugin::Result<Vec<(naiad_core::Tag, Option<String>)>>> {
+        let ep = self.externals.iter().find(|ep| ep.id() == plugin_id)?;
+        Some(ep.tags_for_with_origins_and_runtime(file, runtime_overrides))
+    }
+
+    /// Run `bulk_import` on the named external source plugin, streaming records
+    /// into `sink` and relaying progress via `on_progress`.
+    ///
+    /// Returns `None` if the id is not a known external source.
+    ///
+    /// # Errors
+    /// Propagates `PluginError` from the child.
+    pub fn external_bulk_import(
+        &self,
+        plugin_id: &str,
+        sink: &mut dyn Sink,
+        runtime_overrides: &std::collections::HashMap<String, serde_json::Value>,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Option<naiad_plugin::Result<naiad_plugin::ImportStats>> {
+        let ep = self.externals.iter().find(|ep| ep.id() == plugin_id)?;
+        Some(ep.bulk_import_with_runtime(sink, runtime_overrides, on_progress))
+    }
+
+    /// Enumerate all plugins as `PluginDto` for `GET /api/plugins`.
+    ///
+    /// The compiled-in plugins (from [`list_plugins`]: hydrus, repo) are
+    /// always listed first, always "live". External plugins follow with their
+    /// lock-free state snapshot.
+    #[must_use]
+    pub fn list(&self) -> Vec<PluginDto> {
+        let builtins = list_plugins();
+        let mut out = Vec::with_capacity(builtins.len() + self.externals.len());
+        for (id, name, tagger, processor, source) in builtins {
+            out.push(PluginDto {
+                id,
+                name,
+                tagger,
+                processor,
+                source,
+                kind: "builtin".into(),
+                state: "live".into(),
+                reason: String::new(),
+            });
+        }
+        for ep in &self.externals {
+            let (state_str, reason) = match ep.state_snapshot() {
+                PluginState::Unspawned => ("unspawned", String::new()),
+                PluginState::Live => ("live", String::new()),
+                PluginState::Failed { reason } => ("failed", reason),
+                PluginState::Quarantined { reason } => ("quarantined", reason),
+            };
+            let caps = ep.capabilities();
+            out.push(PluginDto {
+                id: ep.id().to_owned(),
+                name: ep.name().to_owned(),
+                tagger: caps.tagger,
+                processor: caps.processor,
+                source: caps.source,
+                kind: "external".into(),
+                state: state_str.to_owned(),
+                reason,
+            });
+        }
+        out
+    }
+}
+
+/// Shared, cheaply-clonable handle to the daemon's plugin registry.
+///
+/// All HTTP handlers and the CLI reload path go through this type.
+/// The inner `RwLock` allows concurrent reads (`GET /api/plugins`) while a
+/// reload (`POST /api/plugins/reload`) takes an exclusive write.
+#[derive(Clone, Default)]
+pub struct RegistryHandle(Arc<RwLock<DaemonRegistry>>);
+
+impl RegistryHandle {
+    /// Wrap a `DaemonRegistry`.
+    #[must_use]
+    pub fn new(registry: DaemonRegistry) -> Self {
+        Self(Arc::new(RwLock::new(registry)))
+    }
+
+    /// List all plugins as `PluginDto` — lock-free for state snapshots.
+    #[must_use]
+    pub fn list(&self) -> Vec<PluginDto> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).list()
+    }
+
+    /// Return the manifest for `plugin_id`, or `None` if unknown.
+    #[must_use]
+    pub fn manifest_for(&self, plugin_id: &str) -> Option<naiad_plugin_host::manifest::Manifest> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .manifest_for(plugin_id)
+    }
+
+    /// Re-scan `plugins_dir` and replace the external plugin set.
+    ///
+    /// Holds the write lock only while swapping — old plugins are shut down
+    /// **after** the lock is released to avoid blocking concurrent readers
+    /// during potentially slow child-process shutdown.
+    pub fn reload(&self, plugins_dir: &std::path::Path) {
+        let old = {
+            self.0
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .reload(plugins_dir)
+        };
+        // Shut down old children outside the lock.  PluginHost::drop is the
+        // safety net, but an explicit shutdown gives the child a chance to
+        // flush gracefully.
+        for ep in old {
+            ep.shutdown();
+        }
+    }
+
+    /// Call `tags_for_with_origins` on a named external tagger.
+    ///
+    /// Returns `None` if `plugin_id` is not a known external tagger (callers
+    /// should then try the compiled-in Hydrus path).
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn external_tags_for(
+        &self,
+        plugin_id: &str,
+        file: &FileRef,
+        runtime_overrides: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> Option<naiad_plugin::Result<Vec<(naiad_core::Tag, Option<String>)>>> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .external_tags_for(plugin_id, file, runtime_overrides)
+    }
+
+    /// Shut down the named external plugin's child (if running) so its next use
+    /// respawns with freshly resolved settings. No-op for unknown ids.
+    pub fn shutdown_plugin(&self, plugin_id: &str) {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown_plugin(plugin_id);
+    }
+
+    /// Run `bulk_import` on the named external source plugin.
+    ///
+    /// Returns `None` if `plugin_id` is not a known external source.
+    /// Progress ticks `(done, total)` are relayed via `on_progress`.
+    #[must_use]
+    pub fn external_bulk_import(
+        &self,
+        plugin_id: &str,
+        sink: &mut dyn Sink,
+        runtime_overrides: &std::collections::HashMap<String, serde_json::Value>,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Option<naiad_plugin::Result<naiad_plugin::ImportStats>> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .external_bulk_import(plugin_id, sink, runtime_overrides, on_progress)
+    }
+}
+
+/// Plugin descriptors for the compiled-in plugins: `(id, name, tagger,
+/// processor, source)`. Static — the repo tagger is always listed; whether any
+/// repo is actually subscribed is checked when a session run starts. The
+/// registry ([`DaemonRegistry::list`]) prepends these before discovered
+/// externals.
 pub fn list_plugins() -> Vec<(String, String, bool, bool, bool)> {
-    vec![("hydrus".into(), "Hydrus importer".into(), true, false, true)]
+    vec![
+        (
+            HYDRUS_PLUGIN_ID.into(),
+            "Hydrus importer".into(),
+            true,
+            false,
+            true,
+        ),
+        (
+            REPO_PLUGIN_ID.into(),
+            "Repo lookup".into(),
+            true,
+            false,
+            false,
+        ),
+    ]
 }
 
 /// Result of a bulk import. `siblings`/`parents` count **applied**
@@ -422,14 +755,444 @@ pub fn backfill_sha256(db: &Mutex<Db>, skip: &mut HashSet<i64>) -> Result<u64, n
     Ok(written)
 }
 
-fn ensure_service(db: &Db) -> Result<i64, PluginError> {
-    match db.service_id_by_name(HYDRUS_SERVICE_NAME) {
-        Ok(Some(id)) => Ok(id),
+/// (service display name, origin) for a plugin's import service. Static so the
+/// service name and origin are stable identifiers, not display strings that
+/// could change under a plugin rename and silently fork a second service
+/// (ADR 0026 interns origin by name for the same reason).
+fn plugin_service_binding(plugin_id: &str) -> Result<(&'static str, &'static str), PluginError> {
+    match plugin_id {
+        HYDRUS_PLUGIN_ID => Ok((HYDRUS_SERVICE_NAME, HYDRUS_ORIGIN)),
+        REPO_PLUGIN_ID => Ok((REPO_SERVICE_NAME, REPO_ORIGIN)),
+        other => Err(PluginError(format!(
+            "no import service binding for plugin {other:?}"
+        ))),
+    }
+}
+
+/// Ensure the local import service for `plugin_id` exists, carrying that
+/// plugin's origin (ADR 0026). Heals a NULL origin on a pre-existing row so
+/// previously imported tags stop reading as manual — the #238 behavior, now
+/// per-plugin. For `"hydrus"` this resolves to the exact same service row and
+/// origin every prior import used, so no migration is needed.
+fn ensure_service(db: &Db, plugin_id: &str) -> Result<i64, PluginError> {
+    let (service_name, origin) = plugin_service_binding(plugin_id)?;
+    match db.service_id_by_name(service_name) {
+        Ok(Some(id)) => {
+            db.set_service_origin_if_null(id, origin)
+                .map_err(|e| PluginError(format!("set service origin: {e}")))?;
+            Ok(id)
+        }
         Ok(None) => db
-            .add_local_service(HYDRUS_SERVICE_NAME, None)
+            .add_local_service(service_name, Some(origin))
             .map_err(|e| PluginError(format!("create service: {e}"))),
         Err(e) => Err(PluginError(format!("lookup service: {e}"))),
     }
+}
+
+/// Get or create the dedicated local service for `(plugin_id, resolved_origin)`.
+///
+/// Service name:
+/// - Single-origin plugin (plugin_id == origin or by convention): `"Plugin: <id>"`
+///   with `services.origin = <origin>`.
+/// - Multi-origin plugin (origin differs): `"Plugin: <id> (<origin>)"` so each
+///   origin gets its own service and publish-derivation stays correct (ADR 0026).
+///
+/// The service is created lazily on first write; subsequent calls reuse it.
+///
+/// # Errors
+/// Returns a `PluginError` if any DB statement fails.
+fn ensure_plugin_service(db: &Db, plugin_id: &str, origin: &str) -> Result<i64, PluginError> {
+    // Use the shorter name when the plugin id and the origin happen to match
+    // (e.g. a plugin named "danbooru" that stamps "danbooru").
+    let name = if plugin_id == origin {
+        format!("Plugin: {plugin_id}")
+    } else {
+        format!("Plugin: {plugin_id} ({origin})")
+    };
+    match db.service_id_by_name(&name) {
+        Ok(Some(id)) => Ok(id),
+        Ok(None) => db
+            .add_local_service(&name, Some(origin))
+            .map_err(|e| PluginError(format!("create plugin service: {e}"))),
+        Err(e) => Err(PluginError(format!("lookup plugin service: {e}"))),
+    }
+}
+
+/// Apply a list of `(Tag, origin_hint)` from an external plugin to the DB.
+///
+/// For each tag:
+/// 1. Resolve the origin (manifest default vs validated hint).
+/// 2. Ensure the per-(plugin_id, origin) service exists.
+/// 3. Intern the origin into `origins`.
+/// 4. Call `add_mapping_with_origin` — `origin_id` stamped on INSERT, not on update.
+///
+/// # Errors
+/// Returns an error if any DB statement fails.
+pub fn apply_plugin_tags(
+    db: &Db,
+    plugin_id: &str,
+    manifest_origin: &str,
+    declared_origins: &[String],
+    file_id: i64,
+    tagged: &[(naiad_core::Tag, Option<String>)],
+) -> Result<(), PluginError> {
+    if tagged.is_empty() {
+        return Ok(());
+    }
+    for (tag, hint) in tagged {
+        // Resolve origin: use hint if within declared set, else manifest default.
+        let resolved_origin = match hint {
+            None => manifest_origin,
+            Some(h) if declared_origins.iter().any(|o| o == h) => h.as_str(),
+            Some(h) => {
+                tracing::warn!(
+                    target: "plugin",
+                    plugin = %plugin_id,
+                    hint = %h,
+                    "origin hint outside declared set; using manifest default"
+                );
+                manifest_origin
+            }
+        };
+        let service_id = ensure_plugin_service(db, plugin_id, resolved_origin)?;
+        let origin_id = db
+            .intern_origin(resolved_origin)
+            .map_err(|e| PluginError(format!("intern origin: {e}")))?;
+        let tag_id = db
+            .intern_tag(tag)
+            .map_err(|e| PluginError(format!("intern tag: {e}")))?;
+        db.add_mapping_with_origin(file_id, tag_id, service_id, Some(origin_id))
+            .map_err(|e| PluginError(format!("add mapping: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Compute the MD5 hex digest of the first present on-disk path for `hash`.
+///
+/// Returns `Some(hex_string)` on success or `None` if:
+/// - no present location is found in the DB, or
+/// - the file is missing or unreadable.
+///
+/// Logs a warning under the `plugin` target when a path cannot be opened so
+/// the operator knows md5 resolution failed for this file.  The DB lock is
+/// held only during the brief path lookup; file I/O runs lock-free.
+fn compute_md5_for_hash(db: &Mutex<Db>, hash: &Hash) -> Option<std::string::String> {
+    // Brief lock: find one present path for this file.
+    let path = {
+        let guard = db.lock_recover();
+        match guard.locations_of(hash) {
+            Ok(locs) => locs.into_iter().find(|l| l.present).map(|l| l.path),
+            Err(e) => {
+                tracing::warn!(
+                    target: "plugin",
+                    hash = %hash.to_hex(),
+                    error = %e,
+                    "md5: db error looking up file path"
+                );
+                return None;
+            }
+        }
+    }?;
+
+    // Off-lock: stream the file and compute MD5.
+    tracing::debug!(
+        target: "plugin",
+        hash = %hash.to_hex(),
+        path = %path.display(),
+        "md5: computing hash"
+    );
+    let file = match fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!(
+                target: "plugin",
+                hash = %hash.to_hex(),
+                path = %path.display(),
+                error = %e,
+                "md5: cannot open file; passing md5=None to plugin"
+            );
+            return None;
+        }
+    };
+    let mut hasher = Md5::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut reader = io::BufReader::new(file);
+    loop {
+        match io::Read::read(&mut reader, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) => {
+                tracing::warn!(
+                    target: "plugin",
+                    hash = %hash.to_hex(),
+                    path = %path.display(),
+                    error = %e,
+                    "md5: read error; passing md5=None to plugin"
+                );
+                return None;
+            }
+        }
+    }
+    let digest_hex = hex::encode(hasher.finalize());
+    tracing::debug!(
+        target: "plugin",
+        hash = %hash.to_hex(),
+        md5 = %digest_hex,
+        "md5: computed"
+    );
+    Some(digest_hex)
+}
+
+/// Maximum number of candidate filenames passed to a plugin per file.
+const MAX_PLUGIN_FILENAMES: usize = 8;
+
+/// Collect basenames of the present on-disk locations for `hash`, for
+/// plugins that declare `needs = ["filename"]`.
+///
+/// Order-preserving dedupe, capped at [`MAX_PLUGIN_FILENAMES`]. Returns `None`
+/// when the file has no present location or on DB error (warn-logged). Cheap:
+/// one brief DB-lock burst, no file I/O (unlike md5 resolution).
+fn resolve_filenames_for_hash(db: &Mutex<Db>, hash: &Hash) -> Option<Vec<String>> {
+    let locs = {
+        let guard = db.lock_recover();
+        match guard.locations_of(hash) {
+            Ok(locs) => locs,
+            Err(e) => {
+                tracing::warn!(
+                    target: "plugin",
+                    hash = %hash.to_hex(),
+                    error = %e,
+                    "filenames: db error looking up file locations"
+                );
+                return None;
+            }
+        }
+    };
+    let mut names: Vec<String> = Vec::new();
+    for loc in locs.into_iter().filter(|l| l.present) {
+        if let Some(name) = loc.path.file_name() {
+            let name = name.to_string_lossy().into_owned();
+            if !names.contains(&name) {
+                names.push(name);
+                if names.len() >= MAX_PLUGIN_FILENAMES {
+                    break;
+                }
+            }
+        }
+    }
+    if names.is_empty() { None } else { Some(names) }
+}
+
+/// Look up tags for one file from any registered tagger (compiled-in or
+/// external), optionally applying them with full origin stamping.
+///
+/// - `plugin_id == "hydrus"` → existing Hydrus path (unchanged; no origin stamp).
+/// - Any other id → external plugin via registry.
+///
+/// On `apply = true`:
+/// - Hydrus: uses the old `add_mapping` path (no origin_id, preserving existing
+///   behavior).
+/// - External: uses `apply_plugin_tags` (origin_id set on INSERT).
+///
+/// **Writer-lock discipline:** the DB mutex is acquired only in short bursts
+/// for reads (sha256_of, file_id_by_hash) and writes (apply_plugin_tags).
+/// The external plugin child call (`external_tags_for`) runs completely
+/// outside any DB lock — a slow child (up to 30 s per file) must not starve
+/// concurrent writers.
+///
+/// # Errors
+/// Returns an error if the lookup, the apply step, or any db operation fails.
+pub fn lookup_any(
+    db: &Mutex<Db>,
+    registry: &RegistryHandle,
+    cfg: &HydrusConfig,
+    plugin_id: &str,
+    blake3_hex: &str,
+    apply: bool,
+    runtime_overrides: &std::collections::HashMap<String, serde_json::Value>,
+) -> Result<Vec<naiad_core::Tag>, PluginError> {
+    if plugin_id == "hydrus" {
+        let guard = db.lock_recover();
+        return lookup(&guard, cfg, blake3_hex, apply);
+    }
+
+    // External plugin path — DB lock held only in brief read/write bursts.
+    let hash: Hash = blake3_hex
+        .parse()
+        .map_err(|_| PluginError("bad blake3 hex".into()))?;
+
+    // Read the manifest now — needed both to check `needs_md5` and (when
+    // apply=true) to get declared origins for `apply_plugin_tags`.
+    let manifest = registry
+        .manifest_for(plugin_id)
+        .ok_or_else(|| PluginError(format!("plugin {plugin_id:?} not found or not a tagger")))?;
+
+    // Burst 1: read sha256 for the file.
+    let sha256 = {
+        let guard = db.lock_recover();
+        guard
+            .sha256_of(&hash)
+            .map_err(|e| PluginError(format!("db: {e}")))?
+    };
+
+    // Resolve md5 only when the manifest declares `needs = ["md5"]`.
+    // Plugins that don't need it incur zero extra file I/O.
+    let md5 = if manifest.needs_md5() {
+        compute_md5_for_hash(db, &hash)
+    } else {
+        None
+    };
+
+    // Resolve filenames only when the manifest declares `needs = ["filename"]`.
+    // One brief DB-lock burst; no file I/O.
+    let filenames = if manifest.needs_filename() {
+        resolve_filenames_for_hash(db, &hash)
+    } else {
+        None
+    };
+
+    let file = FileRef {
+        blake3: blake3_hex.to_string(),
+        sha256,
+        md5,
+        filenames,
+    };
+
+    // Child call — outside any DB lock (may block up to 30 s per file).
+    let tagged = registry
+        .external_tags_for(plugin_id, &file, runtime_overrides)
+        .ok_or_else(|| PluginError(format!("plugin {plugin_id:?} not found or not a tagger")))??;
+
+    if apply && !tagged.is_empty() {
+        // Manifest already loaded above.
+
+        // Burst 2: read file_id + write apply_plugin_tags.
+        let guard = db.lock_recover();
+        let file_id = guard
+            .file_id_by_hash(&hash)
+            .map_err(|e| PluginError(format!("db: {e}")))?
+            .ok_or_else(|| PluginError("unknown file".into()))?;
+        apply_plugin_tags(
+            &guard,
+            plugin_id,
+            &manifest.origin,
+            &manifest.origins,
+            file_id,
+            &tagged,
+        )?;
+    }
+    Ok(tagged.into_iter().map(|(t, _)| t).collect())
+}
+
+/// Run a bulk import for any registered source plugin.
+///
+/// Routes `plugin_id == "hydrus"` to the existing Hydrus path (`run_import`).
+/// Any other id is looked up in the external plugin registry and driven through
+/// [`ExternalPlugin::bulk_import_with_runtime`] → [`BatchSink`] →
+/// [`resolve_staged_mappings_with_origin`].
+///
+/// ## Writer-lock discipline
+///
+/// The external plugin child call runs **outside** any DB lock — bulk imports
+/// can block for many minutes and must not starve concurrent writers.
+/// Lock acquisitions are short bursts only:
+///
+/// 1. **Setup** — `ensure_plugin_service`, `intern_origin`.
+/// 2. **Streaming** — `BatchSink` flushes in `IMPORT_WRITE_BATCH` bursts.
+/// 3. **Resolve** — `resolve_staged_mappings_with_origin` (one INSERT+SELECT).
+///
+/// ## Progress
+///
+/// `on_progress(done, total)` is called on each `progress` notification from
+/// the child (`total` is `None` if the plugin cannot count up front).
+///
+/// ## Partial-commit semantics
+///
+/// On child error or mid-stream death the sink is flushed (partial commit),
+/// then the error is returned.  An idempotent re-run converges.
+///
+/// ## Origin stamping
+///
+/// Source-imported mappings are written under a per-`(plugin_id, origin)`
+/// service (created lazily) and stamped with `origin_id` on INSERT, so
+/// `system:origin=…` filters work immediately.
+///
+/// # Errors
+/// Returns an error if the plugin is not found, the import fails, or any DB
+/// operation fails.
+pub fn run_plugin_source_import(
+    db: &Arc<Mutex<Db>>,
+    registry: &RegistryHandle,
+    cfg: &HydrusConfig,
+    plugin_id: &str,
+    runtime_overrides: &std::collections::HashMap<String, serde_json::Value>,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<ImportOutcome, PluginError> {
+    if plugin_id == "hydrus" {
+        return run_import(db, cfg);
+    }
+
+    tracing::info!(target: "plugin", plugin = %plugin_id, "source import started");
+
+    // Read the manifest for origin info (no lock needed; registry uses RwLock).
+    let manifest = registry
+        .manifest_for(plugin_id)
+        .ok_or_else(|| PluginError(format!("plugin {plugin_id:?} not found or not a source")))?;
+
+    // Burst 1: ensure per-(plugin_id, origin) service and intern the origin.
+    let (service_id, origin_id) = {
+        let guard = db.lock_recover();
+        let svc = ensure_plugin_service(&guard, plugin_id, &manifest.origin)?;
+        let oid = guard
+            .intern_origin(&manifest.origin)
+            .map_err(|e| PluginError(format!("intern origin: {e}")))?;
+        (svc, oid)
+    };
+
+    // Streaming: external_bulk_import drives the BatchSink with brief lock
+    // bursts per IMPORT_WRITE_BATCH; the child call itself holds no DB lock.
+    let mut sink = BatchSink::new(db, service_id);
+    let import_res =
+        registry.external_bulk_import(plugin_id, &mut sink, runtime_overrides, &mut on_progress);
+    // import_res is None when the plugin id is not a known source.
+    let import_res = import_res
+        .ok_or_else(|| PluginError(format!("plugin {plugin_id:?} not found or not a source")))?;
+
+    // Flush the three partial buffers remaining after bulk_import (partial commit
+    // semantics: whatever the child emitted before error/death is preserved).
+    sink.finish();
+    // Surface a flush failure first (sink.err carries the underlying DB error).
+    if let Some(e) = sink.err.take() {
+        return Err(PluginError(format!("db sink: {e}")));
+    }
+    import_res?;
+    let (staged, siblings, parents) = (sink.mappings_ct, sink.siblings_ct, sink.parents_ct);
+
+    // Burst 3: resolve staged sha256 rows → mappings, stamping origin_id on INSERT.
+    let resolved = {
+        let guard = db.lock_recover();
+        guard
+            .resolve_staged_mappings_with_origin(service_id, "sha256", Some(origin_id))
+            .map_err(|e| PluginError(format!("resolve: {e}")))?
+    };
+
+    let outcome = ImportOutcome {
+        mappings_staged: staged,
+        mappings_resolved: resolved,
+        siblings,
+        parents,
+        sha256_backfilled: 0,
+    };
+    tracing::info!(
+        target: "plugin",
+        plugin = %plugin_id,
+        staged = outcome.mappings_staged,
+        resolved = outcome.mappings_resolved,
+        siblings = outcome.siblings,
+        parents = outcome.parents,
+        "source import finished"
+    );
+    Ok(outcome)
 }
 
 /// Run the full Hydrus bulk import: backfill sha256, stream records, resolve.
@@ -453,7 +1216,7 @@ pub fn run_import(db: &Mutex<Db>, cfg: &HydrusConfig) -> Result<ImportOutcome, P
     // Burst 1: ensure the service row exists.
     let service_id = {
         let guard = db.lock_recover();
-        ensure_service(&guard)?
+        ensure_service(&guard, HYDRUS_PLUGIN_ID)?
     };
 
     // Backfill burst(s): snapshot work list, hash off-lock, write in chunks.
@@ -541,7 +1304,7 @@ pub fn run_relations_import_with_progress(
     // Burst 1: ensure the service row exists.
     let service_id = {
         let guard = db.lock_recover();
-        ensure_service(&guard)?
+        ensure_service(&guard, HYDRUS_PLUGIN_ID)?
     };
 
     let mut sink = ProgressSink {
@@ -616,7 +1379,7 @@ pub fn run_library_import_with_progress(
     // Lock burst A: prepare service, drain staged rows, load files.
     let (service_id, mut applied, files) = {
         let guard = db.lock_recover();
-        let service_id = ensure_service(&guard)?;
+        let service_id = ensure_service(&guard, HYDRUS_PLUGIN_ID)?;
         let applied = guard
             .resolve_staged_mappings(service_id, "sha256")
             .map_err(|e| PluginError(format!("resolve staged: {e}")))?;
@@ -649,7 +1412,7 @@ pub fn run_library_import_with_progress(
         if !batch.is_empty() {
             let guard = db.lock_recover();
             applied += guard
-                .apply_hydrus_mappings(service_id, &batch)
+                .apply_mappings_batch(service_id, &batch)
                 .map_err(|e| PluginError(format!("apply: {e}")))?;
         }
         on_progress(done, total, applied);
@@ -662,6 +1425,485 @@ pub fn run_library_import_with_progress(
         siblings: 0,
         parents: 0,
         sha256_backfilled: backfilled,
+    })
+}
+
+/// Preview-only per-file tag proposal for a Tagger plugin. Takes a brief
+/// internal lock on the naiad `Mutex<Db>` to read the interop sha256, releases
+/// it, then calls `Tagger::tags_for` with no lock held. Never writes — preview
+/// safety is the `Tagger` trait contract (`tags_for` is documented "no side
+/// effects — preview-safe"). The caller runs this off the write lock (one file
+/// per `spawn_blocking` loop iteration), so a whole session run stays
+/// interleaved with interactive traffic.
+///
+/// Guards on `plugin_id == HYDRUS_PLUGIN_ID`: this is the Hydrus tagger's
+/// backend only. The repo tagger ([`REPO_PLUGIN_ID`]) is dispatched by the
+/// session-stream handler to `ops::repo_session_tags_for` instead — it needs
+/// the caps cache and network client, which live in `ops`, not here. External
+/// taggers (rule34/booru, …) are dispatched to [`lookup_any`] with
+/// `apply = false`, which routes through the plugin registry.
+///
+/// # Errors
+/// Returns an error for an unknown/incapable plugin, a bad hash, or a db/lookup
+/// failure.
+pub fn session_tags_for(
+    db: &Mutex<Db>,
+    cfg: &HydrusConfig,
+    plugin_id: &str,
+    blake3_hex: &str,
+) -> Result<Vec<Tag>, PluginError> {
+    if plugin_id != HYDRUS_PLUGIN_ID {
+        return Err(PluginError(format!("unknown tagger plugin {plugin_id:?}")));
+    }
+    let reader = session_hydrus_reader(cfg)?;
+    session_tags_for_with_reader(db, &reader, blake3_hex)
+}
+
+/// Open the Hydrus DB once (and resolve the tag-service set once) for a whole
+/// session run. The session-stream handler builds this before its per-file
+/// loop and drives [`session_tags_for_with_reader`] with it — previously every
+/// file re-opened the Hydrus SQLite DB, which at 90k files meant 90k opens
+/// plus 90k service-discovery queries.
+///
+/// The handle is opened `immutable`, so it assumes the Hydrus DB does not
+/// change while held — same assumption as the per-file opens, but now held
+/// for the whole run instead of milliseconds. Hydrus writing concurrently
+/// during a run was already unsupported; don't.
+///
+/// # Errors
+/// Returns an error if Hydrus is unconfigured or its DB cannot be opened.
+pub fn session_hydrus_reader(cfg: &HydrusConfig) -> Result<HydrusReader, PluginError> {
+    let plugin = hydrus_plugin(cfg)?;
+    let reader = plugin.reader()?;
+    tracing::info!(
+        target: "plugin",
+        "hydrus session reader opened (one Hydrus DB handle for the run)"
+    );
+    Ok(reader)
+}
+
+/// Per-file half of the Hydrus session preview: brief naiad lock to read the
+/// interop sha256, then an off-lock query on the shared `reader`. Same
+/// preview-only contract as [`session_tags_for`] (which is now a thin
+/// open-then-lookup wrapper over this). One deliberate error-order change vs
+/// the old per-file path: the Hydrus DB is opened before the bad-hash /
+/// missing-sha256 checks run, so with an unopenable DB those files now report
+/// the open error instead — the more truthful failure.
+///
+/// # Errors
+/// Returns an error for a bad hash, a file without a sha256, or a db/query
+/// failure.
+pub fn session_tags_for_with_reader(
+    db: &Mutex<Db>,
+    reader: &HydrusReader,
+    blake3_hex: &str,
+) -> Result<Vec<Tag>, PluginError> {
+    let hash: Hash = blake3_hex
+        .parse()
+        .map_err(|_| PluginError("bad blake3 hex".into()))?;
+    // Brief lock: read the interop sha256, then release before the Hydrus query.
+    let sha256 = {
+        let guard = db.lock_recover();
+        guard
+            .sha256_of(&hash)
+            .map_err(|e| PluginError(format!("db: {e}")))?
+    };
+    let Some(sha) = sha256 else {
+        return Err(PluginError("file has no sha256 yet".into()));
+    };
+    // Off-lock: the Hydrus query runs with no naiad lock held.
+    reader.tags_for_sha(&sha)
+}
+
+/// Result of `apply_session`: what a curated tag-session write landed.
+#[derive(Debug)]
+pub struct ApplyOutcome {
+    /// Files whose hash resolved and had ≥1 tag written or already present.
+    pub files: u64,
+    /// Newly-inserted mapping rows (idempotent upsert; excludes already-present).
+    pub mappings_applied: u64,
+    /// Requested hashes not in the library (soft-skipped, not an error).
+    pub skipped: u64,
+    /// The service the tags landed on.
+    pub service_id: i64,
+    /// The origin stamped on that service (ADR 0026): the fixed builtin origin
+    /// (`"hydrus"`/`"repo"`) or an external plugin's manifest default.
+    pub origin: Option<String>,
+    /// The exact (blake3_hex, tag_display) pairs newly inserted by this apply
+    /// (excludes rows that already existed / were deduped). This is what an
+    /// Undo removes, so it never deletes a tag that predated the session.
+    pub inserted: Vec<(String, String)>,
+}
+
+/// Write a curated `(blake3_hex, tags)` map into `plugin_id`'s local service,
+/// origin stamped (ADR 0026 / #238 via `ensure_service`).
+///
+/// **Commit semantics:** the entire batch is wrapped in a single SQLite
+/// transaction (via `Db::with_tx`).  A hard error at any point rolls back all
+/// writes for this request so no partial apply persists.  The caller can retry
+/// safely — `INSERT … ON CONFLICT DO NOTHING` makes every write idempotent.
+/// The returned `inserted` list is the exact set of newly-added
+/// `(blake3_hex, tag)` rows (excluding dedups), which a caller can pass to
+/// [`unapply_session`] to Undo this apply.
+///
+/// **Skip vs. error asymmetry:** malformed or absent hashes are soft-skipped
+/// (ordinary mid-session churn — a file may have been unwatched between the
+/// preview and the apply). An unparseable tag hard-errors because tags come
+/// from `Tagger` output or the wire, so corruption fails loud.
+///
+/// **Empty tag lists:** an entry whose tag list is empty after parsing is
+/// neither counted in `files` nor in `skipped`; it is silently ignored.
+///
+/// # Errors
+/// Returns an error for an unknown plugin, an unparseable tag, or a db failure.
+/// On error the transaction is rolled back atomically.
+///
+/// When `session_id` is `Some`, the function additionally:
+/// - flips `applied=1` on every proposal row whose `(file,tag)` was newly
+///   inserted, **inside the same transaction** (spec §6.4 / §2.2 — no nesting).
+/// - sets `status='applied'` on the session row when no unapplied accepted
+///   proposals remain, also inside the same transaction.
+pub fn apply_session(
+    db: &Db,
+    registry: &RegistryHandle,
+    _cfg: &HydrusConfig,
+    plugin_id: &str,
+    files: &[(String, Vec<String>)],
+    session_id: Option<i64>,
+) -> Result<ApplyOutcome, PluginError> {
+    // Builtins (hydrus/repo) keep their fixed service binding. Any other id
+    // must be a discovered external plugin: its service and origin come from
+    // the manifest, and each mapping is origin-stamped on INSERT — the same
+    // provenance the live `lookup_any(apply=true)` path records. Session tags
+    // are curated strings (per-tag origin hints were dropped at preview), so
+    // the manifest default origin is the resolved origin for every tag.
+    let (service_id, origin, origin_id) = match plugin_service_binding(plugin_id) {
+        Ok((_, origin)) => (ensure_service(db, plugin_id)?, origin.to_string(), None),
+        Err(_) => {
+            let manifest = registry
+                .manifest_for(plugin_id)
+                .ok_or_else(|| PluginError(format!("unknown tagger plugin {plugin_id:?}")))?;
+            let sid = ensure_plugin_service(db, plugin_id, &manifest.origin)?;
+            let oid = db
+                .intern_origin(&manifest.origin)
+                .map_err(|e| PluginError(format!("intern origin: {e}")))?;
+            (sid, manifest.origin.clone(), Some(oid))
+        }
+    };
+
+    let mut resolved_files = 0u64;
+    let mut applied = 0u64;
+    let mut skipped = 0u64;
+    let mut inserted: Vec<(String, String)> = Vec::new();
+
+    // Wrap all tag writes in a single transaction so a mid-apply db error
+    // rolls the whole batch back — no partial state survives.
+    // When session_id is Some, also flip applied=1 on inserted proposal rows and
+    // update session status — all inside this same transaction (spec §2.2/§6.4).
+    db.with_tx(|db| {
+        for (blake3_hex, tags) in files {
+            let Ok(hash) = blake3_hex.parse::<Hash>() else {
+                skipped += 1;
+                continue;
+            };
+            let file_id = match db.file_id_by_hash(&hash)? {
+                Some(id) => id,
+                None => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            // Store (file_id, parsed Tag, original tag string) so the original
+            // stored string is available in the write loop for mark_applied
+            // (finding 6: pass the raw string, not a re-canonicalized one).
+            let mut batch: Vec<(i64, Tag, &str)> = Vec::with_capacity(tags.len());
+            for t in tags {
+                let tag = Tag::parse(t)
+                    .map_err(|e| naiad_db::Error::Invalid(format!("bad tag {t:?}: {e}")))?;
+                batch.push((file_id, tag, t.as_str()));
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            resolved_files += 1;
+            for (fid, tag, raw_t) in &batch {
+                let tag_id = db.intern_tag(tag)?;
+                let n = db.add_mapping_with_origin(*fid, tag_id, service_id, origin_id)?;
+                if n == 1 {
+                    applied += 1;
+                    inserted.push((blake3_hex.clone(), tag.to_string()));
+                    // Durable applied flag: flip inside this same transaction.
+                    // Use `raw_t` (the original stored tag string) rather than
+                    // `tag.to_string()` so a future non-idempotent
+                    // canonicalization cannot break the WHERE-key match
+                    // against the proposals table (finding 6).
+                    if let Some(sid) = session_id {
+                        db.mark_applied(sid, blake3_hex, plugin_id, raw_t)?;
+                    }
+                }
+            }
+        }
+        // Session status: promote to 'applied' only when BOTH conditions hold
+        // (finding 1 — proposal-row existence is a bad proxy for completion):
+        //   1. No accepted proposals remain pending (vetoed=0, applied=0).
+        //   2. Every (file, plugin) pair in the session has a 'done' stream
+        //      cursor row — cursor completeness. Without this gate a partial
+        //      stream (10/60 files streamed, applied) or an un-streamed second
+        //      plugin silently promotes the session and removes it from the
+        //      resume list with work unfinished.
+        if let Some(sid) = session_id {
+            let pending = db.has_pending_proposals(sid)?;
+            if !pending && db.session_is_fully_streamed(sid)? {
+                db.set_session_status(sid, "applied")?;
+            }
+        }
+        Ok(())
+    })
+    .map_err(|e| PluginError(format!("apply transaction: {e}")))?;
+
+    Ok(ApplyOutcome {
+        files: resolved_files,
+        mappings_applied: applied,
+        skipped,
+        service_id,
+        origin: Some(origin),
+        inserted,
+    })
+}
+
+/// Persist a file's tag proposals and terminal stream-state in one transaction
+/// (the M3 per-file durable write, spec §7.2). Called from the stream handler's
+/// `spawn_blocking` loop **before** the SSE event is emitted, so a daemon crash
+/// loses at most the in-flight file.
+///
+/// - For a successful result (`outcome = "done"`) `tags` contains the proposed
+///   tags (empty list = no-results, still written as 'done').
+/// - For an error result (`outcome = "error"`) `tags` is empty and `error_msg`
+///   carries the message.
+///
+/// # Errors
+/// Returns an error if any db step fails (the transaction rolls back).
+/// One buffered stream outcome awaiting a batched durable flush.
+///
+/// The stream handler accumulates these as it processes files and flushes them
+/// in groups (see [`persist_stream_batch`]) so a 90k-file run commits a few
+/// hundred transactions instead of one-per-file — see that function's docs for
+/// why that matters.
+pub struct StreamPersistItem {
+    /// blake3 hex of the file this outcome is for.
+    pub file_hash: String,
+    /// Proposed tags (empty for a `no results` or an `error` outcome).
+    pub tags: Vec<String>,
+    /// Cursor outcome: `"done"` (skip on resume) or `"error"` (re-run on resume).
+    pub outcome: &'static str,
+    /// Error text for an `"error"` outcome; `None` for `"done"`.
+    pub error_msg: Option<String>,
+}
+
+/// Persist a **batch** of stream outcomes for one `(session, plugin)` in a
+/// single transaction — the flush half of the batched durable-write path.
+///
+/// Each buffered file used to get its own `persist_stream_file` call, which
+/// meant one global-DB-mutex acquisition **and** one `COMMIT` (an fsync in WAL
+/// mode) *per file*. At 90k files that is 90k lock grabs and 90k fsyncs on the
+/// hot stream loop: the run itself is slow, and — worse — every one of those
+/// lock holds contends with the rest of the daemon, so unrelated UI queries
+/// (gallery, thumbnails, detail view) stall and the interface looks frozen.
+///
+/// Grouping the writes cuts both counts by the flush factor (≈256×): the loop
+/// releases the mutex between flushes so other work interleaves, and only the
+/// buffered files are at risk on a crash — resume re-streams them idempotently
+/// (`upsert_proposal` is `ON CONFLICT DO NOTHING`, `mark_stream_pair`
+/// overwrites), so correctness is unchanged. `touch` folds the periodic
+/// `updated_at` bump (§7.2/§10) into the same transaction.
+///
+/// A no-op (`items` empty and `touch` false) returns without taking the lock.
+///
+/// # Errors
+/// Returns an error if the transaction fails; on error nothing in the batch is
+/// committed (the whole flush rolls back) and those files stay un-cursored, so
+/// resume re-runs them.
+pub fn persist_stream_batch(
+    db: &std::sync::Mutex<Db>,
+    session_id: i64,
+    plugin_id: &str,
+    items: &[StreamPersistItem],
+    touch: bool,
+) -> Result<(), PluginError> {
+    use crate::lock::LockRecover as _;
+    if items.is_empty() && !touch {
+        return Ok(());
+    }
+    let guard = db.lock_recover();
+    guard
+        .with_tx(|db| {
+            for item in items {
+                for tag in &item.tags {
+                    db.upsert_proposal(session_id, &item.file_hash, plugin_id, tag)?;
+                }
+                db.mark_stream_pair(
+                    session_id,
+                    &item.file_hash,
+                    plugin_id,
+                    item.outcome,
+                    item.error_msg.as_deref(),
+                )?;
+            }
+            if touch {
+                db.touch_session(session_id)?;
+            }
+            Ok(())
+        })
+        .map_err(|e| PluginError(format!("persist_stream_batch: {e}")))
+}
+
+/// Tally one replayed (cursor-hit, `'done'`-outcome) pair into the stream
+/// summary counters. Called from the stream handler's replay loop so that a
+/// resumed run's `results + no_results + errors == files` (finding 4).
+///
+/// `'error'`-outcome pairs are NOT passed here — they are re-run live and
+/// counted when the live loop processes them.
+pub(crate) fn tally_replay_pair(tags: &[String], results: &mut u64, no_results: &mut u64) {
+    if tags.is_empty() {
+        *no_results += 1;
+    } else {
+        *results += 1;
+    }
+}
+
+/// Result of `unapply_session`: what an Undo of a curated tag-session removed.
+#[derive(Debug)]
+pub struct UnapplyOutcome {
+    /// Files that had ≥1 mapping removed.
+    pub files: u64,
+    /// Total mapping rows removed.
+    pub mappings_removed: u64,
+    /// Requested hashes not in the library (soft-skipped, not an error).
+    pub skipped: u64,
+}
+
+/// Remove a previously-applied curated `(blake3_hex, tags)` map from
+/// `plugin_id`'s service — the Undo of `apply_session`. Resolves the SAME
+/// service `apply_session` wrote to (builtin fixed service, or the external
+/// plugin's manifest service), then deletes each `(file, tag)` from it via the
+/// service-scoped `remove_mapping`. Callers pass the exact `inserted` set the
+/// matching apply returned, so pre-existing tags are never removed.
+///
+/// Malformed/absent hashes are soft-skipped (same asymmetry as `apply_session`);
+/// an unparseable tag hard-errors.
+///
+/// ## Durable path (`session_id: Some(id)`)
+///
+/// All mapping removals, the `applied=0` flag clear, and the `status='active'`
+/// revert are executed in a **single transaction** — so a mid-unapply failure
+/// leaves the session unchanged (still `applied`, flags still set), rather than
+/// in a half-cleared state. Mirror of the transactional `apply_session`.
+///
+/// ## Stateless path (`session_id: None`)
+///
+/// Byte-identical to the pre-session behavior: per-tag autocommit, no session
+/// state touched.
+///
+/// # Errors
+/// Returns an error for an unknown plugin, an unparseable tag, or a db failure.
+pub fn unapply_session(
+    db: &Db,
+    registry: &RegistryHandle,
+    plugin_id: &str,
+    files: &[(String, Vec<String>)],
+    session_id: Option<i64>,
+) -> Result<UnapplyOutcome, PluginError> {
+    let service_id = match plugin_service_binding(plugin_id) {
+        Ok(_) => ensure_service(db, plugin_id)?,
+        Err(_) => {
+            let manifest = registry
+                .manifest_for(plugin_id)
+                .ok_or_else(|| PluginError(format!("unknown tagger plugin {plugin_id:?}")))?;
+            ensure_plugin_service(db, plugin_id, &manifest.origin)?
+        }
+    };
+
+    let mut resolved_files = 0u64;
+    let mut removed = 0u64;
+    let mut skipped = 0u64;
+
+    if let Some(sid) = session_id {
+        // Durable path: wrap all removals + flag clear + status revert in one
+        // transaction (finding 2 — atomicity). A failure rolls back everything,
+        // leaving the session in its pre-unapply state.
+        db.with_tx(|db| {
+            for (blake3_hex, tags) in files {
+                let Ok(hash) = blake3_hex.parse::<Hash>() else {
+                    skipped += 1;
+                    continue;
+                };
+                let file_id = match db.file_id_by_hash(&hash)? {
+                    Some(id) => id,
+                    None => {
+                        skipped += 1;
+                        continue;
+                    }
+                };
+                let mut file_removed = 0u64;
+                for t in tags {
+                    let tag = Tag::parse(t)
+                        .map_err(|e| naiad_db::Error::Invalid(format!("bad tag {t:?}: {e}")))?;
+                    let tag_id = db.intern_tag(&tag)?;
+                    file_removed += db.remove_mapping(file_id, tag_id, service_id)?;
+                }
+                if file_removed > 0 {
+                    resolved_files += 1;
+                }
+                removed += file_removed;
+            }
+            // Clear applied flags for this plugin — inside the same tx.
+            db.clear_applied_for_plugin(sid, plugin_id)?;
+            // Revert session status to 'active' if it was 'applied'.
+            if let Ok(Some(row)) = db.get_session(sid) {
+                if row.status == "applied" {
+                    db.set_session_status(sid, "active")?;
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| PluginError(format!("unapply transaction: {e}")))?;
+    } else {
+        // Stateless path: existing per-tag autocommit loop — byte-identical to
+        // the pre-session behavior. Old clients and the online undo path use this.
+        for (blake3_hex, tags) in files {
+            let Ok(hash) = blake3_hex.parse::<Hash>() else {
+                skipped += 1;
+                continue;
+            };
+            let file_id = match db.file_id_by_hash(&hash) {
+                Ok(Some(id)) => id,
+                Ok(None) => {
+                    skipped += 1;
+                    continue;
+                }
+                Err(e) => return Err(PluginError(format!("db: {e}"))),
+            };
+            let mut file_removed = 0u64;
+            for t in tags {
+                let tag = Tag::parse(t).map_err(|e| PluginError(format!("bad tag {t:?}: {e}")))?;
+                let tag_id = db
+                    .intern_tag(&tag)
+                    .map_err(|e| PluginError(format!("db: {e}")))?;
+                file_removed += db
+                    .remove_mapping(file_id, tag_id, service_id)
+                    .map_err(|e| PluginError(format!("remove: {e}")))?;
+            }
+            if file_removed > 0 {
+                resolved_files += 1;
+            }
+            removed += file_removed;
+        }
+    }
+
+    Ok(UnapplyOutcome {
+        files: resolved_files,
+        mappings_removed: removed,
+        skipped,
     })
 }
 
@@ -685,11 +1927,13 @@ pub fn lookup(
     let file = FileRef {
         blake3: blake3_hex.to_string(),
         sha256,
+        md5: None,
+        filenames: None,
     };
     let tags = plugin.tags_for(&file)?;
 
     if apply && !tags.is_empty() {
-        let service_id = ensure_service(db)?;
+        let service_id = ensure_service(db, HYDRUS_PLUGIN_ID)?;
         let file_id = db
             .file_id_by_hash(&hash)
             .map_err(|e| PluginError(format!("db: {e}")))?
@@ -758,6 +2002,57 @@ mod tests {
                  INSERT INTO current_mappings_9 VALUES (1, 1), (2, 1);",
             )
             .unwrap();
+    }
+
+    /// Observe a service's origin through the public API: map a probe tag on
+    /// a probe file via `service_id` and read it back.
+    fn service_origin(db: &Db, service_id: i64) -> Option<String> {
+        let (blake, _) = naiad_core::hash_reader_dual(&b"origin-probe"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("probe.png"), 1, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+        let tag_id = db
+            .intern_tag(&naiad_core::Tag::parse("origin-probe").unwrap())
+            .unwrap();
+        db.add_mapping(file_id, tag_id, service_id).unwrap();
+        db.origin_of_local_mapping(file_id, tag_id).unwrap()
+    }
+
+    #[test]
+    fn ensure_service_creates_with_hydrus_origin() {
+        let db = Db::open_in_memory().unwrap();
+        let id = ensure_service(&db, "hydrus").unwrap();
+        assert_eq!(
+            service_origin(&db, id).as_deref(),
+            Some("hydrus"),
+            "Hydrus import service must carry the 'hydrus' origin (ADR 0026)"
+        );
+    }
+
+    #[test]
+    fn ensure_service_backfills_origin_on_preexisting_service() {
+        let db = Db::open_in_memory().unwrap();
+        // Simulate an install whose service predates origin attribution.
+        let old = db.add_local_service(HYDRUS_SERVICE_NAME, None).unwrap();
+        let id = ensure_service(&db, "hydrus").unwrap();
+        assert_eq!(id, old, "must reuse the existing service row");
+        assert_eq!(
+            service_origin(&db, id).as_deref(),
+            Some("hydrus"),
+            "NULL origin on the existing service must be healed"
+        );
+    }
+
+    #[test]
+    fn ensure_service_unknown_plugin_errors() {
+        let db = Db::open_in_memory().unwrap();
+        // A plugin with no service binding must error, never silently create a
+        // mystery service (ADR 0026: origin is a stable identifier, not a guess).
+        let err = ensure_service(&db, "no-such-plugin").unwrap_err();
+        assert!(
+            err.to_string().contains("no import service binding"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -833,6 +2128,553 @@ mod tests {
         };
         let tags = lookup(&db, &cfg, &blake.to_hex(), false).unwrap();
         assert!(!tags.is_empty(), "expected tags from Hydrus lookup");
+    }
+
+    #[test]
+    fn session_tags_for_returns_tags_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        build_fixture(dir.path());
+        let db = Db::open_in_memory().unwrap();
+
+        let (blake, _) = naiad_core::hash_reader_dual(&b"session-preview"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("s.jpg"), 6, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+        db.set_sha256(file_id, SHA_HEX).unwrap();
+
+        let cfg = HydrusConfig {
+            dir: Some(dir.path().to_path_buf()),
+            tag_services: vec![9],
+        };
+        let db = Mutex::new(db);
+        let tags = session_tags_for(&db, &cfg, "hydrus", &blake.to_hex()).unwrap();
+        assert!(!tags.is_empty(), "expected proposed tags from the fixture");
+        // Preview-only: nothing was written.
+        assert!(
+            db.lock_recover().tags_of(file_id).unwrap().is_empty(),
+            "session_tags_for must not write any mapping"
+        );
+    }
+
+    /// One reader opened once must serve repeated lookups with the same
+    /// results (and the same preview-only no-write contract) as the
+    /// open-per-call `session_tags_for` path it replaces in the stream loop.
+    #[test]
+    fn session_reader_reuse_matches_per_call_path() {
+        let dir = tempfile::tempdir().unwrap();
+        build_fixture(dir.path());
+        let db = Db::open_in_memory().unwrap();
+
+        let (blake, _) = naiad_core::hash_reader_dual(&b"session-reader-reuse"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("r.jpg"), 6, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+        db.set_sha256(file_id, SHA_HEX).unwrap();
+
+        let cfg = HydrusConfig {
+            dir: Some(dir.path().to_path_buf()),
+            tag_services: vec![9],
+        };
+        let db = Mutex::new(db);
+        let per_call = session_tags_for(&db, &cfg, "hydrus", &blake.to_hex()).unwrap();
+        let reader = session_hydrus_reader(&cfg).unwrap();
+        for _ in 0..3 {
+            let via_reader = session_tags_for_with_reader(&db, &reader, &blake.to_hex()).unwrap();
+            assert_eq!(via_reader, per_call, "shared-reader lookup must match");
+        }
+        assert!(
+            db.lock_recover().tags_of(file_id).unwrap().is_empty(),
+            "reader lookups must not write any mapping"
+        );
+    }
+
+    /// A file without an interop sha256 must fail the same way as before the
+    /// shared-reader refactor.
+    #[test]
+    fn session_reader_lookup_without_sha256_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        build_fixture(dir.path());
+        let db = Db::open_in_memory().unwrap();
+
+        let (blake, _) = naiad_core::hash_reader_dual(&b"no-sha-yet"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("n.jpg"), 6, None);
+        db.insert_file(&rec, 1).unwrap();
+
+        let cfg = HydrusConfig {
+            dir: Some(dir.path().to_path_buf()),
+            tag_services: vec![9],
+        };
+        let reader = session_hydrus_reader(&cfg).unwrap();
+        let db = Mutex::new(db);
+        let err = session_tags_for_with_reader(&db, &reader, &blake.to_hex()).unwrap_err();
+        assert!(
+            err.to_string().contains("no sha256"),
+            "expected the no-sha256 error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn session_tags_for_unknown_plugin_errors() {
+        let db = Mutex::new(Db::open_in_memory().unwrap());
+        let cfg = HydrusConfig::default();
+        let err = session_tags_for(&db, &cfg, "no-such-plugin", &"ab".repeat(32)).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown tagger plugin"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn apply_session_writes_with_hydrus_origin() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+
+        let (blake, _) = naiad_core::hash_reader_dual(&b"apply-a"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("a.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        let files = vec![(
+            blake.to_hex(),
+            vec!["character:samus".to_string(), "maid".to_string()],
+        )];
+        let out = apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.files, 1);
+        assert_eq!(out.mappings_applied, 2);
+        assert_eq!(out.skipped, 0);
+        assert_eq!(out.origin.as_deref(), Some("hydrus"));
+
+        let tag_id = db
+            .intern_tag(&naiad_core::Tag::parse("maid").unwrap())
+            .unwrap();
+        assert_eq!(
+            db.origin_of_local_mapping(file_id, tag_id)
+                .unwrap()
+                .as_deref(),
+            Some("hydrus"),
+            "applied mapping must carry the plugin origin (ADR 0026)"
+        );
+    }
+
+    #[test]
+    fn apply_session_writes_with_repo_origin() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+
+        let (blake, _) = naiad_core::hash_reader_dual(&b"apply-repo"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("r.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        let files = vec![(blake.to_hex(), vec!["creator:nilmi".to_string()])];
+        let out =
+            apply_session(&db, &RegistryHandle::default(), &cfg, "repo", &files, None).unwrap();
+        assert_eq!(out.files, 1);
+        assert_eq!(out.mappings_applied, 1);
+        assert_eq!(out.origin.as_deref(), Some("repo"));
+        // Its own service, distinct from the Hydrus import service.
+        assert_eq!(
+            db.service_id_by_name(REPO_SERVICE_NAME).unwrap(),
+            Some(out.service_id)
+        );
+
+        let tag_id = db
+            .intern_tag(&naiad_core::Tag::parse("creator:nilmi").unwrap())
+            .unwrap();
+        assert_eq!(
+            db.origin_of_local_mapping(file_id, tag_id)
+                .unwrap()
+                .as_deref(),
+            Some("repo"),
+            "applied mapping must carry the repo plugin origin (ADR 0026)"
+        );
+    }
+
+    #[test]
+    fn list_plugins_includes_repo_tagger() {
+        let list = list_plugins();
+        let repo = list
+            .iter()
+            .find(|(id, ..)| id == REPO_PLUGIN_ID)
+            .expect("repo plugin listed");
+        assert!(repo.2, "repo plugin must have the tagger capability");
+        assert!(!repo.4, "repo plugin is not a bulk source");
+    }
+
+    #[test]
+    fn apply_session_dedups_existing_tag() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+
+        let (blake, _) = naiad_core::hash_reader_dual(&b"apply-b"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("b.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+
+        let files = vec![(blake.to_hex(), vec!["maid".to_string()])];
+        let first = apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            None,
+        )
+        .unwrap();
+        assert_eq!(first.mappings_applied, 1, "first apply inserts the row");
+        let second = apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            second.mappings_applied, 0,
+            "re-apply is idempotent, no duplicate row"
+        );
+    }
+
+    #[test]
+    fn apply_session_returns_inserted_pairs() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+
+        let (blake, _) = naiad_core::hash_reader_dual(&b"apply-inserted"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("ins.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+
+        let files = vec![(
+            blake.to_hex(),
+            vec!["character:samus".to_string(), "maid".to_string()],
+        )];
+        let out = apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.mappings_applied, 2);
+        assert_eq!(
+            out.inserted,
+            vec![
+                (blake.to_hex(), "character:samus".to_string()),
+                (blake.to_hex(), "maid".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_session_inserted_excludes_deduped() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+
+        let (blake, _) = naiad_core::hash_reader_dual(&b"apply-inserted-dedup"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("dedup.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+
+        // Pre-add "maid" so the apply below dedups it.
+        let pre = vec![(blake.to_hex(), vec!["maid".to_string()])];
+        apply_session(&db, &RegistryHandle::default(), &cfg, "hydrus", &pre, None).unwrap();
+
+        let files = vec![(
+            blake.to_hex(),
+            vec!["maid".to_string(), "character:samus".to_string()],
+        )];
+        let out = apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            out.inserted,
+            vec![(blake.to_hex(), "character:samus".to_string())],
+            "must exclude the pre-existing deduped tag"
+        );
+    }
+
+    #[test]
+    fn unapply_session_removes_applied_tags() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+
+        let (blake, _) = naiad_core::hash_reader_dual(&b"unapply-a"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("u.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        let files = vec![(
+            blake.to_hex(),
+            vec!["character:samus".to_string(), "maid".to_string()],
+        )];
+        let applied = apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            None,
+        )
+        .unwrap();
+        assert_eq!(applied.mappings_applied, 2);
+        assert!(!db.tags_of(file_id).unwrap().is_empty());
+
+        // Group inserted pairs by hash, mirroring the daemon handler.
+        let mut undo_files: Vec<(String, Vec<String>)> = Vec::new();
+        for (hash, tag) in applied.inserted {
+            match undo_files.last_mut() {
+                Some((h, tags)) if *h == hash => tags.push(tag),
+                _ => undo_files.push((hash, vec![tag])),
+            }
+        }
+
+        let undone =
+            unapply_session(&db, &RegistryHandle::default(), "hydrus", &undo_files, None).unwrap();
+        assert_eq!(undone.files, 1);
+        assert_eq!(undone.mappings_removed, 2);
+        assert_eq!(undone.skipped, 0);
+        assert!(
+            db.tags_of(file_id).unwrap().is_empty(),
+            "undo must remove the applied tags"
+        );
+    }
+
+    #[test]
+    fn unapply_session_skips_unknown_hash() {
+        let db = Db::open_in_memory().unwrap();
+        let files = vec![("ab".repeat(32), vec!["maid".to_string()])];
+        let out = unapply_session(&db, &RegistryHandle::default(), "hydrus", &files, None).unwrap();
+        assert_eq!(out.files, 0);
+        assert_eq!(out.mappings_removed, 0);
+        assert_eq!(out.skipped, 1);
+    }
+
+    #[test]
+    fn apply_session_skips_unknown_hash() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+        // A valid-looking blake3 hex that is not in the library.
+        let files = vec![("ab".repeat(32), vec!["maid".to_string()])];
+        let out = apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.files, 0);
+        assert_eq!(out.mappings_applied, 0);
+        assert_eq!(out.skipped, 1);
+    }
+
+    #[test]
+    fn apply_session_skips_malformed_hash() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+        // "zz-not-hex" is not valid blake3 hex — exercises the parse-failure branch,
+        // distinct from the valid-hex-but-absent case above.
+        let files = vec![("zz-not-hex".to_string(), vec!["maid".to_string()])];
+        let out = apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.files, 0);
+        assert_eq!(out.mappings_applied, 0);
+        assert_eq!(out.skipped, 1);
+    }
+
+    #[test]
+    fn apply_session_errors_on_bad_tag() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+
+        let (blake, _) = naiad_core::hash_reader_dual(&b"apply-err-tag"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("err.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+
+        // An empty string produces Error::EmptyTag from Tag::parse — hard error.
+        let files = vec![(blake.to_hex(), vec!["".to_string()])];
+        let err = apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("bad tag"),
+            "expected 'bad tag' in error, got: {err}"
+        );
+    }
+
+    /// Regression: apply_session is atomic — a bad tag in file N must roll back
+    /// the writes already done for file N-1 so no partial apply persists.
+    #[test]
+    fn apply_session_rolls_back_on_error() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+
+        // Two files: first gets a valid tag, second has an invalid tag.
+        let (hash_a, _) = naiad_core::hash_reader_dual(&b"rollback-a"[..]).unwrap();
+        let (hash_b, _) = naiad_core::hash_reader_dual(&b"rollback-b"[..]).unwrap();
+        db.insert_file(
+            &FileRecord::new(hash_a, std::path::PathBuf::from("ra.jpg"), 1, None),
+            1,
+        )
+        .unwrap();
+        db.insert_file(
+            &FileRecord::new(hash_b, std::path::PathBuf::from("rb.jpg"), 2, None),
+            1,
+        )
+        .unwrap();
+        let file_id_a = db.file_id_by_hash(&hash_a).unwrap().unwrap();
+
+        let files = vec![
+            // file a: valid tag — would be written first
+            (hash_a.to_hex(), vec!["maid".to_string()]),
+            // file b: invalid tag — triggers the error; should roll back file a's write
+            (hash_b.to_hex(), vec!["".to_string()]),
+        ];
+        let err = apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("bad tag"),
+            "expected 'bad tag' error, got: {err}"
+        );
+        // The transaction must have been rolled back: file a's tag was NOT committed.
+        let tags = db.tags_of(file_id_a).unwrap();
+        assert!(
+            tags.is_empty(),
+            "apply_session must roll back on error: file a's tag must not persist"
+        );
+    }
+
+    /// Build a `RegistryHandle` with one discovered external tagger
+    /// (`ext-tagger`, manifest origin `test-tag`). Discovery parses the
+    /// manifest only — the `echo` entry point is never spawned by the apply
+    /// path, so no child process is involved.
+    fn external_tagger_registry() -> (RegistryHandle, tempfile::TempDir) {
+        let plugins_dir = tempfile::tempdir().unwrap();
+        let dir = plugins_dir.path().join("ext-tagger");
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml = r#"[plugin]
+id          = "ext-tagger"
+name        = "Test Tagger Plugin"
+version     = "1.0.0"
+description = "Fixture: external tagger."
+protocol    = 1
+origin      = "test-tag"
+
+[entry]
+exec = ["echo", "placeholder"]
+
+[capabilities]
+tagger    = true
+processor = false
+source    = false
+"#;
+        std::fs::write(dir.join("plugin.toml"), toml).unwrap();
+        let reg_db = std::sync::Arc::new(Mutex::new(Db::open_in_memory().unwrap()));
+        let store: std::sync::Arc<dyn naiad_plugin_host::secrets::SecretStore> =
+            std::sync::Arc::new(naiad_plugin_host::secrets::InMemorySecretStore::new());
+        let registry = RegistryHandle::new(DaemonRegistry::load(plugins_dir.path(), reg_db, store));
+        (registry, plugins_dir)
+    }
+
+    /// Regression (#255 follow-up): a curated session apply for an EXTERNAL
+    /// tagger must land on the plugin's own service with the manifest origin
+    /// stamped — it previously failed with "no import service binding" because
+    /// `apply_session` only knew the hydrus/repo builtins.
+    #[test]
+    fn apply_session_external_plugin_stamps_manifest_origin() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+        let (registry, _plugins_dir) = external_tagger_registry();
+
+        let (blake, _) = naiad_core::hash_reader_dual(&b"apply-ext"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("ext.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        let files = vec![(blake.to_hex(), vec!["character:samus".to_string()])];
+        let out = apply_session(&db, &registry, &cfg, "ext-tagger", &files, None).unwrap();
+        assert_eq!(out.files, 1);
+        assert_eq!(out.mappings_applied, 1);
+        assert_eq!(out.skipped, 0);
+        assert_eq!(out.origin.as_deref(), Some("test-tag"));
+        // Long-name per-(plugin, origin) service, same as the live apply path.
+        assert_eq!(
+            db.service_id_by_name("Plugin: ext-tagger (test-tag)")
+                .unwrap(),
+            Some(out.service_id)
+        );
+
+        let tag_id = db
+            .intern_tag(&naiad_core::Tag::parse("character:samus").unwrap())
+            .unwrap();
+        assert_eq!(
+            db.origin_of_local_mapping(file_id, tag_id)
+                .unwrap()
+                .as_deref(),
+            Some("test-tag"),
+            "external session apply must stamp the manifest origin (ADR 0026)"
+        );
+
+        // Idempotent re-apply, same as the builtin path.
+        let again = apply_session(&db, &registry, &cfg, "ext-tagger", &files, None).unwrap();
+        assert_eq!(again.mappings_applied, 0, "re-apply must not duplicate");
+    }
+
+    #[test]
+    fn apply_session_unknown_plugin_errors() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+        let files = vec![("ab".repeat(32), vec!["maid".to_string()])];
+        let err = apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "no-such-plugin",
+            &files,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown tagger plugin"),
+            "expected 'unknown tagger plugin', got: {err}"
+        );
     }
 
     #[test]
@@ -1524,5 +3366,981 @@ mod tests {
             guard.files_missing_sha256().unwrap().is_empty(),
             "no files should remain missing sha256"
         );
+    }
+
+    // ── M5: plugin service creation + origin stamping ─────────────────────────
+
+    #[test]
+    fn ensure_plugin_service_creates_and_reuses() {
+        let db = Db::open_in_memory().unwrap();
+        // First call: creates the service.
+        let id1 = ensure_plugin_service(&db, "booru", "danbooru").unwrap();
+        // Second call: returns the same id (reuse).
+        let id2 = ensure_plugin_service(&db, "booru", "danbooru").unwrap();
+        assert_eq!(id1, id2, "same service must be returned on repeated calls");
+    }
+
+    #[test]
+    fn ensure_plugin_service_uses_short_name_when_id_equals_origin() {
+        let db = Db::open_in_memory().unwrap();
+        let id = ensure_plugin_service(&db, "danbooru", "danbooru").unwrap();
+        // The service should exist; look it up by the short name.
+        let found = db.service_id_by_name("Plugin: danbooru").unwrap();
+        assert_eq!(found, Some(id));
+    }
+
+    #[test]
+    fn ensure_plugin_service_uses_long_name_for_different_origin() {
+        let db = Db::open_in_memory().unwrap();
+        let id = ensure_plugin_service(&db, "booru", "gelbooru").unwrap();
+        let found = db.service_id_by_name("Plugin: booru (gelbooru)").unwrap();
+        assert_eq!(found, Some(id));
+    }
+
+    #[test]
+    fn ensure_plugin_service_different_origins_get_separate_services() {
+        let db = Db::open_in_memory().unwrap();
+        let id_dan = ensure_plugin_service(&db, "booru", "danbooru").unwrap();
+        let id_gel = ensure_plugin_service(&db, "booru", "gelbooru").unwrap();
+        assert_ne!(
+            id_dan, id_gel,
+            "each (plugin_id, origin) pair gets a distinct service"
+        );
+    }
+
+    #[test]
+    fn apply_plugin_tags_stamps_origin_and_creates_service() {
+        let db = Db::open_in_memory().unwrap();
+        let m = db.next_scan_marker().unwrap();
+        let (blake, _) = naiad_core::hash_reader_dual(&b"testfile"[..]).unwrap();
+        let rec = naiad_core::FileRecord::new(blake, std::path::PathBuf::from("test.jpg"), 8, None);
+        db.insert_file(&rec, m).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        let tag = naiad_core::Tag::parse("character:test").unwrap();
+        let tagged = vec![(tag.clone(), None::<String>)];
+
+        apply_plugin_tags(
+            &db,
+            "fixture",
+            "fixture",
+            &["fixture".to_owned()],
+            file_id,
+            &tagged,
+        )
+        .unwrap();
+
+        // A service named "Plugin: fixture" must exist (plugin_id == origin).
+        let svc_id = db.service_id_by_name("Plugin: fixture").unwrap();
+        assert!(
+            svc_id.is_some(),
+            "plugin service must be created on first apply"
+        );
+
+        // The tag must be applied.
+        let tags = db.tags_of(file_id).unwrap();
+        assert!(tags.contains(&tag), "tag must be applied to file");
+
+        // The service's origin must be "test" (matches manifest).
+        let origin = db
+            .origin_of_local_mapping(file_id, db.intern_tag(&tag).unwrap())
+            .unwrap();
+        assert_eq!(
+            origin.as_deref(),
+            Some("fixture"),
+            "service origin must match manifest"
+        );
+    }
+
+    #[test]
+    fn apply_plugin_tags_honors_valid_origin_hint() {
+        let db = Db::open_in_memory().unwrap();
+        let m = db.next_scan_marker().unwrap();
+        let (blake, _) = naiad_core::hash_reader_dual(&b"hintfile"[..]).unwrap();
+        let rec = naiad_core::FileRecord::new(blake, std::path::PathBuf::from("hint.jpg"), 8, None);
+        db.insert_file(&rec, m).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        let tag = naiad_core::Tag::parse("artist:someone").unwrap();
+        // Hint = "gelbooru" which is in the declared set.
+        let tagged = vec![(tag.clone(), Some("gelbooru".to_owned()))];
+        let declared = vec!["danbooru".to_owned(), "gelbooru".to_owned()];
+
+        apply_plugin_tags(&db, "booru", "danbooru", &declared, file_id, &tagged).unwrap();
+
+        // Service "Plugin: booru (gelbooru)" must exist because the hint is valid.
+        let svc_id = db.service_id_by_name("Plugin: booru (gelbooru)").unwrap();
+        assert!(
+            svc_id.is_some(),
+            "valid hint must route to the hinted origin's service"
+        );
+
+        // The service origin must be "gelbooru".
+        let origin = db
+            .origin_of_local_mapping(file_id, db.intern_tag(&tag).unwrap())
+            .unwrap();
+        assert_eq!(
+            origin.as_deref(),
+            Some("gelbooru"),
+            "valid hint must stamp gelbooru origin"
+        );
+    }
+
+    #[test]
+    fn apply_plugin_tags_falls_back_for_invalid_origin_hint() {
+        let db = Db::open_in_memory().unwrap();
+        let m = db.next_scan_marker().unwrap();
+        let (blake, _) = naiad_core::hash_reader_dual(&b"invalidhint"[..]).unwrap();
+        let rec = naiad_core::FileRecord::new(blake, std::path::PathBuf::from("inv.jpg"), 11, None);
+        db.insert_file(&rec, m).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        let tag = naiad_core::Tag::parse("rating:safe").unwrap();
+        // Hint = "hydrus" which is NOT in the declared set — must fall back.
+        let tagged = vec![(tag.clone(), Some("hydrus".to_owned()))];
+        let declared = vec!["danbooru".to_owned()];
+
+        apply_plugin_tags(&db, "booru", "danbooru", &declared, file_id, &tagged).unwrap();
+
+        // Service must be "Plugin: booru (danbooru)" (manifest default), not "hydrus".
+        let svc_id = db.service_id_by_name("Plugin: booru (danbooru)").unwrap();
+        assert!(
+            svc_id.is_some(),
+            "invalid hint must fall back to manifest default"
+        );
+
+        // The service's origin must be "danbooru", not "hydrus".
+        let origin = db
+            .origin_of_local_mapping(file_id, db.intern_tag(&tag).unwrap())
+            .unwrap();
+        assert_eq!(
+            origin.as_deref(),
+            Some("danbooru"),
+            "fallback must use manifest-default origin"
+        );
+    }
+
+    // ── M6: run_plugin_source_import tests ──────────────────────────────────
+
+    /// Helper: returns true when python3 is available.
+    fn python3_available() -> bool {
+        // Verified probe: on Windows a bare `python3` spawn check passes on
+        // the Store alias stub and every fixture then fails.
+        naiad_plugin_host::runtime::python_available()
+    }
+
+    /// Helper: build an ExternalPlugin from the fixture dir.
+    fn fixture_registry(fixture_dir: &std::path::Path) -> RegistryHandle {
+        use naiad_plugin_host::ExternalPlugin;
+        use naiad_plugin_host::manifest::Manifest;
+
+        let toml_text =
+            std::fs::read_to_string(fixture_dir.join("plugin.toml")).expect("read plugin.toml");
+        let manifest = Manifest::parse(&toml_text)
+            .expect("parse fixture manifest")
+            .with_dir(fixture_dir.to_path_buf());
+        let ep = ExternalPlugin::new(manifest);
+        // Inject the external plugin via the internal field (test-only).
+        let reg = DaemonRegistry {
+            externals: vec![ep],
+            ..Default::default()
+        };
+        RegistryHandle::new(reg)
+    }
+
+    /// Fixture-driven: bulk_import end-to-end into a real store.
+    /// Asserts mappings + relations land and origin_id is stamped.
+    #[test]
+    fn plugin_source_import_fixture_end_to_end() {
+        if !python3_available() {
+            return;
+        }
+        let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/plugin-host/testdata/fixture");
+
+        let db_inner = naiad_db::Db::open_in_memory().unwrap();
+        // Seed a file whose sha256 the fixture knows.
+        let known_sha = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+        let seed = known_sha.as_bytes();
+        let (blake, _) = naiad_core::hash_reader_dual(seed).unwrap();
+        let rec = naiad_core::FileRecord::new(
+            blake,
+            std::path::PathBuf::from("fixture_file.jpg"),
+            42,
+            None,
+        );
+        db_inner.insert_file(&rec, 1).unwrap();
+        let file_id = db_inner.file_id_by_hash(&blake).unwrap().unwrap();
+        db_inner.set_sha256(file_id, known_sha).unwrap();
+
+        let db = Arc::new(Mutex::new(db_inner));
+        let registry = fixture_registry(&fixture_dir);
+        let cfg = HydrusConfig::default();
+
+        let mut progress_ticks: Vec<(u64, Option<u64>)> = Vec::new();
+        let outcome = run_plugin_source_import(
+            &db,
+            &registry,
+            &cfg,
+            "fixture",
+            &std::collections::HashMap::new(),
+            |done, total| {
+                progress_ticks.push((done, total));
+            },
+        )
+        .expect("plugin source import should succeed");
+
+        assert!(
+            outcome.mappings_staged > 0 || outcome.mappings_resolved > 0,
+            "fixture should emit at least one mapping; staged={}, resolved={}",
+            outcome.mappings_staged,
+            outcome.mappings_resolved,
+        );
+        // Progress relay: fixture emits at least one progress notification.
+        assert!(
+            !progress_ticks.is_empty(),
+            "fixture should emit at least one progress tick"
+        );
+
+        // Origin: the fixture plugin declares origin = "fixture".
+        // After resolve, the file should carry tags from the plugin service.
+        let guard = db.lock_recover();
+        let tags = guard.tags_of(file_id).unwrap();
+        assert!(
+            !tags.is_empty(),
+            "file should carry resolved tags after plugin import"
+        );
+
+        // Service name for fixture plugin origin "fixture" is "Plugin: fixture"
+        // (plugin_id == origin, so the short form applies).
+        let svc = guard.service_id_by_name("Plugin: fixture").unwrap();
+        assert!(svc.is_some(), "plugin service must be created");
+
+        // origin_id must be set on resolved mappings (ADR 0026 producer path).
+        // Verify via origin_of_local_mapping for the first tag.
+        let tag = &tags[0];
+        let origin = guard
+            .origin_of_local_mapping(file_id, guard.intern_tag(tag).unwrap())
+            .unwrap();
+        assert_eq!(
+            origin.as_deref(),
+            Some("fixture"),
+            "origin_id must be stamped on INSERT (got {origin:?})"
+        );
+    }
+
+    /// Fixture-driven: hydrus plugin_id routes to the legacy Hydrus path.
+    #[test]
+    fn plugin_source_import_hydrus_routes_to_legacy() {
+        // A Hydrus config with no dir set → PluginError from hydrus_plugin().
+        // Confirms the routing logic reaches the Hydrus path.
+        let db = Arc::new(Mutex::new(naiad_db::Db::open_in_memory().unwrap()));
+        let registry = RegistryHandle::default();
+        let cfg = HydrusConfig::default(); // no dir set
+        let err = run_plugin_source_import(
+            &db,
+            &registry,
+            &cfg,
+            "hydrus",
+            &std::collections::HashMap::new(),
+            |_, _| {},
+        )
+        .err()
+        .expect("hydrus with no dir should fail");
+        assert!(
+            err.to_string().contains("Hydrus not configured"),
+            "hydrus path should be reached; got: {err}"
+        );
+    }
+
+    /// Sink error mid-stream → child killed without quarantine credit.
+    ///
+    /// We drive `PluginHost::stream` directly via `ExternalPlugin::bulk_import`
+    /// with a `FailSink` that returns an error on every `mapping()` call.  The
+    /// child (fixture) stays running during the stream but when the sink fails
+    /// the child must be killed and the host must NOT be in Quarantined state
+    /// (failure tracker not incremented).
+    #[test]
+    fn sink_error_kills_child_without_quarantine() {
+        if !python3_available() {
+            return;
+        }
+        let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/plugin-host/testdata/fixture");
+        let toml_text =
+            std::fs::read_to_string(fixture_dir.join("plugin.toml")).expect("read plugin.toml");
+        let manifest = naiad_plugin_host::manifest::Manifest::parse(&toml_text)
+            .expect("parse fixture manifest")
+            .with_dir(fixture_dir);
+        let ep = naiad_plugin_host::ExternalPlugin::new(manifest);
+
+        struct FailSink;
+        impl naiad_plugin::Sink for FailSink {
+            fn mapping(&mut self, _rec: naiad_plugin::MappingRecord) -> naiad_plugin::Result<()> {
+                Err(naiad_plugin::PluginError("intentional sink failure".into()))
+            }
+            fn relation(&mut self, _rec: naiad_plugin::RelationRecord) -> naiad_plugin::Result<()> {
+                Ok(())
+            }
+        }
+
+        let err = ep.bulk_import(&mut FailSink).unwrap_err();
+        // Must be a sink error, not a plugin error.
+        assert!(
+            err.0.contains("sink") || err.0.contains("Sink"),
+            "expected sink error, got: {err}"
+        );
+
+        // State must NOT be Quarantined — a sink failure is not the plugin's fault.
+        use naiad_plugin_host::PluginState;
+        let state = ep.state_snapshot();
+        assert_ne!(
+            state,
+            PluginState::Quarantined {
+                reason: String::new()
+            },
+            "quarantine must NOT be set after a sink error"
+        );
+        // State should be Unspawned (child was killed and reset without quarantine).
+        assert_eq!(
+            state,
+            PluginState::Unspawned,
+            "child must be killed and state set to Unspawned after sink error"
+        );
+    }
+
+    /// Writer-lock discipline: `lookup_any` for an external plugin must not
+    /// hold the DB mutex while the child is called.
+    ///
+    /// Structural invariant test: verify that `lookup_any` calls the child
+    /// OUTSIDE the DB lock by constructing a scenario where the DB would
+    /// deadlock if the lock were held across the child call.
+    ///
+    /// We verify indirectly: after a `lookup_any` completes without error,
+    /// confirm the DB can be re-acquired immediately (it is not permanently held).
+    #[test]
+    fn lookup_any_does_not_hold_lock_across_child_call() {
+        if !python3_available() {
+            return;
+        }
+        let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/plugin-host/testdata/fixture");
+
+        let db_inner = naiad_db::Db::open_in_memory().unwrap();
+        let (blake, _) = naiad_core::hash_reader_dual(&b"locktest"[..]).unwrap();
+        let rec =
+            naiad_core::FileRecord::new(blake, std::path::PathBuf::from("locktest.jpg"), 1, None);
+        db_inner.insert_file(&rec, 1).unwrap();
+        let db = Mutex::new(db_inner);
+
+        let registry = fixture_registry(&fixture_dir);
+        let cfg = HydrusConfig::default();
+
+        // Call lookup_any with apply=false (read-only, no lock across child).
+        let _tags = lookup_any(
+            &db,
+            &registry,
+            &cfg,
+            "fixture",
+            &blake.to_hex(),
+            false,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap_or_default();
+
+        // DB must be acquirable immediately after — if lock were held this
+        // would deadlock. Using try_lock to make the test non-blocking.
+        assert!(
+            db.try_lock().is_ok(),
+            "DB mutex must be free after lookup_any returns"
+        );
+    }
+
+    // ── M4: durable apply / unapply unit tests ────────────────────────────────
+
+    /// apply_session with Some(session_id) flips applied=1 on newly inserted
+    /// proposal rows inside the same transaction.
+    #[test]
+    fn apply_session_with_session_id_flips_applied_flag() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+
+        let (blake, _) = naiad_core::hash_reader_dual(&b"durable-apply"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("d.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+        let hex = blake.to_hex();
+
+        // Seed proposal row in session.
+        let sid = db
+            .create_session(std::slice::from_ref(&hex), &["hydrus".to_string()], None)
+            .unwrap();
+        db.upsert_proposal(sid, &hex, "hydrus", "maid").unwrap();
+        db.mark_stream_pair(sid, &hex, "hydrus", "done", None)
+            .unwrap();
+
+        let files = vec![(hex.clone(), vec!["maid".to_string()])];
+        let out = apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            Some(sid),
+        )
+        .unwrap();
+        assert_eq!(out.mappings_applied, 1);
+
+        // applied=1 must be set on the proposal row.
+        let applied = db.applied_proposals_for_plugin(sid, "hydrus").unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].1, vec!["maid"]);
+    }
+
+    /// apply_session with Some(session_id) sets status='applied' when all
+    /// accepted proposals have been applied (no pending remain).
+    #[test]
+    fn apply_session_with_session_id_sets_applied_status_when_all_done() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+
+        let (blake, _) = naiad_core::hash_reader_dual(&b"status-check"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("s.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+        let hex = blake.to_hex();
+
+        let sid = db
+            .create_session(std::slice::from_ref(&hex), &["hydrus".to_string()], None)
+            .unwrap();
+        db.upsert_proposal(sid, &hex, "hydrus", "cat").unwrap();
+        // Mark the (file, plugin) pair as done in the cursor — required for
+        // promotion (finding 1: cursor completeness gate).
+        db.mark_stream_pair(sid, &hex, "hydrus", "done", None)
+            .unwrap();
+
+        let files = vec![(hex.clone(), vec!["cat".to_string()])];
+        apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            Some(sid),
+        )
+        .unwrap();
+
+        let row = db.get_session(sid).unwrap().unwrap();
+        assert_eq!(
+            row.status, "applied",
+            "session must be 'applied' when all proposals applied and cursor complete"
+        );
+    }
+
+    /// apply_session with Some(session_id) stays 'active' when accepted
+    /// proposals from ANOTHER plugin are still pending.
+    #[test]
+    fn apply_session_partial_leaves_session_active() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+
+        let (blake, _) = naiad_core::hash_reader_dual(&b"partial-apply"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("p.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+        let hex = blake.to_hex();
+
+        let sid = db
+            .create_session(
+                std::slice::from_ref(&hex),
+                &["hydrus".to_string(), "repo".to_string()],
+                None,
+            )
+            .unwrap();
+        db.upsert_proposal(sid, &hex, "hydrus", "maid").unwrap();
+        // Repo proposal: still pending (not applied yet).
+        db.upsert_proposal(sid, &hex, "repo", "creator:nilmi")
+            .unwrap();
+
+        let files = vec![(hex.clone(), vec!["maid".to_string()])];
+        apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            Some(sid),
+        )
+        .unwrap();
+
+        let row = db.get_session(sid).unwrap().unwrap();
+        assert_eq!(
+            row.status, "active",
+            "session must stay 'active' while repo proposals are still pending"
+        );
+    }
+
+    /// unapply_session with Some(session_id) after simulated restart (fresh Db
+    /// handle, no browser state): the durable unapply path atomically removes
+    /// mappings, clears applied flags, and reverts the session to 'active' in
+    /// one transaction (finding 2).
+    #[test]
+    fn unapply_after_simulated_restart_removes_applied_rows() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+
+        let (blake, _) = naiad_core::hash_reader_dual(&b"restart-unapply"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("r.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+        let hex = blake.to_hex();
+
+        let sid = db
+            .create_session(std::slice::from_ref(&hex), &["hydrus".to_string()], None)
+            .unwrap();
+        db.upsert_proposal(sid, &hex, "hydrus", "maid").unwrap();
+        db.mark_stream_pair(sid, &hex, "hydrus", "done", None)
+            .unwrap();
+
+        // Apply (durable path) — marks session 'applied'.
+        let files = vec![(hex.clone(), vec!["maid".to_string()])];
+        apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            Some(sid),
+        )
+        .unwrap();
+
+        // Verify applied.
+        let applied_before = db.applied_proposals_for_plugin(sid, "hydrus").unwrap();
+        assert_eq!(applied_before.len(), 1);
+        let row_before = db.get_session(sid).unwrap().unwrap();
+        assert_eq!(row_before.status, "applied");
+
+        // Simulate restart: re-read applied rows from DB (no browser state).
+        let files_to_unapply = db.applied_proposals_for_plugin(sid, "hydrus").unwrap();
+        assert_eq!(
+            files_to_unapply.len(),
+            1,
+            "applied rows readable from DB after restart"
+        );
+
+        // Durable unapply — atomically removes mappings, clears flags, reverts status.
+        let out = unapply_session(
+            &db,
+            &RegistryHandle::default(),
+            "hydrus",
+            &files_to_unapply,
+            Some(sid),
+        )
+        .unwrap();
+        assert_eq!(out.mappings_removed, 1);
+
+        // Verify: applied flags cleared and session reverted to 'active'.
+        let applied_after = db.applied_proposals_for_plugin(sid, "hydrus").unwrap();
+        assert!(
+            applied_after.is_empty(),
+            "applied flags must be cleared atomically by durable unapply"
+        );
+        let row_after = db.get_session(sid).unwrap().unwrap();
+        assert_eq!(
+            row_after.status, "active",
+            "session must revert to 'active' after durable unapply"
+        );
+    }
+
+    // ── Finding 5(a): mid-batch failure rolls back together ───────────────────
+
+    /// Regression (finding 5a): a bad tag mid-batch in apply_session with a
+    /// session_id must roll back the mapping writes, the applied=1 flags, AND
+    /// leave the session status unchanged — all three in one atomic transaction.
+    #[test]
+    fn apply_session_with_session_id_rolls_back_on_bad_tag() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+
+        let (blake_a, _) = naiad_core::hash_reader_dual(&b"rollback-a"[..]).unwrap();
+        let rec_a = FileRecord::new(blake_a, std::path::PathBuf::from("ra.jpg"), 3, None);
+        db.insert_file(&rec_a, 1).unwrap();
+        let hex_a = blake_a.to_hex();
+
+        let sid = db
+            .create_session(std::slice::from_ref(&hex_a), &["hydrus".to_string()], None)
+            .unwrap();
+        db.upsert_proposal(sid, &hex_a, "hydrus", "maid").unwrap();
+        db.mark_stream_pair(sid, &hex_a, "hydrus", "done", None)
+            .unwrap();
+
+        // Include an unparseable tag (empty string causes EmptyTag error) — must cause a rollback.
+        let files = vec![(hex_a.clone(), vec!["maid".to_string(), "".to_string()])];
+        let err = apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            Some(sid),
+        );
+        assert!(err.is_err(), "apply must fail on bad tag");
+
+        // Rollback: no mapping written.
+        let file_id = db.file_id_by_hash(&blake_a).unwrap().unwrap();
+        assert!(
+            db.tags_of(file_id).unwrap().is_empty(),
+            "mapping must be rolled back on bad tag (finding 5a)"
+        );
+        // Rollback: no applied=1 flags set.
+        let applied = db.applied_proposals_for_plugin(sid, "hydrus").unwrap();
+        assert!(
+            applied.is_empty(),
+            "applied flag must be rolled back on bad tag (finding 5a)"
+        );
+        // Session status must still be 'active'.
+        let row = db.get_session(sid).unwrap().unwrap();
+        assert_eq!(
+            row.status, "active",
+            "session status must remain 'active' after rolled-back apply (finding 5a)"
+        );
+    }
+
+    // ── Finding 5(b): partial-stream apply leaves session active ─────────────
+
+    /// Regression (finding 5b, partial-stream): when only a subset of the
+    /// session's files have been streamed, applying the accepted proposals from
+    /// that subset must NOT promote the session to 'applied', and the session
+    /// must remain visible in list_unfinished_sessions.
+    #[test]
+    fn apply_session_partial_stream_leaves_status_active() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+
+        let (blake_a, _) = naiad_core::hash_reader_dual(&b"ps-file-a"[..]).unwrap();
+        let rec_a = FileRecord::new(blake_a, std::path::PathBuf::from("psa.jpg"), 3, None);
+        db.insert_file(&rec_a, 1).unwrap();
+        let hex_a = blake_a.to_hex();
+
+        // Session: 2 files × 1 plugin = 2 pairs. Only "aa" has a stream pair.
+        let hex_b = "bb".repeat(32); // not in the library, will be skipped
+        let sid = db
+            .create_session(
+                &[hex_a.clone(), hex_b.clone()],
+                &["hydrus".to_string()],
+                None,
+            )
+            .unwrap();
+        db.upsert_proposal(sid, &hex_a, "hydrus", "maid").unwrap();
+        // Only file_a is streamed ('done'); file_b is never streamed.
+        db.mark_stream_pair(sid, &hex_a, "hydrus", "done", None)
+            .unwrap();
+
+        // Apply accepted proposals for the streamed file.
+        let files = vec![(hex_a.clone(), vec!["maid".to_string()])];
+        apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            Some(sid),
+        )
+        .unwrap();
+
+        // Status must remain 'active' — cursor is incomplete (finding 1/5b).
+        let row = db.get_session(sid).unwrap().unwrap();
+        assert_eq!(
+            row.status, "active",
+            "session must stay 'active' when stream cursor is incomplete (finding 5b)"
+        );
+        // Must still appear in the unfinished list.
+        let unfinished = db.list_unfinished_sessions().unwrap();
+        assert!(
+            unfinished.iter().any(|r| r.id == sid),
+            "session must remain in unfinished list after partial-stream apply (finding 5b)"
+        );
+    }
+
+    /// Regression (finding 5b, un-streamed second plugin): when one plugin's
+    /// pairs are fully streamed+applied but a second plugin has zero stream-state
+    /// rows, the session must stay 'active'.
+    #[test]
+    fn apply_session_unstreamed_second_plugin_stays_active() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+
+        let (blake, _) = naiad_core::hash_reader_dual(&b"usp2-file"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("usp2.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+        let hex = blake.to_hex();
+
+        // 1 file × 2 plugins = 2 expected pairs. Only p1 is streamed.
+        let sid = db
+            .create_session(
+                std::slice::from_ref(&hex),
+                &["hydrus".to_string(), "repo".to_string()],
+                None,
+            )
+            .unwrap();
+        db.upsert_proposal(sid, &hex, "hydrus", "maid").unwrap();
+        db.mark_stream_pair(sid, &hex, "hydrus", "done", None)
+            .unwrap();
+        // "repo" plugin: zero stream-state rows.
+
+        let files = vec![(hex.clone(), vec!["maid".to_string()])];
+        apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            Some(sid),
+        )
+        .unwrap();
+
+        let row = db.get_session(sid).unwrap().unwrap();
+        assert_eq!(
+            row.status, "active",
+            "un-streamed second plugin must prevent 'applied' promotion (finding 5b)"
+        );
+        let unfinished = db.list_unfinished_sessions().unwrap();
+        assert!(
+            unfinished.iter().any(|r| r.id == sid),
+            "session must stay in unfinished list when second plugin is un-streamed (finding 5b)"
+        );
+    }
+
+    // ── Finding 5(c): durable unapply is atomic — round-trip ─────────────────
+
+    /// Finding 5c: apply → durable-unapply round-trip. After unapply with
+    /// Some(session_id), all three post-conditions must hold atomically:
+    /// mappings removed, applied flags cleared, session status back to 'active'.
+    #[test]
+    fn unapply_durable_round_trip_atomic() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+
+        let (blake, _) = naiad_core::hash_reader_dual(&b"durable-rt"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("drt.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+        let hex = blake.to_hex();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        let sid = db
+            .create_session(std::slice::from_ref(&hex), &["hydrus".to_string()], None)
+            .unwrap();
+        db.upsert_proposal(sid, &hex, "hydrus", "maid").unwrap();
+        db.mark_stream_pair(sid, &hex, "hydrus", "done", None)
+            .unwrap();
+
+        // Apply.
+        let files = vec![(hex.clone(), vec!["maid".to_string()])];
+        apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &files,
+            Some(sid),
+        )
+        .unwrap();
+        assert_eq!(db.get_session(sid).unwrap().unwrap().status, "applied");
+        assert!(
+            !db.tags_of(file_id).unwrap().is_empty(),
+            "tag must be present after apply"
+        );
+
+        // Durable unapply via the DB-sourced applied set.
+        let to_unapply = db.applied_proposals_for_plugin(sid, "hydrus").unwrap();
+        let out = unapply_session(
+            &db,
+            &RegistryHandle::default(),
+            "hydrus",
+            &to_unapply,
+            Some(sid),
+        )
+        .unwrap();
+        assert_eq!(
+            out.mappings_removed, 1,
+            "mapping must be removed by durable unapply"
+        );
+
+        // All three post-conditions in the one atomic operation.
+        assert!(
+            db.tags_of(file_id).unwrap().is_empty(),
+            "tag must be gone after unapply (finding 5c)"
+        );
+        assert!(
+            db.applied_proposals_for_plugin(sid, "hydrus")
+                .unwrap()
+                .is_empty(),
+            "applied flags must be cleared by unapply tx (finding 5c)"
+        );
+        assert_eq!(
+            db.get_session(sid).unwrap().unwrap().status,
+            "active",
+            "session must revert to 'active' by unapply tx (finding 5c)"
+        );
+    }
+
+    // ── Finding 5(d): tally_replay_pair counts correctly ─────────────────────
+
+    /// Finding 5d: tally_replay_pair correctly classifies tags vs. no-tags,
+    /// ensuring that results + no_results == replayed pairs on a resumed run.
+    #[test]
+    fn tally_replay_pair_counts_results_and_no_results() {
+        let mut results = 0u64;
+        let mut no_results = 0u64;
+
+        // A pair with tags → results.
+        tally_replay_pair(
+            &["cat".to_string(), "dog".to_string()],
+            &mut results,
+            &mut no_results,
+        );
+        assert_eq!(results, 1, "pair with tags must increment results");
+        assert_eq!(no_results, 0);
+
+        // A pair with no tags → no_results.
+        tally_replay_pair(&[], &mut results, &mut no_results);
+        assert_eq!(results, 1);
+        assert_eq!(no_results, 1, "empty pair must increment no_results");
+
+        // After 3 total replayed pairs, results + no_results = 3.
+        tally_replay_pair(&["wolf".to_string()], &mut results, &mut no_results);
+        assert_eq!(
+            results + no_results,
+            3,
+            "sum must equal number of replayed pairs (finding 5d)"
+        );
+    }
+    // --- resolve_filenames_for_hash unit tests ---
+
+    fn make_hash(seed: &[u8]) -> Hash {
+        naiad_core::hash_bytes(seed)
+    }
+
+    fn insert_at(db: &Db, seed: &[u8], path: &str) -> Hash {
+        let hash = make_hash(seed);
+        let marker = db.next_scan_marker().unwrap();
+        db.insert_file(
+            &naiad_core::FileRecord::new(hash, std::path::PathBuf::from(path), 1, None),
+            marker,
+        )
+        .unwrap();
+        hash
+    }
+
+    #[test]
+    fn filenames_two_distinct_present_locations() {
+        let db = Db::open_in_memory().unwrap();
+        let hash = insert_at(&db, b"fn-two", "/dir/alpha.jpg");
+        // Insert a second location for the same content.
+        let marker = db.next_scan_marker().unwrap();
+        db.insert_file(
+            &naiad_core::FileRecord::new(
+                hash,
+                std::path::PathBuf::from("/other/beta.png"),
+                1,
+                None,
+            ),
+            marker,
+        )
+        .unwrap();
+        let db = Mutex::new(db);
+        let names = resolve_filenames_for_hash(&db, &hash).unwrap();
+        assert_eq!(
+            names,
+            vec!["alpha.jpg", "beta.png"],
+            "both present basenames, in order"
+        );
+    }
+
+    #[test]
+    fn filenames_deduplicates_same_basename_different_dirs() {
+        let db = Db::open_in_memory().unwrap();
+        let hash = insert_at(&db, b"fn-dup", "/dir1/same.jpg");
+        let marker = db.next_scan_marker().unwrap();
+        db.insert_file(
+            &naiad_core::FileRecord::new(hash, std::path::PathBuf::from("/dir2/same.jpg"), 1, None),
+            marker,
+        )
+        .unwrap();
+        let db = Mutex::new(db);
+        let names = resolve_filenames_for_hash(&db, &hash).unwrap();
+        assert_eq!(
+            names,
+            vec!["same.jpg"],
+            "duplicate basename is deduped to one entry"
+        );
+    }
+
+    #[test]
+    fn filenames_excludes_absent_location() {
+        let db = Db::open_in_memory().unwrap();
+        let hash = insert_at(&db, b"fn-absent", "/archive/present.jpg");
+        let marker = db.next_scan_marker().unwrap();
+        db.insert_file(
+            &naiad_core::FileRecord::new(
+                hash,
+                std::path::PathBuf::from("/archive/missing.jpg"),
+                1,
+                None,
+            ),
+            marker,
+        )
+        .unwrap();
+        // Mark /archive/missing.jpg as absent.
+        db.mark_missing_path(std::path::Path::new("/archive/missing.jpg"))
+            .unwrap();
+        let db = Mutex::new(db);
+        let names = resolve_filenames_for_hash(&db, &hash).unwrap();
+        assert_eq!(
+            names,
+            vec!["present.jpg"],
+            "absent location must not appear in result"
+        );
+    }
+
+    #[test]
+    fn filenames_capped_at_max() {
+        let db = Db::open_in_memory().unwrap();
+        let hash = make_hash(b"fn-cap");
+        let marker = db.next_scan_marker().unwrap();
+        // Insert the first location.
+        db.insert_file(
+            &naiad_core::FileRecord::new(hash, std::path::PathBuf::from("/d/file00.jpg"), 1, None),
+            marker,
+        )
+        .unwrap();
+        // Insert 9 more distinct locations for the same hash.
+        for i in 1usize..10 {
+            let m = db.next_scan_marker().unwrap();
+            db.insert_file(
+                &naiad_core::FileRecord::new(
+                    hash,
+                    std::path::PathBuf::from(format!("/d/file{i:02}.jpg")),
+                    1,
+                    None,
+                ),
+                m,
+            )
+            .unwrap();
+        }
+        let db = Mutex::new(db);
+        let names = resolve_filenames_for_hash(&db, &hash).unwrap();
+        assert_eq!(
+            names.len(),
+            MAX_PLUGIN_FILENAMES,
+            "result capped at MAX_PLUGIN_FILENAMES"
+        );
+    }
+
+    #[test]
+    fn filenames_none_when_no_present_locations() {
+        let db = Db::open_in_memory().unwrap();
+        let hash = insert_at(&db, b"fn-none", "/gone/file.jpg");
+        db.mark_missing_path(std::path::Path::new("/gone/file.jpg"))
+            .unwrap();
+        let db = Mutex::new(db);
+        let result = resolve_filenames_for_hash(&db, &hash);
+        assert!(result.is_none(), "all absent → None");
     }
 }

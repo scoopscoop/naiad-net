@@ -60,6 +60,10 @@ function humanBytes(n: number): string {
 /** Start one streamed pull. Returns a function that aborts it. */
 export function runPullTags(opts: PullRunOptions): () => void {
   const job = activity.begin({ label: 'Pull tags', kind: 'pull-tags', announce: true });
+  // A6: re-run this exact pull (same hashes + onResult/onSettled) so a failure
+  // notice can offer "Retry pull". Handed to pullFailure.raise below; the
+  // returned aborter is discarded — the retry drives its own activity job.
+  const retry = () => { runPullTags(opts); };
   const SUB = 1000;
   let lastFrac = 0;
   const close = pullFileTagsStream(opts.hashes, {
@@ -123,7 +127,7 @@ export function runPullTags(opts: PullRunOptions): () => void {
           failed.length === 1
             ? (failed[0].error ?? 'unknown error')
             : failed.map((r) => `${r.repo}: ${r.error ?? 'unknown error'}`).join('\n');
-        pullFailure.raise({ kind: 'repo', repos: failed.map((r) => r.repo), message: failureMessage });
+        pullFailure.raise({ kind: 'repo', repos: failed.map((r) => r.repo), message: failureMessage }, retry);
       } else if (missing > 0) {
         // Not an error — everything that could be pulled was pulled — but a
         // plain success would let the skipped files pass for "upstream has no
@@ -157,7 +161,7 @@ export function runPullTags(opts: PullRunOptions): () => void {
       // #228: fatal stream failure is announced as a modal notice; `announce: false`
       // suppresses the transient toast while the panel row retains the error as history.
       job.fail(message, { announce: false });
-      pullFailure.raise({ kind: 'fatal', message });
+      pullFailure.raise({ kind: 'fatal', message }, retry);
       opts.onSettled?.(false);
     },
   });

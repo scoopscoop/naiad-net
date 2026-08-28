@@ -175,6 +175,7 @@ All names use the `NAIAD_REPO_` prefix that `NAIAD_REPO_BRIDGE_*` established.
 | `NAIAD_REPO_BRIDGE_SNAPSHOT_DIR` | Hydrus snapshot directory (snapshot mode) | — | `[bridge].snapshot_dir` |
 | `NAIAD_REPO_BRIDGE_MAX_QUERY_BITS` | Precision ceiling for sha256 queries | — | `[bridge].max_query_bits` |
 | `NAIAD_REPO_BRIDGE_MIN_QUERY_BITS` | Minimum prefix bits for sha256 bucket queries (floor) | — | `[bridge].min_query_bits` |
+| `NAIAD_REPO_BRIDGE_EXTRA_SIDECARS` | Comma-separated list of extra attribution sidecar paths unioned into sha256 serving (e.g. `fuzz.db,weasyl.db`); a missing path is a fatal startup error | — | `[bridge].extra_sidecars` |
 | `NAIAD_REPO_BULK_CACHE_MB` | Page cache for `bridge seed` (MB, 64–16384; default 256) | — | — |
 | `NAIAD_REPO_LOG_LEVEL` | Log level (bare: `trace`…`off`; or `target=level` directive) | — | `[log].level` |
 | `NAIAD_REPO_LOG_CONSOLE` | Emit to stderr (`true`/`false`) | — | `[log].console` |
@@ -475,6 +476,52 @@ required those indexes or fell back to a full-table sort.
 sidecar index in place.  Rebuild clears `bucket_map`, all seed markers
 (including `seed_merge_done`), and deletes any leftover `staging.db`, then
 rebuilds from scratch via M1+M2.  A crash during rebuild resumes cleanly.
+
+**Extra attribution sidecars — `[bridge].extra_sidecars` (v0.3.75+).** In
+sidecar mode, `[bridge].extra_sidecars` accepts a list of additional
+schema-v1 sidecar files to union into every sha256 bucket response alongside
+the PTR sidecar.  Each extra sidecar must carry a `sidecar_origin` stamp (set
+at ingest time); origin-bearing tags from an extra sidecar win over identical
+tag text from the PTR sidecar (which is origin-less); the envelope budget is
+charged once across all sources.  A missing file at startup is a **hard
+error**.  The `/repo/caps` `max` hash count advertises the maximum across the
+PTR sidecar, every extra sidecar, and the native store.
+
+```toml
+[bridge]
+enabled = true
+mode = "sidecar"
+ptr_url = "https://ptr.hydrus.network:45871"
+state_db = "bridge-state.db"
+extra_sidecars = ["fuzzysearch-attr.db"]   # absolute or relative to the repo db
+```
+
+Env override: `NAIAD_REPO_BRIDGE_EXTRA_SIDECARS` — comma-separated list of
+paths (e.g. `NAIAD_REPO_BRIDGE_EXTRA_SIDECARS=fuzz.db,weasyl.db`).
+
+**Ingesting a FuzzySearch attribution dump — `bridge ingest-fuzzysearch` (v0.3.75+).**
+`naiad-repo bridge ingest-fuzzysearch <csv-path> --sidecar <sidecar-path>`
+streams the public FuzzySearch dump (`.csv`, ~12.7 GiB, ~75 M rows) into a
+dedicated attribution sidecar stamped `sidecar_origin = fuzzysearch`.  Tag
+output: `artist:<name>`, `<site> id:<id>` (e.g. `furaffinity id:7776031`),
+`posted:YYYY-MM-DD`; rows where `deleted = true` are ingested normally
+(attribution for removed submissions is a headline feature).  The `sha256`
+column in the dump is **standard padded base64** (44 chars, e.g.
+`mkUBtSuOHSsuUFSLnTgoGn1aiOH+jOGbcuwDkCDdYa4=`); the ingestor accepts both
+base64 and 64-char hex transparently.  The ingest is resumable — a byte-offset
+checkpoint is written to `sync_state` inside the sidecar after each chunk, so
+a killed run continues from where it left off.  Pass `--restart` to wipe the
+checkpoint and start over.
+
+```sh
+naiad-repo --db repo.db bridge ingest-fuzzysearch \
+    /srv/fuzzysearch-dump-20260819.csv \
+    --sidecar fuzzysearch-attr.db
+```
+
+Once complete, add the sidecar to `[bridge].extra_sidecars` and (re)start the
+server — clients pulling by sha256 will receive attribution tags from the dump
+merged with PTR tags in every bucket response.
 
 ### Snapshot mode — no seed, no extra disk
 

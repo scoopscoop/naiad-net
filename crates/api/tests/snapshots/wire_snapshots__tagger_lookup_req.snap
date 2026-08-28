@@ -1,11 +1,12 @@
 ---
 source: crates/api/tests/wire_snapshots.rs
-expression: "TaggerLookupReq\n{ plugin_id: \"hydrus\".into(), files: vec![\"a\".repeat(64)], apply: false }"
+expression: "TaggerLookupReq\n{ plugin_id: \"hydrus\".into(), files: vec![\"a\".repeat(64)], apply: false,\nruntime: None, }"
 ---
 {
   "plugin_id": "hydrus",
   "files": [
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   ],
-  "apply": false
+  "apply": false,
+  "runtime": null
 }

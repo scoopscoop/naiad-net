@@ -5,6 +5,7 @@
 //! deps live here (mirrors `core`'s dependency-light philosophy).
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 
 /// One file in a `list` or `search` response.
 ///
@@ -120,6 +121,24 @@ pub struct RepoDto {
     /// bits-only control with no size estimate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u64>,
+    /// True for a detached service (#240): unsubscribed but keeping the tags it
+    /// contributed. `url` is empty and no caps fields are populated. Additive —
+    /// old clients that ignore it simply render an inert row.
+    #[serde(default)]
+    pub detached: bool,
+    /// For a detached service: the number of mapping rows it still contributes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_mappings: Option<u64>,
+}
+
+/// Request body for `POST /api/repos/reattach` (#240): re-subscribe a detached
+/// service under its kept name, restoring its URL. Distinct from `POST
+/// /api/repos`, which never implicitly re-attaches under a server-advertised
+/// name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoReattachReq {
+    pub name: String,
+    pub url: String,
 }
 
 /// Request body for `POST /api/repos`. `name` is an optional fallback used
@@ -372,6 +391,26 @@ pub struct PluginDto {
     pub tagger: bool,
     pub processor: bool,
     pub source: bool,
+    /// `"builtin"` for compiled-in plugins, `"external"` for out-of-process ones.
+    #[serde(default = "plugin_kind_builtin")]
+    pub kind: String,
+    /// Coarse process state for external plugins.  `"unspawned"`, `"live"`,
+    /// `"failed"`, or `"quarantined"`.  Always `"live"` for built-in plugins.
+    #[serde(default = "plugin_state_live")]
+    pub state: String,
+    /// For a `"failed"`/`"quarantined"` external plugin: the last
+    /// spawn/handshake/request failure reason, so the UI can show *why* a card
+    /// is red instead of a bare state label.  Empty for healthy/built-in
+    /// plugins.  Defaulted for backward-compatible deserialization.
+    #[serde(default)]
+    pub reason: String,
+}
+
+fn plugin_kind_builtin() -> String {
+    "builtin".to_owned()
+}
+fn plugin_state_live() -> String {
+    "live".to_owned()
 }
 
 /// Request body for `POST /api/hydrus/configure`. `tag_services` empty = all.
@@ -390,11 +429,16 @@ pub struct HydrusConfigDto {
 }
 
 /// Request body for `POST /api/tagger/lookup`. `files` are hash references.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaggerLookupReq {
     pub plugin_id: String,
     pub files: Vec<String>,
     pub apply: bool,
+    /// Per-invocation runtime overrides for settings marked `runtime = true`
+    /// in the plugin manifest.  Only honored for external plugins; Hydrus does
+    /// not expose a settings schema here.  Omit or pass `{}` for defaults.
+    #[serde(default)]
+    pub runtime: Option<std::collections::HashMap<String, JsonValue>>,
 }
 
 /// Candidate tags for one file: `POST /api/tagger/lookup` response item.
@@ -434,6 +478,120 @@ pub struct SourceImportSummary {
     pub siblings: u64,
     pub parents: u64,
     pub sha256_backfilled: u64,
+}
+
+/// Request body for `POST /api/tagger/known-tags`: one chunk of file hashes to
+/// resolve. The response is a plain `{hash: [tag, …]}` map — for each
+/// resolvable hash, the union of its effective (display) tags and its raw
+/// stored mappings, exactly the "known" set the tag-session dedup needs.
+/// Unresolvable hashes are omitted (the client treats them as empty sets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaggerKnownTagsReq {
+    pub hashes: Vec<String>,
+}
+
+/// Request body for `POST /api/tagger/session/stream` and the run half of a
+/// tag session: which method to run against which files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionStreamReq {
+    pub plugin_id: String,
+    /// The file hashes to run against. May be omitted (empty) when `session_id`
+    /// is present: durable sessions persist their file list at create time, so
+    /// the daemon loads the hashes from the session row instead of the client
+    /// re-uploading the (up to ~6MB at 90k files) array on every run start and
+    /// backoff reconnect (spec §9.8). Stateless previews (no `session_id`) must
+    /// still send the hashes here.
+    #[serde(default)]
+    pub hashes: Vec<String>,
+    /// Durable session id (spec 2026-08-25 §7.2). When present the handler
+    /// persists proposals to the DB and skips already-done pairs on resume.
+    /// `None` (absent field) = legacy stateless preview, byte-for-byte unchanged.
+    #[serde(default)]
+    pub session_id: Option<i64>,
+}
+
+/// SSE `result` event: one method's proposed tags for one file. `tags` empty =
+/// no-results (legitimate, distinct from a `file_error`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionResult {
+    pub hash: String,
+    pub tags: Vec<String>,
+    /// 1-based position in the run and the file count (progress denominator).
+    pub index: usize,
+    pub total: usize,
+}
+
+/// SSE `file_error` event: the method errored for this one file; non-fatal, the
+/// run continues for the others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionFileError {
+    pub hash: String,
+    pub message: String,
+    pub index: usize,
+    pub total: usize,
+}
+
+/// SSE `summary` event: terminal, once, on a completed run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionRunSummary {
+    pub files: u64,
+    pub results: u64,
+    pub no_results: u64,
+    pub errors: u64,
+}
+
+/// One curated file in an apply request: the non-vetoed tags for a hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionApplyFile {
+    pub hash: String,
+    pub tags: Vec<String>,
+}
+
+/// Request body for `POST /api/tagger/session/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionApplyReq {
+    pub plugin_id: String,
+    pub files: Vec<TagSessionApplyFile>,
+    /// Durable session id (spec 2026-08-25 §7.4). When present the daemon
+    /// reads accepted proposals from the DB and ignores `files`.
+    /// `None` = legacy stateless apply, unchanged.
+    #[serde(default)]
+    pub session_id: Option<i64>,
+}
+
+/// Response body for `POST /api/tagger/session/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionApplySummary {
+    pub files: u64,
+    pub mappings_applied: u64,
+    pub skipped: u64,
+    pub service_id: i64,
+    pub origin: Option<String>,
+    /// The exact (hash → newly-inserted tags) set this apply wrote, grouped by
+    /// file. An Undo replays this to `POST /api/tagger/session/unapply`. Empty
+    /// or absent from older daemons.
+    #[serde(default)]
+    pub inserted: Vec<TagSessionApplyFile>,
+}
+
+/// Request body for `POST /api/tagger/session/unapply` — the Undo of an apply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionUnapplyReq {
+    pub plugin_id: String,
+    pub files: Vec<TagSessionApplyFile>,
+    /// Durable session id (spec 2026-08-25 §7.4). When present the daemon
+    /// reads `applied=1` rows from the DB and ignores `files`.
+    /// `None` = legacy stateless unapply, unchanged.
+    #[serde(default)]
+    pub session_id: Option<i64>,
+}
+
+/// Response body for `POST /api/tagger/session/unapply`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionUnapplySummary {
+    pub files: u64,
+    pub mappings_removed: u64,
+    pub skipped: u64,
 }
 
 /// Result of a relations-only Hydrus import: `POST /api/hydrus/relations`
@@ -483,6 +641,7 @@ pub const API_SCAN_STREAM: &str = "/api/scan/stream";
 pub const API_FILES: &str = "/api/files";
 pub const API_SEARCH: &str = "/api/search";
 pub const API_TAGS: &str = "/api/tags";
+pub const API_TAGS_RAW: &str = "/api/tags/raw";
 pub const API_TAGS_DETAILED: &str = "/api/tags/detailed";
 pub const API_TAGS_RELATIONS: &str = "/api/tags/relations";
 pub const API_TAGS_ADD: &str = "/api/tags/add";
@@ -505,6 +664,7 @@ pub const API_ROOTS: &str = "/api/roots";
 /// `&purge=true` to delete every tag the repo contributed (irreversible). 404
 /// if not subscribed.
 pub const API_REPOS: &str = "/api/repos";
+pub const API_REPOS_REATTACH: &str = "/api/repos/reattach";
 pub const API_REPOS_PULL: &str = "/api/repos/pull";
 pub const API_REPOS_SUBMIT: &str = "/api/repos/submit";
 pub const API_RELATIONS_SUBMIT: &str = "/api/relations/submit";
@@ -629,13 +789,170 @@ pub struct CompleteResponse {
 pub const API_BACKUP: &str = "/api/backup";
 pub const API_REPORT: &str = "/api/report";
 pub const API_PLUGINS: &str = "/api/plugins";
+pub const API_PLUGINS_RELOAD: &str = "/api/plugins/reload";
+/// `GET <id>` lists resolved settings; `POST <id>` sets one setting.
+pub const API_PLUGINS_CONFIG: &str = "/api/plugins/config";
 pub const API_HYDRUS_CONFIGURE: &str = "/api/hydrus/configure";
 pub const API_HYDRUS_CONFIG: &str = "/api/hydrus/config";
 pub const API_TAGGER_LOOKUP: &str = "/api/tagger/lookup";
 pub const API_SOURCE_IMPORT: &str = "/api/source/import";
 pub const API_SOURCE_IMPORT_STREAM: &str = "/api/source/import/stream";
+pub const API_TAGGER_SESSION_STREAM: &str = "/api/tagger/session/stream";
+/// `POST` — batched known-tags lookup for tag-session dedup (one request per
+/// chunk of hashes instead of two GETs per file, which at 90k files was 180k
+/// requests fired at once and froze the tab before any stream opened).
+pub const API_TAGGER_KNOWN_TAGS: &str = "/api/tagger/known-tags";
+pub const API_TAGGER_SESSION_APPLY: &str = "/api/tagger/session/apply";
+/// `POST` creates a durable session.
+pub const API_TAGGER_SESSION: &str = "/api/tagger/session";
+/// `GET` lists unfinished durable sessions.
+pub const API_TAGGER_SESSIONS: &str = "/api/tagger/sessions";
+/// `GET /{id}` rehydrates; `DELETE /{id}` discards. `{id}` is an axum path parameter.
+pub const API_TAGGER_SESSION_ID: &str = "/api/tagger/session/{id}";
+/// `PATCH /{id}/curation` persists veto batch. `{id}` is an axum path parameter.
+pub const API_TAGGER_SESSION_CURATION: &str = "/api/tagger/session/{id}/curation";
 pub const API_HYDRUS_RELATIONS: &str = "/api/hydrus/relations";
 pub const API_HYDRUS_RELATIONS_STREAM: &str = "/api/hydrus/relations/stream";
+
+// ── Tag session lifecycle DTOs (spec 2026-08-25-tag-session-resilience, M2) ──
+
+/// Request body for `POST /api/tagger/session` — create a durable session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionCreateReq {
+    pub file_hashes: Vec<String>,
+    pub plugin_ids: Vec<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// Response body for `POST /api/tagger/session`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionCreateResp {
+    pub session_id: i64,
+}
+
+/// One entry in the `GET /api/tagger/sessions` resume list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionSummary {
+    pub session_id: i64,
+    pub label: String,
+    pub file_count: usize,
+    pub plugin_ids: Vec<String>,
+    pub status: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// How many `(file, plugin)` pairs have finished streaming for this session.
+    pub proposals_streamed_pairs: i64,
+    /// Total expected pairs: `file_count * plugin_ids.len()`.
+    pub files_total_pairs: usize,
+    /// Total proposal rows in the session (all tags streamed so far).
+    pub proposals_total: i64,
+}
+
+/// Response body for `GET /api/tagger/sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionListResp {
+    pub sessions: Vec<TagSessionSummary>,
+}
+
+/// One proposed tag inside a rehydrated session pair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionProposalDto {
+    pub tag: String,
+    pub vetoed: bool,
+    pub applied: bool,
+}
+
+/// One `(file, plugin)` pair with its cursor outcome and proposals, for the
+/// `GET /api/tagger/session/{id}` rehydrate response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionPair {
+    pub file_hash: String,
+    pub plugin_id: String,
+    /// `"done"` | `"error"`.
+    pub outcome: String,
+    #[serde(default)]
+    pub error_msg: Option<String>,
+    pub proposals: Vec<TagSessionProposalDto>,
+}
+
+/// Response body for `GET /api/tagger/session/{id}` — full session rehydrate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionGetResp {
+    pub session_id: i64,
+    pub file_hashes: Vec<String>,
+    pub plugin_ids: Vec<String>,
+    /// `"active"` | `"applied"` | `"stalled"`.
+    pub status: String,
+    pub label: String,
+    /// One entry per `(file, plugin)` that has finished streaming.
+    pub pairs: Vec<TagSessionPair>,
+}
+
+/// One veto-state change in a curation sync batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionVeto {
+    pub file_hash: String,
+    pub plugin_id: String,
+    pub tag: String,
+    pub vetoed: bool,
+}
+
+/// Request body for `PATCH /api/tagger/session/{id}/curation`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSessionCurationReq {
+    /// Only the rows whose veto state changed since the last sync.
+    pub changes: Vec<TagSessionVeto>,
+}
+
+// ── Plugin config DTOs (M4) ───────────────────────────────────────────────────
+
+/// One setting entry in `GET /api/plugins/config/<id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSettingDto {
+    /// Setting key (machine name from the manifest schema).
+    pub key: String,
+    /// JSON type: `"string"`, `"int"`, `"bool"`, `"enum"`.
+    #[serde(rename = "type")]
+    pub ty: String,
+    /// Whether the value is secret (stored in keyring/file; returned in plaintext).
+    pub secret: bool,
+    /// Whether the value may be overridden per-invocation.
+    pub runtime: bool,
+    /// Whether a value is required for the plugin to start.
+    pub required: bool,
+    /// Human description from the manifest.
+    pub description: String,
+    /// Allowed values for `type = "enum"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+    /// Resolved value as a string (plaintext, even for secrets).  `null` when unset and no default.
+    pub value: Option<String>,
+    /// Whether the value is configured (true) or falling back to the default.
+    pub is_default: bool,
+    /// Inclusive lower bound for `type = "int"`; `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<i64>,
+    /// Inclusive upper bound for `type = "int"`; `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<i64>,
+}
+
+/// Response body for `GET /api/plugins/config/<id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginConfigResponse {
+    pub plugin_id: String,
+    pub settings: Vec<PluginSettingDto>,
+}
+
+/// Request body for `POST /api/plugins/config/<id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPluginConfigReq {
+    /// Setting key to set.
+    pub key: String,
+    /// New value as a string (parsed/validated against the schema on write).
+    pub value: String,
+}
 
 /// A displayed tag with its presence and the shared service names that carry it
 /// for this file. `presence` is `"local" | "pulled" | "both"` — which of this
@@ -657,6 +974,18 @@ pub struct TagDetailDto {
     /// Display/filter metadata only — asserted, not proven.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+}
+
+/// One literal stored mapping row for a file (the `/api/tags/raw` view): the
+/// tag, the display name of the service storing it, and the row status
+/// (`"current"`, `"deleted"`, …). No relation resolution and no status/service
+/// filtering — a tag stored by N services appears in N rows. Drives the raw
+/// list's per-tag provenance menu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawTagDto {
+    pub tag: String,
+    pub service: String,
+    pub status: String,
 }
 
 /// One tag in a relation section: the tag string and the number of files
@@ -745,6 +1074,8 @@ mod tests {
             min_query_bits: None,
             advertised_bits: None,
             count: None,
+            detached: false,
+            kept_mappings: None,
         };
         let back: RepoDto = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(r, back);
@@ -986,9 +1317,26 @@ mod tests {
             tagger: true,
             processor: false,
             source: true,
+            kind: "builtin".into(),
+            state: "live".into(),
+            reason: String::new(),
         };
         let back: PluginDto = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(p, back);
+        // A failed external plugin round-trips its reason.
+        let f = PluginDto {
+            id: "acme".into(),
+            name: "Acme tagger".into(),
+            tagger: true,
+            processor: false,
+            source: false,
+            kind: "external".into(),
+            state: "failed".into(),
+            reason: "handshake timed out after 10s".into(),
+        };
+        let back: PluginDto = serde_json::from_str(&serde_json::to_string(&f).unwrap()).unwrap();
+        assert_eq!(f, back);
+        assert_eq!(back.reason, "handshake timed out after 10s");
         let s = SourceImportSummary {
             mappings_staged: 3,
             mappings_resolved: 2,

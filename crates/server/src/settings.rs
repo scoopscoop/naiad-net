@@ -352,6 +352,12 @@ pub struct BridgeSettings {
     /// the repo db. Default [`DEFAULT_STATE_DB`].
     #[serde(default = "default_state_db")]
     pub state_db: String,
+    /// Sidecar mode only: additional attribution sidecars to union into sha256
+    /// serving (#264), each stamped with its own `sidecar_origin`. A relative
+    /// path resolves beside the repo db. Default: none. A named-but-missing
+    /// sidecar is a fatal startup error.
+    #[serde(default)]
+    pub extra_sidecars: Vec<String>,
 }
 
 fn default_ptr_url() -> String {
@@ -382,6 +388,7 @@ impl Default for BridgeSettings {
             ptr_url: default_ptr_url(),
             ptr_key: default_ptr_key(),
             state_db: default_state_db(),
+            extra_sidecars: Vec::new(),
         }
     }
 }
@@ -1164,6 +1171,7 @@ pub struct BridgeConfig {
     pub ptr_url: String,
     pub ptr_key: String,
     pub state_db: String,
+    pub extra_sidecars: Vec<String>,
 }
 
 /// Resolve `[bridge]` with precedence env > file > default. `getenv` is
@@ -1274,6 +1282,14 @@ pub fn resolve_bridge(
         },
         None => file.min_query_bits,
     };
+    let extra_sidecars = match env_nonblank(&getenv, "NAIAD_REPO_BRIDGE_EXTRA_SIDECARS") {
+        Some(s) => s
+            .split(',')
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .collect(),
+        None => file.extra_sidecars.clone(),
+    };
     BridgeConfig {
         enabled,
         mode,
@@ -1284,6 +1300,7 @@ pub fn resolve_bridge(
         ptr_url,
         ptr_key,
         state_db,
+        extra_sidecars,
     }
 }
 

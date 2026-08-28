@@ -161,6 +161,15 @@ pub(crate) struct ByEndpoint {
     pub lat_ms: LatMs,
 }
 
+/// Live distinct-user counts for the in-progress hour/day windows, taken from
+/// the in-memory `UserCounter` at request time (never persisted). `None` when
+/// the stats listener has no counter handle (e.g. tests over a bare db file).
+#[derive(Debug, Serialize, Deserialize, Clone, Copy)]
+pub(crate) struct UsersNow {
+    pub hour: u64,
+    pub day: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct StatsPayload {
     pub generated_at: i64,
@@ -172,6 +181,8 @@ pub(crate) struct StatsPayload {
     pub series: HashMap<String, Vec<(i64, f64)>>,
     /// Per-endpoint request stats.
     pub by_endpoint: HashMap<String, ByEndpoint>,
+    /// Live in-progress-window unique-user counts (dashboard "so far" figures).
+    pub users_now: Option<UsersNow>,
 }
 
 /// Convenience alias: the `series` map returned by `query_payload`.
@@ -596,6 +607,7 @@ pub(crate) fn query_payload_conn(
         },
         series,
         by_endpoint,
+        users_now: None,
     })
 }
 
@@ -605,9 +617,16 @@ fn query_series_minute(conn: &Connection, since: i64) -> anyhow::Result<(SeriesM
     let mut series: SeriesMap = HashMap::new();
     let mut by_ep: EndpointMap = HashMap::new();
 
+    // `users_day` rows are timestamped at the *start* of the completed UTC day,
+    // which is already 24–48 h old the moment they are written — a plain
+    // `ts >= now-24h` filter would exclude every one of them and the 24h view
+    // would always say "no data yet". Give that one metric a one-day-wider
+    // lookback so the most recent completed day is always plotted.
     let mut stmt = conn.prepare(
         "SELECT ts_minute, metric, label, value
-         FROM samples_minute WHERE ts_minute >= ?1 ORDER BY ts_minute",
+         FROM samples_minute
+         WHERE ts_minute >= ?1 OR (metric = 'users_day' AND ts_minute >= ?1 - 86400)
+         ORDER BY ts_minute",
     )?;
     let mut rows = stmt.query(rusqlite::params![since])?;
     while let Some(row) = rows.next()? {
@@ -735,6 +754,30 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let db = StatsDb::open(&d.path().join("stats.db")).unwrap();
         (d, db)
+    }
+
+    #[test]
+    fn h24_query_includes_users_day_row_older_than_window() {
+        let (_d, db) = open_temp();
+        let now = 200 * 86400; // clean UTC midnight
+        // The completed day's users_day row is stamped at the *start* of that
+        // day — between 24h and 48h before any query issued during the next
+        // day. It must still appear in the 24h view.
+        db.write_sample(now - 86400, "users_day", "", 7.0).unwrap();
+        // A same-age row of any other metric stays excluded.
+        db.write_sample(now - 86400, "cpu_pct", "", 55.0).unwrap();
+        let generated_at = now + 43200; // midday
+        let conn = db.conn.lock().unwrap();
+        let (series, _) = query_series_minute(&conn, generated_at - 86400).unwrap();
+        assert_eq!(
+            series.get("users_day").map(Vec::as_slice),
+            Some(&[(now - 86400, 7.0)][..]),
+            "users_day gets the one-day-wider lookback"
+        );
+        assert!(
+            !series.contains_key("cpu_pct"),
+            "other metrics keep the strict 24h window"
+        );
     }
 
     #[test]

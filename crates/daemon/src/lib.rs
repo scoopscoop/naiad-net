@@ -6,6 +6,7 @@ mod account;
 mod catchup;
 mod lock;
 mod ops;
+mod plugin_settings;
 /// SHA-256 backfill and Hydrus plugin import operations. Exposed as `pub` so
 /// integration tests can call `backfill_sha256` directly.
 pub mod plugins;
@@ -167,6 +168,15 @@ pub struct AppState {
     /// by `await_relation_graph` to tell "a warmup will fire `graph_ready`" from
     /// "no warmup was ever spawned" (#131).
     pub(crate) warmup: crate::warmup::WarmupShared,
+    /// Live plugin registry (Hydrus + discovered externals). Shared across all
+    /// handlers; hot-reloadable via `POST /api/plugins/reload`.
+    pub(crate) plugin_registry: crate::plugins::RegistryHandle,
+    /// The plugins directory that was used to populate the registry. Needed so
+    /// `reload` can re-scan the same location.
+    pub(crate) plugins_dir: Option<Arc<PathBuf>>,
+    /// Secret store for external plugin secrets (M4). `None` for in-process
+    /// tests that do not exercise the plugin config path.
+    pub(crate) plugin_secret_store: Option<Arc<dyn naiad_plugin_host::secrets::SecretStore>>,
 }
 
 impl AppState {
@@ -197,6 +207,9 @@ impl AppState {
             warmup_done: Arc::new(StartupGate::fired()),
             graph_ready: Arc::new(StartupGate::fired()),
             warmup: crate::warmup::new_shared(),
+            plugin_registry: crate::plugins::RegistryHandle::default(),
+            plugins_dir: None,
+            plugin_secret_store: None,
         }
     }
 
@@ -431,6 +444,29 @@ impl AppState {
         self
     }
 
+    /// Attach a pre-built plugin registry (Hydrus + discovered externals) and
+    /// record the plugins directory so `reload` can re-scan it.
+    #[must_use]
+    pub fn with_plugin_registry(
+        mut self,
+        registry: crate::plugins::RegistryHandle,
+        plugins_dir: PathBuf,
+    ) -> Self {
+        self.plugin_registry = registry;
+        self.plugins_dir = Some(Arc::new(plugins_dir));
+        self
+    }
+
+    /// Attach the secret store used for external plugin secrets (M4).
+    #[must_use]
+    pub fn with_plugin_secret_store(
+        mut self,
+        store: Arc<dyn naiad_plugin_host::secrets::SecretStore>,
+    ) -> Self {
+        self.plugin_secret_store = Some(store);
+        self
+    }
+
     /// Set the account key-file location (enables the publish/account routes).
     #[must_use]
     pub fn with_key_path(mut self, key_path: PathBuf) -> Self {
@@ -593,6 +629,41 @@ async fn bind(addr: SocketAddr) -> std::io::Result<(tokio::net::TcpListener, Soc
 // forwarded straight into `AppState`; a config struct would add indirection
 // without reducing the real parameter count.
 #[allow(clippy::too_many_arguments)]
+/// Resolve the external plugins directory using first-set-wins precedence
+/// (spec "Plugins directory resolution", mirroring ADR 0023 config precedence):
+///
+/// 1. `flag` — the `--plugins-dir` CLI flag.
+/// 2. `env` — the `NAIAD_PLUGINS_DIR` environment variable.
+/// 3. `[plugins] dir` in `naiad.toml` at `settings_path`.
+/// 4. Default: `<db_dir>/plugins/`.
+///
+/// The `naiad.toml` read is one-shot (not the mtime-cached `SettingsStore`)
+/// because the settings store is not set up in `AppState` yet at this point.
+fn resolve_plugins_dir(
+    flag: Option<PathBuf>,
+    env: Option<std::ffi::OsString>,
+    settings_path: &std::path::Path,
+    db_dir: &std::path::Path,
+) -> PathBuf {
+    if let Some(explicit) = flag {
+        return explicit;
+    }
+    if let Some(env_val) = env {
+        return PathBuf::from(env_val);
+    }
+    let toml_plugins_dir = std::fs::read_to_string(settings_path)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        .and_then(|v| {
+            v.get("plugins")
+                .and_then(|p| p.get("dir"))
+                .and_then(|d| d.as_str())
+                .map(PathBuf::from)
+        });
+    toml_plugins_dir.unwrap_or_else(|| db_dir.join("plugins"))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     db: Db,
     addr: SocketAddr,
@@ -604,19 +675,99 @@ pub async fn serve(
     settings_path: PathBuf,
     read_db_path: Option<PathBuf>,
     allow_remote: bool,
+    // Plugins directory override from the CLI `--plugins-dir` flag.
+    // `None` = not provided on command line (fall through to env/toml/default).
+    plugins_dir_override: Option<PathBuf>,
 ) -> anyhow::Result<()> {
+    // Resolve the plugins directory using first-set-wins precedence per spec:
+    //   1. --plugins-dir CLI flag (plugins_dir_override)
+    //   2. NAIAD_PLUGINS_DIR environment variable
+    //   3. [plugins] dir in naiad.toml (loaded below with the settings)
+    //   4. Default: <db_dir>/plugins/
+    //
+    // The db_dir is the parent of read_db_path when present, or "." otherwise.
+    let db_dir_for_plugins = read_db_path
+        .as_deref()
+        .and_then(|p| p.parent())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let plugins_dir = resolve_plugins_dir(
+        plugins_dir_override,
+        std::env::var_os("NAIAD_PLUGINS_DIR"),
+        &settings_path,
+        &db_dir_for_plugins,
+    );
+
+    // Build the secret store for external plugin secrets (M4).
+    // Primary: OS keyring. Fallback: JSON file beside the DB at 0600.
+    // The file path is <db_dir>/plugins.secrets so it stays next to the DB.
+    let plugin_secret_store: Arc<dyn naiad_plugin_host::secrets::SecretStore> = {
+        use naiad_plugin_host::secrets::FallbackSecretStore;
+        let file_path = db_dir_for_plugins.join("plugins.secrets");
+        Arc::new(FallbackSecretStore::new(file_path))
+    };
+
     let mut state = AppState::new(db, thumb_store, thumb_size)
         .with_ui_dir(ui_dir)
         .with_key_path(key_path)
         .with_settings_path(settings_path)
         .with_allow_remote(allow_remote)
-        .with_db_dir(
-            read_db_path
-                .as_deref()
-                .and_then(|p| p.parent())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(".")),
-        );
+        .with_db_dir(db_dir_for_plugins.clone())
+        .with_plugin_secret_store(plugin_secret_store.clone());
+
+    // Build the registry AFTER the DB is shared as Arc<Mutex<Db>> so each
+    // discovered plugin is backed by a DaemonSettingsResolver (DB non-secrets +
+    // keyring/file secrets). Without this, discovered plugins would only ever
+    // see manifest defaults at handshake — configured values and secrets would
+    // never reach the child on the live path.
+    let registry = crate::plugins::RegistryHandle::new(crate::plugins::DaemonRegistry::load(
+        &plugins_dir,
+        state.db.clone(),
+        plugin_secret_store,
+    ));
+    state = state.with_plugin_registry(registry, plugins_dir);
+    // Tag-session GC at startup (spec §8) — reaped before the server starts
+    // accepting requests. Horizons from plugin_settings with 14/30-day defaults.
+    {
+        let db_gc = state.db.clone();
+        tokio::task::spawn_blocking(move || {
+            use naiad_core::LockRecover as _;
+            let guard = db_gc.lock_recover();
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let active_days: i64 = guard
+                .get_plugin_setting("tag_session", "gc_active_days")
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(14);
+            let active_threshold = now_secs - active_days * 86400;
+            let reaped_active = guard.gc_stale_sessions(active_threshold).unwrap_or(0);
+            // Applied sessions: longer default horizon (30 days, spec §8).
+            // Key: tag_session.gc_applied_days (finding 3).
+            let applied_days: i64 = guard
+                .get_plugin_setting("tag_session", "gc_applied_days")
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30);
+            let applied_threshold = now_secs - applied_days * 86400;
+            let reaped_applied = guard.gc_applied_sessions(applied_threshold).unwrap_or(0);
+            tracing::info!(
+                target: "plugin",
+                reaped_active,
+                reaped_applied,
+                gc_active_days = active_days,
+                gc_applied_days = applied_days,
+                "tag session GC"
+            );
+        })
+        .await
+        .ok();
+    }
     // Phase 3/5.
     eprintln!("{}", startup_progress_line(3, 5, "opening read pool"));
     if let Some(path) = &read_db_path {
@@ -667,6 +818,7 @@ pub fn run(
     settings_path: PathBuf,
     read_db_path: Option<PathBuf>,
     allow_remote: bool,
+    plugins_dir_override: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -682,6 +834,7 @@ pub fn run(
         settings_path,
         read_db_path,
         allow_remote,
+        plugins_dir_override,
     ))
 }
 
@@ -794,6 +947,7 @@ pub fn run_from_path(
     thumb_size: u32,
     ui_dir: Option<PathBuf>,
     watch: bool,
+    plugins_dir_override: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     init_tracing(db_path);
     if let Some(dir) = &ui_dir {
@@ -869,6 +1023,7 @@ pub fn run_from_path(
         settings_path,
         Some(db_path.to_path_buf()),
         allow_remote,
+        plugins_dir_override,
     )
 }
 
@@ -1070,6 +1225,58 @@ fn with_open_heartbeat<T>(phase: &str, f: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- resolve_plugins_dir precedence: flag > env > toml > default ---
+
+    #[test]
+    fn plugins_dir_flag_wins_over_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("naiad.toml");
+        std::fs::write(&settings, "[plugins]\ndir = \"/from/toml\"\n").unwrap();
+        let got = resolve_plugins_dir(
+            Some(PathBuf::from("/from/flag")),
+            Some("/from/env".into()),
+            &settings,
+            dir.path(),
+        );
+        assert_eq!(got, PathBuf::from("/from/flag"));
+    }
+
+    #[test]
+    fn plugins_dir_env_wins_over_toml_and_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("naiad.toml");
+        std::fs::write(&settings, "[plugins]\ndir = \"/from/toml\"\n").unwrap();
+        let got = resolve_plugins_dir(None, Some("/from/env".into()), &settings, dir.path());
+        assert_eq!(got, PathBuf::from("/from/env"));
+    }
+
+    #[test]
+    fn plugins_dir_toml_wins_over_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("naiad.toml");
+        std::fs::write(&settings, "[plugins]\ndir = \"/from/toml\"\n").unwrap();
+        let got = resolve_plugins_dir(None, None, &settings, dir.path());
+        assert_eq!(got, PathBuf::from("/from/toml"));
+    }
+
+    #[test]
+    fn plugins_dir_default_when_nothing_set() {
+        let dir = tempfile::tempdir().unwrap();
+        // No settings file, no [plugins] section: fall through to <db_dir>/plugins.
+        let settings = dir.path().join("naiad.toml");
+        let got = resolve_plugins_dir(None, None, &settings, dir.path());
+        assert_eq!(got, dir.path().join("plugins"));
+    }
+
+    #[test]
+    fn plugins_dir_default_when_toml_lacks_plugins_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("naiad.toml");
+        std::fs::write(&settings, "[net]\nallow_remote = false\n").unwrap();
+        let got = resolve_plugins_dir(None, None, &settings, dir.path());
+        assert_eq!(got, dir.path().join("plugins"));
+    }
 
     #[test]
     fn read_pool_and_tag_db_absent_for_in_memory_state() {

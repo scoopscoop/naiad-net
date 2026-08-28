@@ -14,9 +14,12 @@
       2. npm --prefix ui run build      -> ui/dist (the daemon serves this)
       3. cargo build --release          -> target/release/naiad.exe (the daemon)
       4. npm --prefix ui run tauri build-> ui/src-tauri/target/release/naiad-desktop.exe (the shell)
-      5. Hand-assemble the payload: naiad-desktop.exe + naiad.exe in one folder.
-         (bundle.active is false, so tauri build emits a bare exe into the cargo
-         target dir, not a distributable folder -- we assemble it ourselves.)
+      5. Hand-assemble the payload: naiad-desktop.exe + naiad.exe + plugins/ in
+         one folder. (bundle.active is false, so tauri build emits a bare exe
+         into the cargo target dir, not a distributable folder -- we assemble it
+         ourselves.) plugins/ lands beside the exes because the daemon's default
+         plugin dir is <db_dir>/plugins/ and db_dir defaults to the exe dir, so
+         bundled plugins are auto-discovered on first run.
       6. Compress-Archive -> dist/Naiad-<version>-windows-x64-portable.zip
 
     WebView2 is the system-provided evergreen runtime (standard on Win10/11);
@@ -84,6 +87,21 @@ New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 Copy-Item -LiteralPath $shellExe  -Destination (Join-Path $stageDir 'naiad-desktop.exe')
 Copy-Item -LiteralPath $daemonExe -Destination (Join-Path $stageDir 'naiad.exe')
 
+# Bundled plugins: shipped with the app so <exe dir>/plugins/ (the daemon's
+# default plugin dir when the db sits beside the exe) picks them up on first
+# run with zero setup. Copy the whole repo plugins/ tree, then strip Python
+# bytecode caches that a local test run may have left behind.
+$pluginsSrc = Join-Path $RepoRoot 'plugins'
+if (Test-Path -LiteralPath $pluginsSrc) {
+    Copy-Item -LiteralPath $pluginsSrc -Destination (Join-Path $stageDir 'plugins') -Recurse
+    Get-ChildItem -Path (Join-Path $stageDir 'plugins') -Recurse -Directory -Filter '__pycache__' |
+        Remove-Item -Recurse -Force
+    $pluginCount = (Get-ChildItem -Path (Join-Path $stageDir 'plugins') -Directory).Count
+    Write-Host "Bundled $pluginCount plugin(s) from plugins/" -ForegroundColor Cyan
+} else {
+    Write-Host 'No plugins/ directory found; packaging without bundled plugins' -ForegroundColor Yellow
+}
+
 # --- Step 6: zip ------------------------------------------------------------
 
 $zipPath = Join-Path $RepoRoot "dist/Naiad-$version-windows-x64-portable.zip"
@@ -93,4 +111,4 @@ Compress-Archive -Path $stageDir -DestinationPath $zipPath -Force
 $sizeMB = [math]::Round((Get-Item -LiteralPath $zipPath).Length / 1MB, 1)
 Write-Host ''
 Write-Host "Created $zipPath ($sizeMB MB)" -ForegroundColor Green
-Write-Host "  contents: $folderName/{naiad-desktop.exe, naiad.exe}"
+Write-Host "  contents: $folderName/{naiad-desktop.exe, naiad.exe, plugins/}"

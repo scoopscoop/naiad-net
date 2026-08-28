@@ -3,6 +3,7 @@ import {
   buildTileMenu,
   buildTagMenu,
   buildBackgroundMenu,
+  buildRawTagMenu,
   type MenuItem,
   type MenuList,
 } from './menu-items';
@@ -18,12 +19,12 @@ const item = (m: MenuList, id: string) => m.find((e): e is MenuItem => e !== 'se
 describe('buildTileMenu', () => {
   const actions = {
     onOpen: vi.fn(), onQuickLook: vi.fn(), onPullTags: vi.fn(),
-    onCopyHashes: vi.fn(), onCopyPaths: vi.fn(),
+    onCopyHashes: vi.fn(), onCopyPaths: vi.fn(), onTagFiles: vi.fn(),
   };
 
   it('singular labels for one target, no reject item', () => {
     const m = buildTileMenu([file('a')], actions);
-    expect(ids(m)).toEqual(['open', 'quick-look', 'pull-tags', 'separator', 'copy-hash', 'copy-path']);
+    expect(ids(m)).toEqual(['open', 'quick-look', 'pull-tags', 'tag-files', 'separator', 'copy-hash', 'copy-path']);
     expect(item(m, 'pull-tags').label).toBe('Pull tags');
     expect(item(m, 'copy-hash').label).toBe('Copy hash');
     expect(item(m, 'copy-path').label).toBe('Copy path');
@@ -43,6 +44,15 @@ describe('buildTileMenu', () => {
     item(m, 'copy-path').onselect();
     expect(actions.onOpen).toHaveBeenCalledOnce();
     expect(actions.onCopyPaths).toHaveBeenCalledOnce();
+  });
+
+  it('includes a tag-files item with the selection count', () => {
+    const m1 = buildTileMenu([file('a')], actions);
+    expect(item(m1, 'tag-files').label).toBe('Tag files… (1)');
+    const m3 = buildTileMenu([file('a'), file('b'), file('c')], actions);
+    expect(item(m3, 'tag-files').label).toBe('Tag files… (3)');
+    item(m3, 'tag-files').onselect();
+    expect(actions.onTagFiles).toHaveBeenCalledOnce();
   });
 });
 
@@ -108,6 +118,25 @@ describe('buildTagMenu catalog-scoped', () => {
     const actions = { onSearch: vi.fn(), onCopy: vi.fn() };
     const m = buildTagMenu('series:x', 'both', 'catalog', false, actions);
     expect(ids(m)).toEqual(['tag-search', 'tag-copy']);
+  });
+});
+
+describe('buildRawTagMenu', () => {
+  it('one inert provenance row per stored mapping, then Copy', () => {
+    const actions = { onCopy: vi.fn() };
+    const m = buildRawTagMenu('anthro', [
+      { tag: 'anthro', service: 'my tags', status: 'current' },
+      { tag: 'anthro', service: 'vps', status: 'deleted' },
+    ], actions);
+    expect(ids(m)).toEqual(['raw-svc-0', 'raw-svc-1', 'separator', 'tag-copy']);
+    expect(item(m, 'raw-svc-0').label).toBe('my tags');
+    expect(item(m, 'raw-svc-0').disabled).toBe(true);
+    // `current` is the norm and stays silent; anything else surfaces as hint.
+    expect(item(m, 'raw-svc-0').hint).toBeUndefined();
+    expect(item(m, 'raw-svc-1').label).toBe('vps');
+    expect(item(m, 'raw-svc-1').hint).toBe('deleted');
+    item(m, 'tag-copy').onselect();
+    expect(actions.onCopy).toHaveBeenCalledOnce();
   });
 });
 

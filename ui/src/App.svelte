@@ -24,6 +24,8 @@
   import ContextMenu from './components/ContextMenu.svelte';
   import TagRelationsPopover from './components/TagRelationsPopover.svelte';
   import PullFailureModal from './components/PullFailureModal.svelte';
+  import CloseSessionConfirmModal from './components/CloseSessionConfirmModal.svelte';
+  import TagSession from './components/TagSession.svelte';
 
   let error = $state<string | null>(null);
   let quickLook = $state(false);
@@ -40,7 +42,7 @@
   // grid mounted; its in-flight thumb loads keep running behind the overlay).
   $effect(() => {
     thumbQueue.setMaxConcurrent(
-      tabs.activeDetail !== null || quickLook ? THUMB_LANES_COVERED : THUMB_LANES,
+      tabs.activeDetail !== null || tabs.activeTagSession !== null || quickLook ? THUMB_LANES_COVERED : THUMB_LANES,
     );
   });
 
@@ -286,7 +288,7 @@
 
   function dispatchHotkey(action: HotkeyAction) {
     if (action.kind === 'cycle') tabs.cycle(action.dir);
-    else if (action.kind === 'close-tab') tabs.close(tabs.activeId);
+    else if (action.kind === 'close-tab') tabs.requestClose(tabs.activeId);
     else if (action.kind === 'new-gallery') newGalleryTab();
     else if (action.kind === 'activate-index') tabs.activateAt(action.n);
     else if (action.kind === 'activate-last') tabs.activateLast();
@@ -322,6 +324,20 @@
     } else if (action.kind === 'select-all') {
       const g = tabs.activeGallery;
       if (g) g.selected = new Set(sortedFiles.map((f) => f.hash));
+    } else if (action.kind === 'tag-files') {
+      const g = tabs.activeGallery;
+      if (g && !tabs.activeTagSession) {
+        const files = g.selected.size > 0
+          ? sortedFiles.filter((f) => g.selected.has(f.hash))
+          : focusedFile ? [focusedFile] : null;
+        if (files && files.length > 0) {
+          tabs.openTagSession(files);
+        } else {
+          // B2 (half): the `t` hotkey silently no-op'd with nothing to tag,
+          // reading as a broken feature. Tell the user what's needed instead.
+          setNotice('Select or focus files to tag first');
+        }
+      }
     }
   }
 
@@ -331,6 +347,8 @@
     function onKey(e: KeyboardEvent) {
       // #228: the failure notice is modal; app hotkeys are inert until dismissed.
       if (pullFailure.current !== null) return;
+      // Close-confirm modal is modal; hotkeys must not fire behind it.
+      if (tabs.pendingClose !== null) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       const inEditable = tag === 'INPUT' || tag === 'TEXTAREA';
@@ -493,7 +511,7 @@
              would re-window tiles and clamp the scroll offset (#60). -->
         <div
           class="content"
-          class:covered={tabs.activeDetail !== null}
+          class:covered={tabs.activeDetail !== null || tabs.activeTagSession !== null}
           class:loading={tabs.displayGallery?.loading ?? false}
           data-scroll
           bind:this={contentEl}
@@ -539,6 +557,10 @@
                 }}
                 onopen={openFromGrid}
                 onquicklook={(f) => { g.focused = f.hash; quickLook = true; }}
+                ontagfiles={(hashes) => {
+                  const fs = sortedFiles.filter((f) => hashes.includes(f.hash));
+                  if (fs.length > 0) tabs.openTagSession(fs);
+                }}
                 onpulltags={pullTagsForHashes}
                 oncopyhashes={(hashes) => copyText(hashes.join('\n'))}
                 oncopypaths={(paths) => copyText(paths.join('\n'))}
@@ -561,6 +583,18 @@
                 onerror={(m) => (error = m)}
                 position={{ index: tab.index, total: tab.files.length }}
                 onsearchtag={searchWithTag}
+              />
+            </div>
+          {/key}
+        {:else if tabs.activeTagSession}
+          {@const tab = tabs.activeTagSession}
+          {#key tab.id}
+            <div class="detail-pane">
+              <TagSession
+                session={tab.session}
+                files={tab.files}
+                onclose={() => tabs.requestClose(tab.id)}
+                onerror={(m) => (error = m)}
               />
             </div>
           {/key}
@@ -588,6 +622,15 @@
     <PullFailureModal
       {...pullFailure.current}
       ondismiss={() => pullFailure.dismiss()}
+      onretry={pullFailure.retry
+        ? () => { const r = pullFailure.retry; pullFailure.dismiss(); r?.(); }
+        : undefined}
+    />
+  {/if}
+  {#if tabs.pendingClose !== null}
+    <CloseSessionConfirmModal
+      onconfirm={() => tabs.confirmClose()}
+      oncancel={() => tabs.cancelClose()}
     />
   {/if}
 </div>

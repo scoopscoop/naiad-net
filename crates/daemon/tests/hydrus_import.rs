@@ -124,11 +124,16 @@ async fn plugins_lists_hydrus() {
     assert_eq!(status, StatusCode::OK);
     let arr = json_of(&body);
     let plugins = arr.as_array().unwrap();
-    assert_eq!(plugins.len(), 1);
+    assert_eq!(plugins.len(), 2);
     assert_eq!(plugins[0]["id"], "hydrus");
     assert_eq!(plugins[0]["tagger"], true);
     assert_eq!(plugins[0]["source"], true);
     assert_eq!(plugins[0]["processor"], false);
+    // The repo tagger (preview-pulls from subscribed sync repos): tagger-only.
+    assert_eq!(plugins[1]["id"], "repo");
+    assert_eq!(plugins[1]["tagger"], true);
+    assert_eq!(plugins[1]["source"], false);
+    assert_eq!(plugins[1]["processor"], false);
 }
 
 #[tokio::test]

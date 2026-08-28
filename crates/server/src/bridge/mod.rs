@@ -3,6 +3,7 @@
 //! from the former `naiad-bridge` crate (issue #128) — modules are unchanged
 //! apart from module-path fixes.
 
+pub mod fuzzysearch_ingest;
 pub(crate) mod hydrus_wire;
 pub mod lock;
 pub mod ptr_client;

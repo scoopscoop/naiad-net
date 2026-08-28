@@ -261,20 +261,18 @@ async fn add_detached_name_gets_suffix_not_reattached() {
         String::from_utf8_lossy(&del_body)
     );
 
-    // Confirm "NOS" is no longer in the subscribed list.
+    // Confirm "NOS" now lists only as a flagged detached row (#240) — no longer
+    // a subscribed one.
     let (list_s, list_b) = get(&state, "/api/repos").await;
     assert_eq!(list_s, StatusCode::OK);
     let repos: Value = serde_json::from_slice(&list_b).unwrap();
-    let names: Vec<&str> = repos
+    let nos = repos
         .as_array()
         .unwrap()
         .iter()
-        .map(|r| r["name"].as_str().unwrap())
-        .collect();
-    assert!(
-        !names.contains(&"NOS"),
-        "detached repo must not appear in list: {names:?}"
-    );
+        .find(|r| r["name"] == "NOS")
+        .expect("detached repo must appear flagged in the list");
+    assert_eq!(nos["detached"], true, "NOS must be flagged detached: {nos}");
 
     // Subscribe a DIFFERENT URL also advertising "NOS" — must get suffix.
     let (s2, b2) = post(&state, "/api/repos", json!({ "url": url_b })).await;
@@ -290,25 +288,25 @@ async fn add_detached_name_gets_suffix_not_reattached() {
         "new repo advertising a detached name must get -2 suffix"
     );
 
-    // Verify the detached row still has url=NULL by confirming "NOS" plain
-    // still does not appear in the GET /api/repos list.
+    // Verify the detached row still has url=NULL: "NOS" stays a flagged
+    // detached row (#240) while "NOS-2" is the live subscription.
     let (list_s2, list_b2) = get(&state, "/api/repos").await;
     assert_eq!(list_s2, StatusCode::OK);
     let repos2: Value = serde_json::from_slice(&list_b2).unwrap();
-    let names2: Vec<&str> = repos2
-        .as_array()
-        .unwrap()
+    let rows = repos2.as_array().unwrap();
+    let nos = rows
         .iter()
-        .map(|r| r["name"].as_str().unwrap())
-        .collect();
-    assert!(
-        !names2.contains(&"NOS"),
-        "detached 'NOS' row must still have url=NULL (not in list): {names2:?}"
+        .find(|r| r["name"] == "NOS")
+        .expect("detached 'NOS' row must still be listed, flagged");
+    assert_eq!(
+        nos["detached"], true,
+        "detached 'NOS' row must still have url=NULL: {nos}"
     );
-    assert!(
-        names2.contains(&"NOS-2"),
-        "new subscription 'NOS-2' must be in list: {names2:?}"
-    );
+    let nos2 = rows
+        .iter()
+        .find(|r| r["name"] == "NOS-2")
+        .expect("new subscription 'NOS-2' must be in list");
+    assert_eq!(nos2["detached"], false, "NOS-2 is a live subscription");
 }
 
 /// A repo advertising an extremely long name (10_000 chars) must be stored

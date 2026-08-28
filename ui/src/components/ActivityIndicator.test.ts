@@ -6,7 +6,22 @@ import { activity } from '../lib/activity.svelte';
 import { catchup } from '../lib/catchup.svelte';
 import * as api from '../lib/api';
 
-vi.mock('../lib/api', () => ({ health: vi.fn() }));
+vi.mock('../lib/api', () => ({
+  health: vi.fn(),
+  // M5 durable-session endpoints — mocked so ActivityIndicator's resume surface
+  // and the tabs module (which imports createTagSessionDurable) can load.
+  createTagSessionDurable: vi.fn(async () => ({ session_id: 1 })),
+  listTagSessions: vi.fn(async () => ({ sessions: [] })),
+  getTagSession: vi.fn(async () => ({})),
+  deleteTagSession: vi.fn(async () => {}),
+  syncTagSessionCuration: vi.fn(async () => {}),
+  tagSessionStream: vi.fn(() => () => {}),
+  applyTagSession: vi.fn(async () => ({})),
+  unapplyTagSession: vi.fn(async () => ({})),
+  tagsDetailed: vi.fn(async () => []),
+  fileTagsRaw: vi.fn(async () => []),
+  taggerKnownTags: vi.fn(async () => ({})),
+}));
 
 beforeEach(() => {
   vi.mocked(api.health).mockResolvedValue({ ok: true, watch: null, scan: null, warmup: null });

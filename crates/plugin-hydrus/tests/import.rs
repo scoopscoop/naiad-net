@@ -81,6 +81,8 @@ fn tagger_returns_tags_for_owned_file() {
         .tags_for(&FileRef {
             blake3: "00".repeat(32),
             sha256: Some(SHA_HEX.to_string()),
+            md5: None,
+            filenames: None,
         })
         .unwrap();
     let strs: Vec<String> = tags.iter().map(Tag::to_string).collect();

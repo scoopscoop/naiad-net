@@ -82,7 +82,7 @@ fn run_from_path_rejects_missing_ui_dir() {
     let missing = dir.path().join("nope");
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
-    let err = naiad_daemon::run_from_path(&db_path, addr, 64, Some(missing), true)
+    let err = naiad_daemon::run_from_path(&db_path, addr, 64, Some(missing), true, None)
         .expect_err("missing ui dir should error");
     assert!(err.to_string().contains("no index.html"), "got: {err}");
 }

@@ -1,6 +1,6 @@
 /** Item model for the shared context menu (spec §4). DOM-free; builders in
  *  this module stay unit-testable exactly like selection.ts. */
-import type { FileDto, TagDetail } from './types';
+import type { FileDto, RawTagRow, TagDetail } from './types';
 
 /** A single actionable row. */
 export interface MenuItem {
@@ -29,6 +29,7 @@ export interface TileActions {
   onOpen: () => void;
   onQuickLook: () => void;
   onPullTags: () => void;
+  onTagFiles: () => void;
   onCopyHashes: () => void;
   onCopyPaths: () => void;
 }
@@ -62,6 +63,7 @@ export function buildTileMenu(targets: FileDto[], actions: TileActions): MenuLis
     { id: 'open', label: 'Open', onselect: actions.onOpen },
     { id: 'quick-look', label: 'Quick Look', onselect: actions.onQuickLook },
     { id: 'pull-tags', label: n === 1 ? 'Pull tags' : `Pull tags — ${n} files`, onselect: actions.onPullTags },
+    { id: 'tag-files', label: `Tag files… (${n})`, onselect: actions.onTagFiles },
     'separator',
     { id: 'copy-hash', label: n === 1 ? 'Copy hash' : `Copy ${n} hashes`, onselect: actions.onCopyHashes },
     { id: 'copy-path', label: n === 1 ? 'Copy path' : `Copy ${n} paths`, onselect: actions.onCopyPaths },
@@ -104,6 +106,27 @@ export function buildTagMenu(
     disabled: mutating,
     onselect: () => actions.onRemove?.(),
   });
+  return items;
+}
+
+/** Raw-tag provenance menu: one inert row per stored mapping (the service
+ *  holding it; non-`current` statuses surface as the hint), then Copy. The raw
+ *  view is view-only, so provenance rows are informational, not actions.
+ *  `rows` must be this tag's rows only, in server order (sorted by service). */
+export function buildRawTagMenu(
+  _tag: string,
+  rows: RawTagRow[],
+  actions: { onCopy: () => void },
+): MenuList {
+  const items: MenuList = rows.map((r, i) => ({
+    id: `raw-svc-${i}`,
+    label: r.service,
+    hint: r.status === 'current' ? undefined : r.status,
+    disabled: true,
+    onselect: () => {},
+  }));
+  items.push('separator');
+  items.push({ id: 'tag-copy', label: 'Copy tag', onselect: actions.onCopy });
   return items;
 }
 

@@ -74,7 +74,7 @@ vi.mock('./lib/api', async (importOriginal) => {
 
 function resetTabs() {
   for (const tab of [...tabs.list]) {
-    if (tab.kind === 'detail') tabs.close(tab.id);
+    if (tab.kind === 'detail' || tab.kind === 'tag-session') tabs.close(tab.id);
   }
   while (tabs.galleryCount > 1) {
     const gallery = [...tabs.list].reverse().find((t) => t.kind === 'gallery');
@@ -403,6 +403,33 @@ describe('App import wiring', () => {
     render(App);
     const event = press('x');
     expect(event.defaultPrevented).toBe(false);
+  });
+
+  it('t opens a tag session over the selected files', async () => {
+    vi.mocked(api.search).mockResolvedValue([file('a', 'a.png'), file('b', 'b.png')]);
+    render(App);
+    await screen.findByTitle('a.png');
+    const g = tabs.activeGallery;
+    if (!g) throw new Error('no active gallery');
+    g.selected = new Set(['a']);
+
+    press('t');
+    expect(tabs.activeTagSession).not.toBeNull();
+    expect(tabs.activeTagSession?.files.map((f) => f.hash)).toEqual(['a']);
+  });
+
+  it('t with nothing selected or focused shows a notice instead of silently no-opping', async () => {
+    vi.mocked(api.search).mockResolvedValue([file('a', 'a.png')]);
+    render(App);
+    await screen.findByTitle('a.png');
+    const g = tabs.activeGallery;
+    if (!g) throw new Error('no active gallery');
+    g.selected = new Set();
+    g.focused = null;
+
+    press('t');
+    expect(tabs.activeTagSession).toBeNull(); // no session opened
+    expect(await screen.findByText(/Select or focus files to tag first/)).toBeInTheDocument();
   });
 
   it('ctrl+f from a detail tab activates a gallery and focuses search', async () => {

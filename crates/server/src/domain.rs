@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
-use naiad_core::LockRecover;
-use naiad_netproto::HashDomain;
+use naiad_core::{BudgetExceeded, LockRecover, json_escaped_len};
+use naiad_netproto::{HashDomain, OriginTag};
 use naiad_plugin_hydrus::HydrusDb;
 use naiad_plugin_hydrus::schema::SERVICE_TYPE_TAG_REPOSITORY;
 
@@ -247,7 +247,7 @@ impl SnapshotBackend {
         lo_hex: &str,
         prefix_bits: u32,
         budget: usize,
-    ) -> anyhow::Result<(BTreeMap<String, Vec<String>>, usize)> {
+    ) -> anyhow::Result<(BTreeMap<String, Vec<OriginTag>>, usize)> {
         let (rows, spent) = {
             let db = self.db.lock_recover();
             db.mappings_for_prefix(lo_hex, prefix_bits, self.service_id, budget)
@@ -258,13 +258,15 @@ impl SnapshotBackend {
                     )
                 })?
         };
-        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut out: BTreeMap<String, Vec<OriginTag>> = BTreeMap::new();
         for (sha, tag) in rows {
-            out.entry(sha).or_default().push(tag);
+            out.entry(sha)
+                .or_default()
+                .push(OriginTag { tag, origin: None });
         }
         for tags in out.values_mut() {
-            tags.sort();
-            tags.dedup();
+            tags.sort_by(|a, b| a.tag.cmp(&b.tag));
+            tags.dedup_by(|a, b| a.tag == b.tag);
         }
         Ok((out, spent))
     }
@@ -283,14 +285,16 @@ impl std::fmt::Debug for SnapshotBackend {
 /// Both answer the same `(sha256_hex → tags)` shape, so the HTTP layer treats
 /// them uniformly through this trait (F4).
 pub trait Sha256Backend: Send + Sync + std::fmt::Debug {
-    /// Every `sha256_hex → tags` mapping in the bucket `lo_hex` at `prefix_bits`
-    /// (256 = exact), sorted/deduped, charging `budget` per emitted row.
+    /// Every `sha256_hex → [OriginTag]` mapping in the bucket `lo_hex` at
+    /// `prefix_bits` (256 = exact), sorted/deduped, charging `budget` per row.
+    /// Snapshot backends yield `origin: None`; the sidecar backend unions
+    /// native origin-bearing rows (#264 §5).
     fn bucket(
         &self,
         lo_hex: &str,
         prefix_bits: u32,
         budget: usize,
-    ) -> anyhow::Result<(BTreeMap<String, Vec<String>>, usize)>;
+    ) -> anyhow::Result<(BTreeMap<String, Vec<OriginTag>>, usize)>;
 }
 
 impl Sha256Backend for SnapshotBackend {
@@ -299,13 +303,22 @@ impl Sha256Backend for SnapshotBackend {
         lo_hex: &str,
         prefix_bits: u32,
         budget: usize,
-    ) -> anyhow::Result<(BTreeMap<String, Vec<String>>, usize)> {
+    ) -> anyhow::Result<(BTreeMap<String, Vec<OriginTag>>, usize)> {
         SnapshotBackend::bucket(self, lo_hex, prefix_bits, budget)
     }
 }
 
+/// One extra attribution sidecar's read pool plus the origin it stamps (#264).
+struct ExtraSidecarPool {
+    pool: Vec<Mutex<Sidecar>>,
+    cursor: AtomicUsize,
+    origin: String,
+    path: PathBuf,
+}
+
 /// The sidecar SHA-256 backend: a round-robin pool of read-only `Sidecar`
-/// connections (#208).
+/// connections over the PTR sidecar (tags origin-less), unioned with N extra
+/// attribution sidecars (#264), each stamping its stored `sidecar_origin`.
 ///
 /// Previously a single `Mutex<Sidecar>` serialised every concurrent bucket
 /// query for the full duration of its range scan + defs resolution (tens of
@@ -315,27 +328,78 @@ impl Sha256Backend for SnapshotBackend {
 /// Each connection is opened `SQLITE_OPEN_READ_ONLY`; SQLite WAL allows any
 /// number of concurrent read-only openers on the same file.
 pub struct SidecarBackend {
-    /// Round-robin pool; slot `i` is `pool[i % pool.len()]`.
+    /// PTR sidecar pool; slot `i` is `pool[i % pool.len()]`. Tags serve origin-less.
     pool: Vec<Mutex<Sidecar>>,
     /// Monotonically incrementing cursor; wrapped mod pool length on use.
     /// Named `cursor` to match the in-crate `ReadPool` idiom (`http.rs`).
     cursor: AtomicUsize,
     path: PathBuf,
+    /// Extra attribution sidecars unioned in, each with its own pool + origin.
+    extra: Vec<ExtraSidecarPool>,
 }
 
 impl SidecarBackend {
-    /// Open `pool_size` read-only sidecar connections at `path`, validating
-    /// schema stamps on every connection.
-    ///
-    /// `pool_size` is clamped to `[1, 64]` so a misconfigured zero never
-    /// deadlocks and an absurd value does not exhaust file descriptors silently.
+    /// Open `pool_size` read-only PTR-sidecar connections at `path`, plus a
+    /// `pool_size` pool for each `extra_paths` entry (each an attribution
+    /// sidecar whose `sidecar_origin` stamps its tags). Serve pragmas are
+    /// applied to EVERY connection. `pool_size` is clamped to `[1, 64]`.
     ///
     /// # Errors
-    /// Returns an error (naming `path`) if the file is missing, unreadable, a
-    /// stamp-less legacy `bridge-state.db`, or a version/width mismatch — the
-    /// caller must treat this as fatal at startup (spec §Error handling).
-    pub fn open(path: &Path, pool_size: usize) -> anyhow::Result<Self> {
+    /// Returns an error (naming the offending path) if any file is missing,
+    /// unreadable, a stamp-less legacy `bridge-state.db`, a version/width
+    /// mismatch, or an extra sidecar lacking `sidecar_origin`. Fatal at startup.
+    pub fn open(path: &Path, pool_size: usize, extra_paths: &[PathBuf]) -> anyhow::Result<Self> {
         let pool_size = pool_size.clamp(1, 64);
+        let pool = Self::open_pool(path, pool_size)?;
+        let mut extra = Vec::with_capacity(extra_paths.len());
+        for ep in extra_paths {
+            let epool = Self::open_pool(ep, pool_size)?;
+            // Origin is loaded once from sync_state; an extra sidecar without it
+            // is a misconfiguration (a PTR sidecar mislabelled as attribution).
+            let origin = epool[0]
+                .lock_recover()
+                .origin()
+                .with_context(|| {
+                    format!("reading sidecar_origin of extra sidecar {}", ep.display())
+                })?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "extra sidecar {} has no sidecar_origin stamp; it is not an \
+                         attribution sidecar. Build it with `bridge ingest-fuzzysearch --sidecar`.",
+                        ep.display()
+                    )
+                })?;
+            tracing::info!(
+                target: "bridge",
+                extra_sidecar = %ep.display(),
+                %origin,
+                pool_size,
+                "sidecar union: extra sidecar ready"
+            );
+            extra.push(ExtraSidecarPool {
+                pool: epool,
+                cursor: AtomicUsize::new(0),
+                origin,
+                path: ep.clone(),
+            });
+        }
+        tracing::info!(
+            target: "bridge",
+            sidecar = %path.display(),
+            pool_size,
+            extra = extra.len(),
+            "sidecar sha256 backend ready (read-pool)"
+        );
+        Ok(Self {
+            pool,
+            cursor: AtomicUsize::new(0),
+            path: path.to_path_buf(),
+            extra,
+        })
+    }
+
+    /// Open one `pool_size` read-only sidecar pool with serve pragmas applied.
+    fn open_pool(path: &Path, pool_size: usize) -> anyhow::Result<Vec<Mutex<Sidecar>>> {
         let mut pool = Vec::with_capacity(pool_size);
         for i in 0..pool_size {
             let conn = Sidecar::open_readonly(path).with_context(|| {
@@ -350,23 +414,14 @@ impl SidecarBackend {
                 tracing::warn!(
                     target: "bridge",
                     sidecar = %path.display(),
-                    slot = i + 1, pool_size,
+                    slot = i + 1,
+                    pool_size,
                     "apply_read_only_serve_pragmas failed; serving untuned: {e:#}",
                 );
             }
             pool.push(Mutex::new(conn));
         }
-        tracing::info!(
-            target: "bridge",
-            sidecar = %path.display(),
-            pool_size,
-            "sidecar sha256 backend ready (read-pool)"
-        );
-        Ok(Self {
-            pool,
-            cursor: AtomicUsize::new(0),
-            path: path.to_path_buf(),
-        })
+        Ok(pool)
     }
 
     /// The sidecar file this backend serves.
@@ -408,9 +463,10 @@ impl Sha256Backend for SidecarBackend {
         lo_hex: &str,
         prefix_bits: u32,
         budget: usize,
-    ) -> anyhow::Result<(BTreeMap<String, Vec<String>>, usize)> {
+    ) -> anyhow::Result<(BTreeMap<String, Vec<OriginTag>>, usize)> {
+        // PTR sidecar (origin-less).
         let idx = self.cursor.fetch_add(1, Ordering::Relaxed) % self.pool.len();
-        self.pool[idx]
+        let (sc_map, sc_spent) = self.pool[idx]
             .lock_recover()
             .bucket(lo_hex, prefix_bits, budget)
             .with_context(|| {
@@ -418,7 +474,63 @@ impl Sha256Backend for SidecarBackend {
                     "querying sidecar {} at {prefix_bits} bits",
                     self.path.display()
                 )
+            })?;
+        let mut out: BTreeMap<String, Vec<OriginTag>> = sc_map
+            .into_iter()
+            .map(|(h, tags)| {
+                (
+                    h,
+                    tags.into_iter()
+                        .map(|tag| OriginTag { tag, origin: None })
+                        .collect(),
+                )
             })
+            .collect();
+        let mut spent = sc_spent;
+        // Extra attribution sidecars (origin-bearing). Origin-bearing wins on
+        // identical tag text; per-row costs sum, envelope stays the HTTP layer's.
+        for ex in &self.extra {
+            let remaining = budget.saturating_sub(spent);
+            let n = ex.cursor.fetch_add(1, Ordering::Relaxed) % ex.pool.len();
+            let (ex_map, ex_spent) = ex.pool[n]
+                .lock_recover()
+                .bucket(lo_hex, prefix_bits, remaining)
+                .with_context(|| {
+                    format!(
+                        "querying extra sidecar {} at {prefix_bits} bits",
+                        ex.path.display()
+                    )
+                })?;
+            spent = spent.saturating_add(ex_spent);
+            // Charge #166 origin bytes: each row that carries an origin field
+            // costs `json_escaped_len(origin) + 12` bytes (the `,"origin":"…"`
+            // JSON field overhead), matching the deleted native path's accounting.
+            // Compute the per-row cost once — it is constant for this extra.
+            let origin_byte_cost = json_escaped_len(&ex.origin) + 12;
+            let row_count: usize = ex_map.values().map(|v| v.len()).sum();
+            spent = spent.saturating_add(row_count * origin_byte_cost);
+            if spent > budget {
+                return Err(BudgetExceeded { budget }.into());
+            }
+            for (hash, tags) in ex_map {
+                let entry = out.entry(hash).or_default();
+                for tag in tags {
+                    entry.retain(|e| e.tag != tag); // origin-bearing wins on dup text
+                    entry.push(OriginTag {
+                        tag,
+                        origin: Some(ex.origin.clone()),
+                    });
+                }
+            }
+        }
+        // Extra-sidecar merges (origin-bearing pushes) can un-sort the vecs;
+        // the PTR-only path returns already-sorted rows so the pass is a no-op.
+        if !self.extra.is_empty() {
+            for v in out.values_mut() {
+                v.sort_by(|a, b| a.tag.cmp(&b.tag));
+            }
+        }
+        Ok((out, spent))
     }
 }
 
@@ -545,7 +657,12 @@ impl DomainConfig {
         // sha256 via the shared Sha256Backend trait.
         if bridge.enabled && bridge.mode == BridgeMode::Sidecar {
             let path = crate::settings::resolve_beside_db(db_path, &bridge.state_db);
-            let backend = SidecarBackend::open(&path, sidecar_pool_size)?;
+            let extra_paths: Vec<std::path::PathBuf> = bridge
+                .extra_sidecars
+                .iter()
+                .map(|s| crate::settings::resolve_beside_db(db_path, s))
+                .collect();
+            let backend = SidecarBackend::open(&path, sidecar_pool_size, &extra_paths)?;
             // Same floor as snapshot mode: never advertise a ceiling below the hard min.
             let max_query_bits = if max_query_bits < SNAPSHOT_MIN_QUERY_BITS {
                 tracing::warn!(
@@ -695,9 +812,10 @@ mod tests {
             .expect("exact-hash bucket")
             .0;
         let tags = hits.get(SHA_A).expect("SHA_A present");
+        let tag_strs: Vec<String> = tags.iter().map(|o| o.tag.clone()).collect();
         assert_eq!(
-            tags,
-            &vec!["character:samus".to_string(), "maid".to_string()],
+            tag_strs,
+            vec!["character:samus".to_string(), "maid".to_string()],
             "tags sorted and deduped"
         );
         assert!(!hits.contains_key(SHA_B), "other hashes are out of bucket");
@@ -771,9 +889,10 @@ mod tests {
             .expect("exact-hash bucket")
             .0;
         let tags = hits.get(SHA_A).expect("SHA_A present in the PTR");
+        let tag_strs: Vec<String> = tags.iter().map(|o| o.tag.clone()).collect();
         assert_eq!(
-            tags,
-            &vec!["character:samus".to_string(), "maid".to_string()],
+            tag_strs,
+            vec!["character:samus".to_string(), "maid".to_string()],
             "discovered service serves the repository's mappings"
         );
     }
@@ -1018,6 +1137,7 @@ mod tests {
             ptr_url: String::new(),
             ptr_key: String::new(),
             state_db: "bridge-state.db".into(),
+            extra_sidecars: Vec::new(),
         };
         let err = DomainConfig::from_settings(
             HashDomain::Blake3,
@@ -1064,6 +1184,7 @@ mod tests {
             ptr_url: String::new(),
             ptr_key: String::new(),
             state_db: "bridge-state.db".into(),
+            extra_sidecars: Vec::new(),
         };
         let cfg = DomainConfig::from_settings(
             HashDomain::Blake3,
@@ -1119,6 +1240,7 @@ mod tests {
             ptr_url: String::new(),
             ptr_key: String::new(),
             state_db: "bridge-state.db".into(),
+            extra_sidecars: Vec::new(),
         };
 
         // A configured value of 4 (below SNAPSHOT_MIN_QUERY_BITS=8) must be raised.
@@ -1195,6 +1317,7 @@ mod tests {
             ptr_url: String::new(),
             ptr_key: String::new(),
             state_db: "bridge-state.db".into(),
+            extra_sidecars: Vec::new(),
         };
 
         // Row 1: f = 4 (< 8) → effective floor raised to 8.
@@ -1255,9 +1378,14 @@ mod tests {
         let backend = SnapshotBackend::open(dir.path(), Some(9)).expect("open backend");
         let hits = backend.bucket(SHA_A, 256, usize::MAX).expect("bucket").0;
         let tags = hits.get(SHA_A).expect("SHA_A present");
+        let tag_strs: Vec<String> = tags.iter().map(|o| o.tag.clone()).collect();
+        assert!(
+            tags.iter().all(|o| o.origin.is_none()),
+            "snapshot backend: all origins must be None"
+        );
         assert_eq!(
-            tags,
-            &vec!["maid".to_string()],
+            tag_strs,
+            vec!["maid".to_string()],
             "two identical raw rows must be deduped to one tag"
         );
     }
@@ -1279,9 +1407,10 @@ mod tests {
         let backend = SnapshotBackend::open(dir.path(), Some(9)).expect("open backend");
         let hits = backend.bucket(SHA_A, 256, usize::MAX).expect("bucket").0;
         let tags = hits.get(SHA_A).expect("SHA_A present");
+        let tag_strs: Vec<String> = tags.iter().map(|o| o.tag.clone()).collect();
         assert_eq!(
-            tags,
-            &vec!["character:samus".to_string(), "series:metroid".to_string()],
+            tag_strs,
+            vec!["character:samus".to_string(), "series:metroid".to_string()],
             "tags must be sorted ascending regardless of insertion order"
         );
     }
@@ -1321,6 +1450,7 @@ mod tests {
         sidecar_seed::seed(dir.path(), Some(9), &sc, false).unwrap();
         drop(sc);
 
+        let db_path = dir.path().join("repo.db");
         let bridge = BridgeConfig {
             enabled: true,
             mode: BridgeMode::Sidecar,
@@ -1331,22 +1461,18 @@ mod tests {
             ptr_url: String::new(),
             ptr_key: String::new(),
             state_db: sc_path.to_str().unwrap().to_string(),
+            extra_sidecars: Vec::new(),
         };
-        // db_path is only used to resolve a relative state_db; state_db here is absolute.
-        let cfg = DomainConfig::from_settings(
-            HashDomain::Blake3,
-            &bridge,
-            dir.path().join("repo.db").as_path(),
-            4,
-        )
-        .unwrap();
+        let cfg = DomainConfig::from_settings(HashDomain::Blake3, &bridge, &db_path, 4).unwrap();
         assert_eq!(cfg.served(), vec![HashDomain::Blake3, HashDomain::Sha256]);
         let backend = cfg.added_sha256.as_ref().expect("sidecar backend present");
         let h1 = format!("11{}", "00".repeat(31));
         let (hits, _) = backend.bucket(&h1, 256, usize::MAX).unwrap();
+        let tags = hits.get(&h1).expect("h1 present");
+        let tag_strs: Vec<String> = tags.iter().map(|o| o.tag.clone()).collect();
         assert_eq!(
-            hits.get(&h1),
-            Some(&vec!["character:samus".to_string(), "maid".to_string()])
+            tag_strs,
+            vec!["character:samus".to_string(), "maid".to_string()]
         );
     }
 
@@ -1363,7 +1489,7 @@ mod tests {
         sidecar_seed::seed(dir.path(), Some(9), &sc, false).unwrap();
         drop(sc);
 
-        let b0 = SidecarBackend::open(&sc_path, 0).unwrap();
+        let b0 = SidecarBackend::open(&sc_path, 0, &[]).unwrap();
         assert_eq!(b0.pool_len(), 1, "pool_size 0 must be clamped to 1");
     }
 
@@ -1382,7 +1508,7 @@ mod tests {
         sidecar_seed::seed(dir.path(), Some(9), &sc, false).unwrap();
         drop(sc);
 
-        let b = SidecarBackend::open(&sc_path, 4).unwrap();
+        let b = SidecarBackend::open(&sc_path, 4, &[]).unwrap();
         assert_eq!(b.pool_len(), 4);
 
         // 5 consecutive advance_cursor() calls on a fresh (cursor=0) 4-slot pool
@@ -1411,7 +1537,8 @@ mod tests {
         drop(sc);
 
         // Pool of 4 connections; queries run from 8 threads simultaneously.
-        let backend: Arc<dyn Sha256Backend> = Arc::new(SidecarBackend::open(&sc_path, 4).unwrap());
+        let backend: Arc<dyn Sha256Backend> =
+            Arc::new(SidecarBackend::open(&sc_path, 4, &[]).unwrap());
         let h1 = format!("11{}", "00".repeat(31));
 
         let mut handles = Vec::new();
@@ -1422,9 +1549,11 @@ mod tests {
         }
         for handle in handles {
             let (hits, _) = handle.join().expect("thread panicked").unwrap();
+            let tags = hits.get(&h1).expect("h1 present");
+            let tag_strs: Vec<String> = tags.iter().map(|o| o.tag.clone()).collect();
             assert_eq!(
-                hits.get(&h1),
-                Some(&vec!["character:samus".to_string(), "maid".to_string()]),
+                tag_strs,
+                vec!["character:samus".to_string(), "maid".to_string()],
                 "each thread must get the correct result from the pool"
             );
         }
@@ -1449,6 +1578,7 @@ mod tests {
             ptr_url: String::new(),
             ptr_key: String::new(),
             state_db: "bridge-state.db".into(),
+            extra_sidecars: Vec::new(),
         };
         let err = DomainConfig::from_settings(
             HashDomain::Sha256,
@@ -1501,6 +1631,197 @@ mod tests {
         .expect("disabled bridge + sha256 native is fine: no bridge, no conflict");
     }
 
+    // ── multi-sidecar union tests (#264 R3) ────────────────────────────────────
+
+    /// Build an attribution sidecar with `(sha_hex → tags)` content and origin.
+    fn make_attribution(path: &std::path::Path, origin: &str, rows: &[(&str, &[&str])]) {
+        use crate::bridge::sidecar::Sidecar;
+        let sc = Sidecar::open_or_create_attribution(path, origin).unwrap();
+        let mut cache = std::collections::HashMap::new();
+        for (sha_hex, tags) in rows {
+            let hash: [u8; 32] = <[u8; 32]>::try_from(hex::decode(sha_hex).unwrap()).unwrap();
+            let ids: Vec<u64> = tags
+                .iter()
+                .map(|t| sc.intern_tag(&mut cache, t).unwrap())
+                .collect();
+            sc.merge_tag_ids(&hash, &ids).unwrap();
+        }
+        sc.recompute_bridge_counts().unwrap();
+    }
+
+    /// Build a PTR-style sidecar (no sidecar_origin) with explicit tag ids.
+    fn make_ptr_like(path: &std::path::Path, rows: &[(&str, &[&str])]) {
+        use crate::bridge::sidecar::Sidecar;
+        let sc = Sidecar::create(path).unwrap();
+        let mut next_id: u64 = 1;
+        for (sha_hex, tags) in rows {
+            let hash: [u8; 32] = <[u8; 32]>::try_from(hex::decode(sha_hex).unwrap()).unwrap();
+            let mut ids = Vec::new();
+            for &tag in *tags {
+                sc.conn()
+                    .execute(
+                        "INSERT OR IGNORE INTO defs_tags(service_tag_id, tag) VALUES (?1, ?2)",
+                        rusqlite::params![next_id as i64, tag],
+                    )
+                    .unwrap();
+                // If the tag already existed, look it up.
+                let id: i64 = sc
+                    .conn()
+                    .query_row(
+                        "SELECT service_tag_id FROM defs_tags WHERE tag = ?1",
+                        [tag],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                ids.push(id as u64);
+                next_id += 1;
+            }
+            sc.write_tag_set(&hash, &ids).unwrap();
+        }
+        sc.recompute_bridge_counts().unwrap();
+    }
+
+    #[test]
+    fn union_extra_only_hash_resolves_with_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        // PTR sidecar: empty (no bucket_map rows for the dump-only hash).
+        let ptr = dir.path().join("ptr.db");
+        crate::bridge::sidecar::Sidecar::create(&ptr).unwrap();
+        // Extra attribution sidecar carries a dump-only hash.
+        let sha = "aa".repeat(32);
+        let extra = dir.path().join("fs.db");
+        make_attribution(
+            &extra,
+            "fuzzysearch",
+            &[(&sha, &["artist:someone", "furaffinity id:9"])],
+        );
+
+        let backend = SidecarBackend::open(&ptr, 2, &[extra]).unwrap();
+        let (map, _spent) = backend.bucket(&sha, 256, 1 << 20).unwrap();
+        let tags = &map[&sha];
+        assert!(
+            tags.iter()
+                .all(|t| t.origin.as_deref() == Some("fuzzysearch")),
+            "dump-only tags carry the extra origin: {tags:?}"
+        );
+        assert!(tags.iter().any(|t| t.tag == "furaffinity id:9"));
+    }
+
+    #[test]
+    fn union_extra_wins_on_dup_tag_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = "bb".repeat(32);
+        // PTR sidecar carries the same sha with an overlapping tag + a PTR-only tag.
+        let ptr = dir.path().join("ptr.db");
+        make_ptr_like(&ptr, &[(&sha, &["artist:shared", "meme:cat"])]);
+        // Extra attribution sidecar: overlapping "artist:shared" + a dump-only tag.
+        let extra = dir.path().join("fs.db");
+        make_attribution(
+            &extra,
+            "fuzzysearch",
+            &[(&sha, &["artist:shared", "furaffinity id:1"])],
+        );
+
+        let backend = SidecarBackend::open(&ptr, 1, &[extra]).unwrap();
+        let (map, _) = backend.bucket(&sha, 256, 1 << 20).unwrap();
+        let tags = &map[&sha];
+        let shared = tags.iter().find(|t| t.tag == "artist:shared").unwrap();
+        assert_eq!(
+            shared.origin.as_deref(),
+            Some("fuzzysearch"),
+            "extra wins on the overlapping tag"
+        );
+        assert_eq!(
+            tags.iter().filter(|t| t.tag == "artist:shared").count(),
+            1,
+            "no duplicate after union"
+        );
+        assert_eq!(
+            tags.iter().find(|t| t.tag == "meme:cat").unwrap().origin,
+            None,
+            "PTR-only tag stays origin-less"
+        );
+        assert_eq!(
+            tags.iter()
+                .find(|t| t.tag == "furaffinity id:1")
+                .unwrap()
+                .origin
+                .as_deref(),
+            Some("fuzzysearch")
+        );
+    }
+
+    /// Spec §5 / #166: origin bytes (`json_escaped_len(origin) + 12` per row)
+    /// MUST be charged against the budget for every extra-sidecar row. A budget
+    /// that fits the raw sidecar spend but not the additional origin bytes must
+    /// return `BudgetExceeded`, while a budget that fits everything must succeed.
+    #[test]
+    fn union_extra_origin_bytes_charged_against_budget() {
+        use naiad_core::{BudgetExceeded, json_escaped_len};
+
+        let dir = tempfile::tempdir().unwrap();
+        // PTR sidecar: empty (zero spend for the primary leg).
+        let ptr = dir.path().join("ptr.db");
+        crate::bridge::sidecar::Sidecar::create(&ptr).unwrap();
+        // Extra attribution sidecar: one hash, one tag.
+        let sha = "aa".repeat(32);
+        let extra = dir.path().join("fs.db");
+        let origin = "fuzzysearch";
+        make_attribution(&extra, origin, &[(&sha, &["artist:someone"])]);
+
+        let backend = SidecarBackend::open(&ptr, 1, &[extra]).unwrap();
+
+        // Unlimited-budget call to measure total spend (sidecar + origin bytes).
+        let (_map, total_spent) = backend.bucket(&sha, 256, usize::MAX).unwrap();
+        let origin_cost = json_escaped_len(origin) + 12; // 11 + 12 = 23 for "fuzzysearch"
+        assert!(
+            total_spent >= origin_cost,
+            "total spend must include at least one origin-cost row; total={total_spent}, origin_cost={origin_cost}"
+        );
+
+        // Budget = total_spent - 1: above raw sidecar spend alone, but 1 byte
+        // below the full (sidecar + origin bytes) charge. Must error.
+        let tight_budget = total_spent - 1;
+        let err = backend.bucket(&sha, 256, tight_budget).unwrap_err();
+        assert!(
+            err.downcast_ref::<BudgetExceeded>().is_some(),
+            "budget just below origin-bytes charge must yield BudgetExceeded; got: {err:#}"
+        );
+
+        // Budget = total_spent: fits exactly, must succeed.
+        backend
+            .bucket(&sha, 256, total_spent)
+            .expect("budget equal to full spend (including origin bytes) must succeed");
+    }
+
+    #[test]
+    fn union_missing_extra_sidecar_errors_at_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let ptr = dir.path().join("ptr.db");
+        crate::bridge::sidecar::Sidecar::create(&ptr).unwrap();
+        let missing = dir.path().join("does-not-exist.db");
+        let err = SidecarBackend::open(&ptr, 1, &[missing]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does-not-exist"),
+            "names the missing extra: {err:#}"
+        );
+    }
+
+    #[test]
+    fn union_extra_without_origin_stamp_errors_at_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let ptr = dir.path().join("ptr.db");
+        crate::bridge::sidecar::Sidecar::create(&ptr).unwrap();
+        // A plain (PTR-style) sidecar has no sidecar_origin → rejected as an "extra".
+        let plain = dir.path().join("plain.db");
+        crate::bridge::sidecar::Sidecar::create(&plain).unwrap();
+        let err = SidecarBackend::open(&ptr, 1, &[plain]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("sidecar_origin"),
+            "must name the missing stamp: {err:#}"
+        );
+    }
+
     /// `SidecarBackend::open` must apply `apply_read_only_serve_pragmas` to
     /// every pooled connection: verify `query_only` and `mmap_size` on slot 0.
     #[test]
@@ -1515,7 +1836,7 @@ mod tests {
         sidecar_seed::seed(dir.path(), Some(9), &sc, false).unwrap();
         drop(sc);
 
-        let backend = SidecarBackend::open(&sc_path, 3).unwrap();
+        let backend = SidecarBackend::open(&sc_path, 3, &[]).unwrap();
 
         assert_eq!(
             backend.pool_pragma(0, "query_only"),

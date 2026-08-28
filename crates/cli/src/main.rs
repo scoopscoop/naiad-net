@@ -79,6 +79,11 @@ The chosen path and any overridden tier are printed to stderr at startup."#)]
         /// Do not watch scanned folders for changes (disable live reindexing).
         #[arg(long)]
         no_watch: bool,
+        /// Override the external plugins directory (highest priority).
+        /// Falls through to NAIAD_PLUGINS_DIR, then [plugins] dir in naiad.toml,
+        /// then <db_dir>/plugins/ by default.
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
     },
     /// Recursively index a folder: hash each file and add it to the library.
     #[command(after_help = r#"Examples:
@@ -231,6 +236,18 @@ The Ed25519 key is created on your first `repo submit` or `relation submit`
 and lives in the file shown. Back it up: it is your identity at every
 repository you contribute to, and it cannot be regenerated."#)]
     Account,
+    /// Manage external plugins.
+    #[command(after_help = r#"Examples:
+  naiad plugin list              list all registered plugins with capabilities + state
+  naiad plugin reload            re-scan the plugins dir and hot-swap external plugins
+
+The daemon discovers plugins from <db_dir>/plugins/ at startup. `reload` re-runs
+discovery without restarting the daemon: new plugins are loaded, removed ones
+are unloaded, and any quarantined plugin is cleared."#)]
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
+    },
     /// Back up the library database to a consistent snapshot file.
     ///
     /// Uses SQLite `VACUUM INTO` to produce one self-contained, compacted copy
@@ -484,6 +501,58 @@ enum ParentAction {
     List,
 }
 
+#[derive(Subcommand)]
+enum PluginAction {
+    /// List all registered plugins with their capabilities and state.
+    List,
+    /// Re-scan the plugins directory and hot-swap the external plugin set.
+    ///
+    /// New plugins are loaded, removed plugins are unloaded, and any
+    /// quarantined plugin is cleared so it will be retried on next use.
+    Reload,
+    /// Read or write a plugin's configuration settings.
+    ///
+    /// Without a key=value argument, lists all settings (secrets in plaintext).
+    /// With one or more `key=value` arguments, sets those settings.
+    Config {
+        /// The plugin id (e.g. `my-plugin`).
+        plugin_id: String,
+        /// Optional `key=value` pairs to set.  Omit to list current settings.
+        assignments: Vec<String>,
+    },
+    /// Look up tags for one or more files via a tagger plugin.
+    ///
+    /// Prints the candidate tags for each file (preview mode by default).
+    /// With `--apply`, stages and applies the tags through the origin-aware
+    /// path (external plugins get `origin_id` stamped on INSERT).
+    Tag {
+        /// The plugin id (e.g. `hydrus`, `booru`).
+        plugin_id: String,
+        /// One or more BLAKE3 hex hashes to tag.
+        hashes: Vec<String>,
+        /// Apply (stage + commit) the tags rather than just previewing.
+        #[arg(long)]
+        apply: bool,
+        /// Per-invocation runtime overrides as `key=value` pairs.
+        /// Only keys declared `runtime = true` in the plugin manifest are accepted.
+        #[arg(long = "override", value_name = "KEY=VALUE")]
+        overrides: Vec<String>,
+    },
+    /// Run a bulk import from a source plugin, printing progress to stderr.
+    ///
+    /// Streams records from the named plugin into the library.  For external
+    /// plugins, progress notifications from the child are printed as they
+    /// arrive.  The final summary (mappings staged/resolved, relations) is
+    /// printed on completion.
+    ///
+    /// Idempotent: re-running converges (partial commits from a previous
+    /// interrupted run are preserved and the import resumes).
+    Import {
+        /// The plugin id (e.g. `hydrus`, `my-source`).
+        plugin_id: String,
+    },
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
@@ -493,6 +562,7 @@ fn main() -> anyhow::Result<()> {
         thumb_size,
         ui_dir,
         no_watch,
+        plugins_dir,
     } = &cli.command
     {
         // Resolve the database path via the bootstrap ladder:
@@ -531,6 +601,7 @@ fn main() -> anyhow::Result<()> {
             *thumb_size,
             ui_dir.clone(),
             !no_watch,
+            plugins_dir.clone(),
         )
         .context("running daemon");
     }
@@ -859,6 +930,125 @@ fn main() -> anyhow::Result<()> {
             let secs = s.duration_ms as f64 / 1000.0;
             println!("backed up to {} ({:.1} MB in {:.1}s)", s.dest, mb, secs);
         }
+        Command::Plugin { action } => match action {
+            PluginAction::List => {
+                let plugins = client.plugin_list().context("listing plugins")?;
+                if plugins.is_empty() {
+                    println!("no plugins");
+                } else {
+                    for p in plugins {
+                        println!("{}\t{}\t{}\t{}", p.id, p.name, p.kind, p.state);
+                    }
+                }
+            }
+            PluginAction::Reload => {
+                client.plugin_reload().context("reloading plugins")?;
+                println!("plugins reloaded");
+            }
+            PluginAction::Config {
+                plugin_id,
+                assignments,
+            } => {
+                if assignments.is_empty() {
+                    // List mode: GET /api/plugins/config/<id>
+                    let resp = client
+                        .plugin_config_get(plugin_id.as_str())
+                        .context("fetching plugin config")?;
+                    if resp.settings.is_empty() {
+                        println!("plugin {plugin_id} has no declared settings");
+                    } else {
+                        for s in &resp.settings {
+                            let val = s.value.as_deref().unwrap_or("(unset)");
+                            let flags = {
+                                let mut f = Vec::new();
+                                if s.secret {
+                                    f.push("secret");
+                                }
+                                if s.required {
+                                    f.push("required");
+                                }
+                                if s.runtime {
+                                    f.push("runtime");
+                                }
+                                if s.is_default {
+                                    f.push("default");
+                                }
+                                if f.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" [{}]", f.join(", "))
+                                }
+                            };
+                            println!("{}={}{}", s.key, val, flags);
+                        }
+                    }
+                } else {
+                    // Set mode: POST /api/plugins/config/<id> for each key=value
+                    for assignment in assignments {
+                        let (key, value) = assignment.split_once('=').ok_or_else(|| {
+                            anyhow::anyhow!("invalid assignment {assignment:?}: expected key=value")
+                        })?;
+                        client
+                            .plugin_config_set(plugin_id.as_str(), key, value)
+                            .with_context(|| format!("setting {plugin_id}/{key}"))?;
+                        println!("set {plugin_id}/{key}");
+                    }
+                }
+            }
+            PluginAction::Tag {
+                plugin_id,
+                hashes,
+                apply,
+                overrides,
+            } => {
+                // Parse key=value runtime overrides.
+                let mut runtime = std::collections::HashMap::new();
+                for ov in &overrides {
+                    let (k, v) = ov.split_once('=').ok_or_else(|| {
+                        anyhow::anyhow!("invalid override {ov:?}: expected key=value")
+                    })?;
+                    // Try to parse numeric values as JSON numbers; fall back to string.
+                    let json_val = if let Ok(n) = v.parse::<i64>() {
+                        serde_json::Value::Number(n.into())
+                    } else if let Ok(b) = v.parse::<bool>() {
+                        serde_json::Value::Bool(b)
+                    } else {
+                        serde_json::Value::String(v.to_owned())
+                    };
+                    runtime.insert(k.to_owned(), json_val);
+                }
+
+                let items = client
+                    .plugin_tag(plugin_id.as_str(), &hashes, runtime, apply)
+                    .context("plugin tag lookup")?;
+                for item in &items {
+                    if item.tags.is_empty() {
+                        println!("{}: (no tags)", item.file);
+                    } else {
+                        println!("{}:", item.file);
+                        for t in &item.tags {
+                            println!("  {t}");
+                        }
+                    }
+                }
+                if apply {
+                    let total: usize = items.iter().map(|i| i.tags.len()).sum();
+                    println!("applied {total} tag(s)");
+                }
+            }
+            PluginAction::Import { plugin_id } => {
+                let summary = client
+                    .plugin_import(plugin_id.as_str())
+                    .context("plugin import")?;
+                println!(
+                    "import complete: {} staged, {} resolved, {} siblings, {} parents",
+                    summary.mappings_staged,
+                    summary.mappings_resolved,
+                    summary.siblings,
+                    summary.parents,
+                );
+            }
+        },
     }
     Ok(())
 }

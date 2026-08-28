@@ -5,6 +5,9 @@
 
 import type { FileDto } from './types';
 import { loadSort, type GallerySort } from './gallery-sort';
+import { createTagSession, type TagSession } from './tag-session.svelte';
+import { createTagSessionDurable } from './api';
+import type { TagSessionGetResp } from './types';
 
 export interface GalleryTab {
   kind: 'gallery';
@@ -33,11 +36,42 @@ export interface DetailTab {
   readonly file: FileDto;
 }
 
-export type Tab = GalleryTab | DetailTab;
+export interface TagSessionTab {
+  kind: 'tag-session';
+  id: number;
+  files: FileDto[];
+  session: TagSession;
+  /** Durable session id. null = in-memory mode (daemon doesn't support durable
+   *  sessions or POST create failed for a non-404 reason). The field starts null
+   *  and is updated once the async POST create resolves (§9.1). */
+  sessionId: number | null;
+}
+
+export type Tab = GalleryTab | DetailTab | TagSessionTab;
 
 /** Create an isolated tab store. The app uses the shared `tabs` singleton; tests
  *  call this directly for a fresh instance.
  */
+/** Returns true when a tag-session tab has un-applied curation that would be
+ *  lost on close. A running session is also considered dirty because cancelling
+ *  a run mid-flight discards all still-pending rows without warning.
+ *
+ *  A session with a durable id is never "dirty" in the lose-work sense: the
+ *  daemon holds its state and it resumes from the activity panel (§9.1). The
+ *  close-confirm guard is downgraded to a plain close for durable sessions. */
+function isSessionDirty(tab: TagSessionTab): boolean {
+  // Durable sessions are always safe to close — data lives in the daemon.
+  if (tab.sessionId !== null) return false;
+  const s = tab.session;
+  return s.running || s.failedBatches.length > 0 || (s.rows.some((r) => r.proposals.length > 0) && !s.applied);
+}
+
+/** Module-level feature-detect flag: set to true on first 404 from the session
+ *  create endpoint so subsequent openTagSession() calls skip the POST entirely
+ *  (§11 in-memory fallback). Survives across createTabs() calls (the singleton
+ *  tabs object doesn't recreate). */
+let durableSessionsSupported: boolean | null = null; // null = not yet probed
+
 export function createTabs() {
   let nextId = 1;
 
@@ -63,6 +97,10 @@ export function createTabs() {
   // The most recently active gallery tab. While a detail tab is active this is
   // the gallery the grid keeps showing underneath (#55).
   let lastGalleryId = $state<number>(initialGallery.id);
+  /** Tab id that is pending a close confirmation, or null when no confirmation
+   *  is in flight. Set by requestClose() when the tab has unsaved session data;
+   *  cleared by confirmClose() or cancelClose(). */
+  let pendingClose = $state<number | null>(null);
 
   function byId(id: number): Tab | undefined {
     return list.find((t) => t.id === id);
@@ -71,6 +109,27 @@ export function createTabs() {
   function setActive(id: number): void {
     activeId = id;
     if (byId(id)?.kind === 'gallery') lastGalleryId = id;
+  }
+
+  /** Internal unconditional close used by close(), confirmClose(), and requestClose()
+   *  (non-dirty path). Mutates the list and activates a neighbour if needed. */
+  function doClose(id: number): void {
+    const idx = list.findIndex((t) => t.id === id);
+    if (idx === -1) return;
+    const tab = list[idx];
+    if (
+      tab.kind === 'gallery' &&
+      list.filter((t) => t.kind === 'gallery').length === 1
+    ) {
+      return;
+    }
+    if (tab.kind === 'tag-session') tab.session.cancel();
+    const wasActive = activeId === id;
+    list = list.filter((t) => t.id !== id);
+    if (wasActive) {
+      const neighbour = list[idx] ?? list[idx - 1];
+      setActive(neighbour.id);
+    }
   }
 
   return {
@@ -90,6 +149,10 @@ export function createTabs() {
     get activeDetail(): DetailTab | null {
       const t = byId(activeId);
       return t?.kind === 'detail' ? t : null;
+    },
+    get activeTagSession(): TagSessionTab | null {
+      const t = byId(activeId);
+      return t?.kind === 'tag-session' ? t : null;
     },
     /** The gallery tab the grid should render: the active one, else the most
      *  recently active gallery (kept mounted behind a detail tab), else any
@@ -117,6 +180,74 @@ export function createTabs() {
       setActive(tab.id);
       return tab;
     },
+    /** Open a tag-session tab. Creates the tab synchronously (so the UI
+     *  activates immediately), then fires POST /api/tagger/session in the
+     *  background and updates the tab's sessionId when it resolves. A 404
+     *  response means the daemon does not support durable sessions; all
+     *  subsequent calls skip the POST (§11 feature-detect). */
+    openTagSession(files: FileDto[]): void {
+      const tab: TagSessionTab = {
+        kind: 'tag-session',
+        id: nextId++,
+        files,
+        session: createTagSession(files),
+        sessionId: null,
+      };
+      list = [...list, tab];
+      setActive(tab.id);
+
+      // Async: POST create and update the tab's sessionId once it resolves.
+      if (durableSessionsSupported !== false) {
+        createTagSessionDurable(
+          files.map((f) => f.hash),
+          [], // plugin_ids not known yet; the stream requests carry the actual ids
+          `tag: ${files.length} file${files.length === 1 ? '' : 's'}`,
+        ).then((resp) => {
+          tab.sessionId = resp.session_id;
+          tab.session.setSessionId(resp.session_id);
+          if (durableSessionsSupported === null) durableSessionsSupported = true;
+        }).catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes('404') || msg.includes('not found')) {
+            // 404 = daemon does not support durable sessions; disable for this session.
+            durableSessionsSupported = false;
+            return;
+          }
+          // Any other failure falls back to in-memory mode, but must be visible:
+          // a silently-null sessionId means no resume and no durable progress,
+          // which on large libraries previously masked the real fault entirely.
+          tab.session.setError(
+            `durable session unavailable (running in-memory, no resume): ${msg}`,
+          );
+        });
+      }
+    },
+    /** Resume a durable session: rehydrate its state from the daemon response
+     *  and open a new tab bound to its session id (§9.3). The `files` array
+     *  should be constructed from `resp.file_hashes` (minimal FileDto stubs are
+     *  sufficient — hash is the only field the session needs). */
+    openTagSessionRehydrate(resp: TagSessionGetResp, files: FileDto[]): void {
+      // Two-phase resume (§9.6): create an empty (idle-rowed) session and open
+      // the tab synchronously so it paints instantly, then fill rows in a
+      // chunked, yielding `hydrate()` pass. Building all 90k rows up front (the
+      // old synchronous `rehydrateTagSession`) froze the main thread with no
+      // progress — the symmetric hole to the run() prologue fix.
+      const session = createTagSession(files, undefined, { sessionId: resp.session_id });
+      const tab: TagSessionTab = {
+        kind: 'tag-session',
+        id: nextId++,
+        files,
+        session,
+        sessionId: resp.session_id,
+      };
+      list = [...list, tab];
+      setActive(tab.id);
+      // Fire-and-forget: the header's `hydrating` progress covers the fill, and
+      // hydrate() never rejects (pure over the response). Errors would surface
+      // only as unfilled rows, which the user can re-resume.
+      void session.hydrate(resp);
+    },
+
     /** Open a detail tab. `background: true` appends it without switching to
      *  it (browser-style middle-click). (#63)
      */
@@ -159,23 +290,40 @@ export function createTabs() {
       const n = list.length;
       setActive(list[(idx + dir + n) % n].id);
     },
-    close(id: number): void {
-      const idx = list.findIndex((t) => t.id === id);
-      if (idx === -1) return;
-      const tab = list[idx];
-      if (
-        tab.kind === 'gallery' &&
-        list.filter((t) => t.kind === 'gallery').length === 1
-      ) {
+    close: doClose,
+
+    /** Like close(), but guards tag-session tabs that have un-applied curation.
+     *  If the tab is a dirty session, sets pendingClose and returns without
+     *  closing — the UI should render a confirm modal and call confirmClose() or
+     *  cancelClose(). All other tab kinds close immediately. */
+    requestClose(id: number): void {
+      // Don't repoint the modal while a close is already pending — a second
+      // Ctrl+W must not silently retarget the confirmation to a different tab.
+      if (pendingClose !== null) return;
+      const tab = list.find((t) => t.id === id);
+      if (!tab) return;
+      if (tab.kind === 'tag-session' && isSessionDirty(tab)) {
+        pendingClose = id;
         return;
       }
-      const wasActive = activeId === id;
-      list = list.filter((t) => t.id !== id);
-      if (wasActive) {
-        const neighbour = list[idx] ?? list[idx - 1];
-        setActive(neighbour.id);
+      doClose(id);
+    },
+
+    /** Confirm the pending close: close the tab and clear pendingClose. */
+    confirmClose(): void {
+      if (pendingClose !== null) {
+        doClose(pendingClose);
+        pendingClose = null;
       }
     },
+
+    /** Cancel the pending close: keep the tab open. */
+    cancelClose(): void {
+      pendingClose = null;
+    },
+
+    /** The id of the tab awaiting close confirmation, or null. */
+    get pendingClose(): number | null { return pendingClose; },
   };
 }
 

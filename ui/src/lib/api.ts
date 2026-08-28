@@ -1,5 +1,5 @@
 import type { GallerySort } from './gallery-sort';
-import type { BackupSummary, CatchupStatus, Completions, FileDto, FilePullRepoResult, HealthStatus, ImportProgress, NamespaceSuggestion, PluginDto, PullConnecting, PullError, PullProgress, PullStage, PullSummary, Rejection, RejectResponse, RelationsImportSummary, RelationsProgress, RepoDto, ScanProgress, ScanSummary, SourceImportSummary, TagDetail, TagRelations, TaggerLookupItem, WarmupStatus, WatchStatus } from './types';
+import type { BackupSummary, CatchupStatus, Completions, FileDto, FilePullRepoResult, HealthStatus, ImportProgress, NamespaceSuggestion, PluginConfigResponse, PluginDto, PullConnecting, PullError, PullProgress, PullStage, PullSummary, RawTagRow, Rejection, RejectResponse, RelationsImportSummary, RelationsProgress, RepoDto, ScanProgress, ScanSummary, SourceImportSummary, TagDetail, TagRelations, TaggerLookupItem, TagSessionApplyFile, TagSessionApplySummary, TagSessionFileError, TagSessionGetResp, TagSessionListResp, TagSessionCreateResp, TagSessionResult, TagSessionRunSummary, TagSessionUnapplySummary, TagSessionVeto, TaggerMethod, WarmupStatus, WatchStatus } from './types';
 export type { CatchupStatus, HealthStatus, WarmupPhase, WarmupStatus, WatchStatus } from './types';
 
 /**
@@ -31,6 +31,17 @@ export async function fileTags(hash: string, localOnly = false): Promise<string[
   return (await res.json()) as string[];
 }
 
+/** A file's raw stored mappings — the literal rows, no sibling/parent
+ *  resolution, across all services and statuses. One entry per mapping row —
+ *  a tag present on two services appears twice — each carrying the storing
+ *  service's display name and the row status (provenance). */
+export async function fileTagsRaw(hash: string): Promise<RawTagRow[]> {
+  const res = await ensureOk(
+    await fetch(`/api/tags/raw?file=${encodeURIComponent(hash)}`),
+  );
+  return (await res.json()) as RawTagRow[];
+}
+
 /** A file's effective tags with provenance and supporting-author info. */
 export async function tagsDetailed(hash: string, localOnly = false): Promise<TagDetail[]> {
   const scope = localOnly ? '&local_only=true' : '';
@@ -38,6 +49,20 @@ export async function tagsDetailed(hash: string, localOnly = false): Promise<Tag
     await fetch(`/api/tags/detailed?file=${encodeURIComponent(hash)}${scope}`),
   );
   return (await res.json()) as TagDetail[];
+}
+
+/** Batched known-tags lookup for tag-session dedup: one POST per chunk of
+ *  hashes instead of two GETs per file. Returns hash → union of display tags
+ *  and raw stored mappings (plain strings); unresolvable hashes are omitted. */
+export async function taggerKnownTags(hashes: string[]): Promise<Record<string, string[]>> {
+  const res = await ensureOk(
+    await fetch('/api/tagger/known-tags', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ hashes }),
+    }),
+  );
+  return (await res.json()) as Record<string, string[]>;
 }
 
 /** Add tags to a file. */
@@ -161,6 +186,19 @@ export async function setRepoQueryBits(name: string, maxQueryBits: number | null
   );
 }
 
+/** Re-subscribe a detached service under its kept name (#240), restoring its
+ *  URL. The daemon validates the caps handshake and rejects a URL another
+ *  service already subscribes to. */
+export async function reattachRepo(name: string, url: string): Promise<void> {
+  await ensureOk(
+    await fetch('/api/repos/reattach', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, url }),
+    }),
+  );
+}
+
 /** Unsubscribe. Pulled tags are KEPT unless `purge` is set. */
 export async function removeRepo(name: string, purge = false): Promise<void> {
   const url = `/api/repos?name=${encodeURIComponent(name)}${purge ? '&purge=true' : ''}`;
@@ -223,6 +261,36 @@ export async function health(): Promise<HealthStatus> {
 export async function listPlugins(): Promise<PluginDto[]> {
   const res = await ensureOk(await fetch('/api/plugins'));
   return (await res.json()) as PluginDto[];
+}
+
+/** Registered plugins that advertise the Tagger capability, as pickable methods
+ *  for a tag session. */
+export async function taggerMethods(): Promise<TaggerMethod[]> {
+  const plugins = await listPlugins();
+  return plugins.filter((p) => p.tagger).map((p) => ({ id: p.id, name: p.name, kind: p.kind }));
+}
+
+/** POST /api/plugins/reload — re-scan the plugins dir and hot-swap the
+ *  external plugin set. Resolves once the reload has completed server-side. */
+export async function reloadPlugins(): Promise<void> {
+  await ensureOk(await fetch('/api/plugins/reload', { method: 'POST' }));
+}
+
+/** GET /api/plugins/config/<id> — resolved settings for one plugin. */
+export async function pluginConfig(id: string): Promise<PluginConfigResponse> {
+  const res = await ensureOk(await fetch(`/api/plugins/config/${encodeURIComponent(id)}`));
+  return (await res.json()) as PluginConfigResponse;
+}
+
+/** POST /api/plugins/config/<id> — set one setting; server-validated. */
+export async function setPluginConfig(id: string, key: string, value: string): Promise<void> {
+  await ensureOk(
+    await fetch(`/api/plugins/config/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key, value }),
+    }),
+  );
 }
 
 /** Configure the Hydrus importer: DB directory + which tag services to pull
@@ -453,6 +521,305 @@ export function pullFileTagsStream(hashes: string[], handlers: PullStreamHandler
   })();
 
   return () => { settled = true; controller.abort(); };
+}
+
+export interface TagSessionStreamHandlers {
+  onResult: (r: TagSessionResult) => void;
+  onFileError: (f: TagSessionFileError) => void;
+  /** Terminal on success. */
+  onSummary: (s: TagSessionRunSummary) => void;
+  /** Terminal on failure (unknown plugin, empty request, transport dead). */
+  onError: (message: string) => void;
+  /** Called before each reconnect attempt (non-terminal); the run resumes after. */
+  onReconnecting?: () => void;
+}
+
+/** Backoff steps for SSE reconnect (§9.4). Jitter is ±20% applied client-side. */
+const RECONNECT_BACKOFF_MS = [250, 500, 1000, 2000, 4000];
+const RECONNECT_MAX_ATTEMPTS = 6;
+
+/**
+ * Frames processed between main-thread yields while draining a single read
+ * chunk. On a large-session reconnect the daemon replays every already-'done'
+ * pair up front (§7.2), so one reader.read() can surface thousands of SSE frames
+ * at once; ingesting them all synchronously froze the UI (no paint) for the
+ * whole replay. Yielding a macrotask every FRAME_YIELD_N frames lets the browser
+ * paint the growing counts mid-replay. Kept in step with the server flush batch.
+ */
+const FRAME_YIELD_N = 256;
+
+/**
+ * Start a streaming tag-session run over SSE. POSTs `{plugin_id, hashes}` and
+ * reads the SSE frames off the fetch response (EventSource is GET-only), exactly
+ * like `pullFileTagsStream`. Returns a function that aborts the request;
+ * `onSummary`/`onError` are terminal.
+ *
+ * When `sessionId` is non-null the stream request carries `session_id` (durable
+ * mode); on an unexpected body end the handler reconnects with jittered backoff
+ * (§9.4) up to `RECONNECT_MAX_ATTEMPTS` times before settling as failed.
+ *
+ * `sendHashes` overrides the durable-mode hash omission (§9.8): a full run lets
+ * the daemon load the whole persisted file list, but a *subset* re-run (retry of
+ * only the errored files, §9.22) must send its explicit hash list so the daemon
+ * streams just those — the server still persists their cursor rows via
+ * `session_id`. Ignored in stateless mode (hashes are always sent there).
+ */
+export function tagSessionStream(
+  pluginId: string,
+  hashes: string[],
+  handlers: TagSessionStreamHandlers,
+  sessionId?: number | null,
+  sendHashes = false,
+): () => void {
+  const controller = new AbortController();
+  let settled = false;
+  const fail = (m: string) => {
+    if (settled) return;
+    settled = true;
+    handlers.onError(m);
+  };
+
+  const handleFrame = (frame: string) => {
+    if (settled) return;
+    let event = 'message';
+    const dataLines: string[] = [];
+    for (const raw of frame.split('\n')) {
+      const line = raw.replace(/\r$/, '');
+      if (line.startsWith('event:')) event = line.slice(6).trim();
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
+    }
+    if (dataLines.length === 0) return; // keep-alive comment or blank frame
+    const data = dataLines.join('\n');
+    try {
+      if (event === 'result') handlers.onResult(JSON.parse(data) as TagSessionResult);
+      else if (event === 'file_error') handlers.onFileError(JSON.parse(data) as TagSessionFileError);
+      else if (event === 'summary') {
+        const s = JSON.parse(data) as TagSessionRunSummary; // parse before settling
+        settled = true;
+        handlers.onSummary(s);
+      } else if (event === 'error') {
+        let msg = data;
+        try {
+          msg = (JSON.parse(data) as { message: string }).message;
+        } catch {
+          /* not JSON — use the raw data line */
+        }
+        fail(msg || 'tag session failed');
+      }
+    } catch {
+      fail('tag session failed');
+    }
+  };
+
+  // Serialize the request body ONCE and reuse it across every reconnect attempt.
+  // For a durable session the daemon already persisted the file list at create
+  // time, so we omit `hashes` entirely and send just {plugin_id, session_id}: the
+  // daemon loads the hashes from the session row (§9.8). This drops the ~6MB
+  // JSON.stringify of a 90k-file array off the main thread on the initial open
+  // AND on every backoff reconnect — the last un-eliminated large stringify on
+  // the run/reconnect path. Stateless previews (sessionId == null) still send the
+  // hashes since there is nothing persisted to load.
+  const requestBody = JSON.stringify(
+    sessionId != null
+      ? sendHashes
+        ? { plugin_id: pluginId, session_id: sessionId, hashes }
+        : { plugin_id: pluginId, session_id: sessionId }
+      : { plugin_id: pluginId, hashes },
+  );
+
+  async function attempt(retryCount: number): Promise<void> {
+    if (settled) return;
+    let res: Response;
+    try {
+      res = await fetch('/api/tagger/session/stream', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: requestBody,
+        signal: controller.signal,
+      });
+    } catch {
+      if (controller.signal.aborted) return; // user cancelled
+      if (sessionId != null && retryCount < RECONNECT_MAX_ATTEMPTS) {
+        await scheduleRetry(retryCount);
+      } else {
+        fail('tag session connection lost');
+      }
+      return;
+    }
+    if (!res.ok || !res.body) {
+      // For durable sessions, treat HTTP 5xx as a transient failure and retry
+      // through the same backoff. 4xx errors are not retryable (bad request or
+      // auth); non-durable sessions always fail fast.
+      if (sessionId != null && res.status >= 500 && retryCount < RECONNECT_MAX_ATTEMPTS) {
+        await scheduleRetry(retryCount);
+        return;
+      }
+      const body = (await res.text().catch(() => '')).trim();
+      fail(body || 'tag session failed');
+      return;
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let sinceYield = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        buf = buf.replace(/\r\n/g, '\n');
+        let sep: number;
+        while ((sep = buf.indexOf('\n\n')) !== -1) {
+          handleFrame(buf.slice(0, sep));
+          buf = buf.slice(sep + 2);
+          if (settled) {
+            controller.abort();
+            return;
+          }
+          // Yield the main thread mid-chunk so a large replay burst (thousands
+          // of frames in one read) can't monopolise it — lets the UI paint the
+          // running counts instead of freezing until the whole chunk is drained.
+          if (++sinceYield >= FRAME_YIELD_N) {
+            sinceYield = 0;
+            await new Promise<void>((r) => setTimeout(r));
+            if (settled) {
+              controller.abort();
+              return;
+            }
+            if (controller.signal.aborted) return;
+          }
+        }
+      }
+    } catch {
+      if (controller.signal.aborted) return;
+      if (sessionId != null && retryCount < RECONNECT_MAX_ATTEMPTS) {
+        await scheduleRetry(retryCount);
+        return;
+      }
+      fail('tag session connection lost');
+      return;
+    }
+    // Body ended without a terminal event.
+    if (!settled) {
+      if (sessionId != null && retryCount < RECONNECT_MAX_ATTEMPTS) {
+        await scheduleRetry(retryCount);
+      } else {
+        fail('tag session connection lost');
+      }
+    }
+  }
+
+  async function scheduleRetry(retryCount: number): Promise<void> {
+    if (settled) return;
+    const baseMs = RECONNECT_BACKOFF_MS[Math.min(retryCount, RECONNECT_BACKOFF_MS.length - 1)];
+    // ±20% jitter
+    const jitter = baseMs * 0.2 * (Math.random() * 2 - 1);
+    const delay = Math.max(0, Math.round(baseMs + jitter));
+    handlers.onReconnecting?.();
+    await new Promise<void>((r) => setTimeout(r, delay));
+    if (!settled) await attempt(retryCount + 1);
+  }
+
+  attempt(0);
+
+  return () => { settled = true; controller.abort(); };
+}
+
+/** Write a curated tag-session map. Each file's `tags` are the non-vetoed tags.
+ *  When `sessionId` is non-null the daemon reads accepted proposals from the DB
+ *  and ignores `files` (durable apply, spec §7.4). */
+export async function applyTagSession(
+  pluginId: string,
+  files: TagSessionApplyFile[],
+  sessionId?: number | null,
+): Promise<TagSessionApplySummary> {
+  const res = await ensureOk(
+    await fetch('/api/tagger/session/apply', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        plugin_id: pluginId,
+        files,
+        ...(sessionId != null ? { session_id: sessionId } : {}),
+      }),
+    }),
+  );
+  return (await res.json()) as TagSessionApplySummary;
+}
+
+/** Undo a tag-session apply: remove the exact tags that apply inserted.
+ *  When `sessionId` is non-null the daemon reads `applied=1` rows from the DB
+ *  (durable unapply, spec §7.4). */
+export async function unapplyTagSession(
+  pluginId: string,
+  files: TagSessionApplyFile[],
+  sessionId?: number | null,
+): Promise<TagSessionUnapplySummary> {
+  const res = await ensureOk(
+    await fetch('/api/tagger/session/unapply', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        plugin_id: pluginId,
+        files,
+        ...(sessionId != null ? { session_id: sessionId } : {}),
+      }),
+    }),
+  );
+  return (await res.json()) as TagSessionUnapplySummary;
+}
+
+// ── Tag session lifecycle endpoints (spec 2026-08-25-tag-session-resilience) ──
+
+/** Create a durable session. Returns its stable server-assigned id.
+ *  Throws (404) when the daemon does not support durable sessions — callers
+ *  should catch and fall back to in-memory mode (§11). */
+export async function createTagSessionDurable(
+  fileHashes: string[],
+  pluginIds: string[],
+  label?: string,
+): Promise<TagSessionCreateResp> {
+  const res = await ensureOk(
+    await fetch('/api/tagger/session', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ file_hashes: fileHashes, plugin_ids: pluginIds, label }),
+    }),
+  );
+  return (await res.json()) as TagSessionCreateResp;
+}
+
+/** List unfinished (active + stalled) durable sessions, newest first. */
+export async function listTagSessions(): Promise<TagSessionListResp> {
+  const res = await ensureOk(await fetch('/api/tagger/sessions'));
+  return (await res.json()) as TagSessionListResp;
+}
+
+/** Rehydrate one session's full state (all pairs, proposals, veto flags). */
+export async function getTagSession(id: number): Promise<TagSessionGetResp> {
+  const res = await ensureOk(await fetch(`/api/tagger/session/${id}`));
+  return (await res.json()) as TagSessionGetResp;
+}
+
+/** Discard a session and cascade-delete its proposals + cursor. Applied
+ *  mappings are NOT removed (they are real tags now). */
+export async function deleteTagSession(id: number): Promise<void> {
+  await ensureOk(await fetch(`/api/tagger/session/${id}`, { method: 'DELETE' }));
+}
+
+/** Persist the accumulated veto-state changes to the daemon (§7.3).
+ *  The body is a delta of only the rows whose veto state changed. */
+export async function syncTagSessionCuration(
+  id: number,
+  changes: TagSessionVeto[],
+): Promise<void> {
+  await ensureOk(
+    await fetch(`/api/tagger/session/${id}/curation`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ changes }),
+    }),
+  );
 }
 
 /** Tag completion suggestions for the current search token. Empty token → empty

@@ -1,0 +1,8 @@
+---
+source: crates/api/tests/wire_snapshots.rs
+expression: "RepoReattachReq { name: \"vps\".into(), url: \"http://127.0.0.1:9090\".into(), }"
+---
+{
+  "name": "vps",
+  "url": "http://127.0.0.1:9090"
+}

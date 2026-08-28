@@ -14,6 +14,7 @@ vi.mock('../lib/api', async (importOriginal) => {
   return {
     ...actual,
     tagsDetailed: vi.fn(),
+    fileTagsRaw: vi.fn(),
     addTags: vi.fn(),
     removeTags: vi.fn(),
     rejectTag: vi.fn(),
@@ -71,6 +72,7 @@ describe('DetailView', () => {
     categories.reset();
     view.localOnly = false;
     vi.mocked(api.tagsDetailed).mockResolvedValue([localTag, pulledTag, otherTag]);
+    vi.mocked(api.fileTagsRaw).mockResolvedValue([]);
     vi.mocked(api.addTags).mockResolvedValue();
     vi.mocked(api.removeTags).mockResolvedValue();
     vi.mocked(api.rejectTag).mockResolvedValue({ reports: false });
@@ -387,5 +389,59 @@ describe('DetailView', () => {
     // The factory silently swallows the listRepos failure (repoCount stays 0);
     // it must never route the error through report() and surface it as a toast.
     expect(onerror).not.toHaveBeenCalled();
+  });
+
+  it('raw toggle swaps the display list for literal stored rows with counts', async () => {
+    // `anthro` stored on two services; the display list shows its sibling form.
+    vi.mocked(api.fileTagsRaw).mockResolvedValue([
+      { tag: 'anthro', service: 'my tags', status: 'current' },
+      { tag: 'anthro', service: 'vps', status: 'current' },
+      { tag: 'creator:nilmi', service: 'my tags', status: 'current' },
+    ]);
+    render(DetailView, { file, onerror: () => {}, onsearchtag: () => {} });
+    await screen.findByText('character:samus');
+
+    await fireEvent.click(screen.getByRole('button', { name: 'toggle raw tags' }));
+    expect(await screen.findByText('anthro')).toBeInTheDocument();
+    expect(screen.getByText('×2')).toBeInTheDocument();
+    expect(screen.getByText('creator:nilmi')).toBeInTheDocument();
+    // Display chips are gone while raw mode is on; header counts unique raw tags.
+    expect(screen.queryByText('character:samus')).toBeNull();
+    expect(screen.getByText('TAGS · 2')).toBeInTheDocument();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'toggle raw tags' }));
+    expect(await screen.findByText('character:samus')).toBeInTheDocument();
+    expect(screen.queryByText('anthro')).toBeNull();
+  });
+
+  it('right-click on a raw chip opens the provenance menu', async () => {
+    vi.mocked(api.fileTagsRaw).mockResolvedValue([
+      { tag: 'anthro', service: 'my tags', status: 'current' },
+      { tag: 'anthro', service: 'vps', status: 'deleted' },
+      { tag: 'creator:nilmi', service: 'my tags', status: 'current' },
+    ]);
+    render(DetailView, { file, onerror: () => {}, onsearchtag: () => {} });
+    await screen.findByText('character:samus');
+    await fireEvent.click(screen.getByRole('button', { name: 'toggle raw tags' }));
+    await screen.findByText('anthro');
+
+    await fireEvent.contextMenu(screen.getByText('anthro').closest('button')!);
+    expect(contextMenu.open).toBe(true);
+    // One inert provenance row per stored mapping for THIS tag only, then Copy.
+    const items = contextMenu.items.filter((e): e is MenuItem => e !== 'separator');
+    expect(items.map((i) => i.label)).toEqual(['my tags', 'vps', 'Copy tag']);
+    expect(items[0].disabled).toBe(true);
+    expect(items[1].disabled).toBe(true);
+    // Non-current status surfaces as the muted hint.
+    expect(items[1].hint).toBe('deleted');
+    contextMenu.close();
+  });
+
+  it('raw mode is view-only and empty raw shows a note', async () => {
+    vi.mocked(api.fileTagsRaw).mockResolvedValue([]);
+    render(DetailView, { file, onerror: () => {}, onsearchtag: () => {} });
+    await screen.findByText('character:samus');
+    await fireEvent.click(screen.getByRole('button', { name: 'toggle raw tags' }));
+    expect(await screen.findByText('no stored tags')).toBeInTheDocument();
   });
 });

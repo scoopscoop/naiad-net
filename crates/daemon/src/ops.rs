@@ -749,6 +749,16 @@ pub fn list_tags(db: &Db, reference: &str) -> Result<Vec<Tag>> {
     Ok(db.tags_of(file_id)?)
 }
 
+/// [`list_tags`] with provenance: one row per literal stored mapping, carrying
+/// the storing service's display name and the row status.
+///
+/// # Errors
+/// Returns an error if the file cannot be resolved or the query fails.
+pub fn list_tags_with_provenance(db: &Db, reference: &str) -> Result<Vec<naiad_db::RawMappingRow>> {
+    let file_id = resolve_file(db, reference)?;
+    Ok(db.tags_of_with_provenance(file_id)?)
+}
+
 /// Parse and intern a tag string, returning its id.
 fn intern_ref(db: &Db, raw: &str) -> Result<i64> {
     let tag = Tag::parse(raw).with_context(|| format!("parsing tag {raw:?}"))?;
@@ -1714,6 +1724,221 @@ fn fetch_scoped_snapshot(
     }
 }
 
+/// Fetch each advertised domain's scoped entries for `hashes` from an
+/// already-handshaken repo — the read half of [`pull_repo_for_hashes`],
+/// shared with the preview-only repo tagger ([`repo_session_tags_for`]).
+///
+/// Scoped fetches always use the plain (non-incremental) path even against an
+/// incremental repo — deltas are keyed to the full-pull cursor, which a scoped
+/// fetch must not consume or advance. sha256-domain rows come back translated
+/// to BLAKE3 identities; each domain's entries are coalesced by hash (bucket
+/// responses are not deduplicated — the #143 regression). The only DB access
+/// is a brief read lock resolving interop sha256s; nothing is written.
+///
+/// Returns `(blake3_entries, sha256_entries, missing_sha256)`.
+///
+/// # Errors
+/// Propagates any network, decode, or DB error.
+#[allow(clippy::too_many_arguments)] // internal seam of one logical operation
+fn fetch_repo_entries_for_hashes(
+    db: &Mutex<Db>,
+    client: &RepoClient,
+    caps: &Caps,
+    name: &str,
+    url: &str,
+    max_query_bits: u32,
+    hashes: &[Hash],
+    observer: &dyn naiad_netproto::PullObserver,
+) -> Result<(TaggedEntries, TaggedEntries, Vec<Hash>)> {
+    let mut blake3_entries: TaggedEntries = Vec::new();
+    let mut sha256_entries: TaggedEntries = Vec::new();
+    let mut missing_sha256: Vec<Hash> = Vec::new();
+
+    // ── Native BLAKE3 domain ────────────────────────────────────────────────
+    if caps.serves(HashDomain::Blake3) {
+        observer.set_domain(Some("blake3"));
+        let snapshot = fetch_scoped_snapshot(
+            client,
+            caps,
+            url,
+            HashDomain::Blake3,
+            hashes,
+            max_query_bits,
+            observer,
+        )?;
+        blake3_entries.extend(mapping_snapshot_entries(snapshot));
+    }
+
+    // ── SHA-256 domain (#143) ───────────────────────────────────────────────
+    if caps.serves(HashDomain::Sha256) {
+        // Look up each requested file's interop hash. A file that cannot be
+        // resolved to a SHA-256 — NULL in the DB, an unparseable stored value,
+        // or simply not in the library — is reported in `missing_sha256` and
+        // skipped. Only the NULL case is repairable by a library backfill;
+        // unowned and corrupt entries stay missing regardless.
+        let mut sha_to_blake3: HashMap<String, Hash> = HashMap::new();
+        let mut sha_keys: Vec<Hash> = Vec::new();
+        let mut unparseable_n: u64 = 0;
+        let mut unparseable_samples: Vec<String> = Vec::new();
+        {
+            let db_guard = db.lock_recover();
+            for h in hashes {
+                match db_guard.sha256_of(h)? {
+                    Some(sha_hex) => {
+                        let sha_hex = sha_hex.to_lowercase();
+                        match sha_hex.parse::<Hash>() {
+                            Ok(sha_as_hash) => {
+                                sha_keys.push(sha_as_hash);
+                                sha_to_blake3.insert(sha_hex, *h);
+                            }
+                            Err(_) => {
+                                unparseable_n += 1;
+                                if unparseable_samples.len() < 3 {
+                                    unparseable_samples.push(truncate_for_log(&sha_hex));
+                                }
+                                missing_sha256.push(*h);
+                            }
+                        }
+                    }
+                    None => missing_sha256.push(*h),
+                }
+            }
+        }
+        if unparseable_n > 0 {
+            tracing::warn!(
+                target: "sync",
+                repo = %name,
+                files = unparseable_n,
+                sample = %unparseable_samples.join(", "),
+                "per-file pull: files have an unparseable sha256 stored in the DB \
+                 (data integrity issue); skipping their sha256-domain query"
+            );
+        }
+        if !missing_sha256.is_empty() {
+            tracing::warn!(
+                target: "sync",
+                repo = %name,
+                files = missing_sha256.len(),
+                "per-file pull: some files could not be resolved to a SHA-256 (NULL, \
+                 unparseable stored value, or not in the library); no sha256-domain query \
+                 was issued for them — the NULL case is repairable by a library backfill, \
+                 others are not"
+            );
+        }
+        if !sha_keys.is_empty() {
+            observer.set_domain(Some("sha256"));
+            let snapshot = fetch_scoped_snapshot(
+                client,
+                caps,
+                url,
+                HashDomain::Sha256,
+                &sha_keys,
+                max_query_bits,
+                observer,
+            )?;
+            // Translate sha256-keyed rows back to BLAKE3 identities.
+            let sha_entries = mapping_snapshot_entries(snapshot);
+            sha256_entries.extend(translate_sha256_entries(sha_entries, &sha_to_blake3));
+        }
+    }
+
+    // Coalesce each domain's entries by hash. A single domain can still emit a
+    // hash more than once (bucket responses are not deduplicated), and the
+    // file-scoped merge keys its per-file tag set by file_id, so a duplicate
+    // hash would otherwise have the later group overwrite the earlier one —
+    // the #143 regression. Coalescing is per domain rather than across
+    // domains, since the two are merged separately.
+    let coalesce = |entries: TaggedEntries| -> TaggedEntries {
+        let mut by_hash: HashMap<Hash, Vec<(Tag, Option<String>)>> =
+            HashMap::with_capacity(entries.len());
+        for (hash, tags) in entries {
+            by_hash.entry(hash).or_default().extend(tags);
+        }
+        by_hash.into_iter().collect()
+    };
+    Ok((
+        coalesce(blake3_entries),
+        coalesce(sha256_entries),
+        missing_sha256,
+    ))
+}
+
+/// Preview-only per-file tag lookup across subscribed repos — the tag-session
+/// backend for the `"repo"` tagger plugin. Queries each repo in `repos`
+/// (resolved `(name, max_query_bits)` pairs, priority order) with the same
+/// privacy clamping as a per-file pull, but merges NOTHING: no service rows,
+/// no cursors, no store-generation reconciliation — preview safety is the
+/// same contract `Tagger::tags_for` documents.
+///
+/// Per-repo failures are non-fatal while at least one repo answers (a flaky
+/// second repo must not blank the first's tags); if EVERY repo fails, the
+/// combined error is returned so the session surfaces it on the file's row.
+///
+/// # Errors
+/// Returns an error for a malformed hash, or when no queried repo answered.
+pub fn repo_session_tags_for(
+    db: &Mutex<Db>,
+    caps_cache: &CapsCache,
+    repos: &[(String, u32)],
+    blake3_hex: &str,
+) -> Result<Vec<Tag>> {
+    let hash: Hash = blake3_hex.parse().map_err(|_| anyhow!("bad blake3 hex"))?;
+    let hashes = [hash];
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut tags: Vec<Tag> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut answered = false;
+    for (name, max_query_bits) in repos {
+        let outcome = (|| -> Result<(TaggedEntries, TaggedEntries, Vec<Hash>)> {
+            // Brief lock: resolve the subscribed repo.
+            let svc = {
+                let db = db.lock_recover();
+                db.shared_service_by_name(name)?
+                    .ok_or_else(|| anyhow!("no such repo: {name}"))?
+            };
+            let client = caps_cache.client(&svc.url);
+            let caps = caps_cache
+                .get_or_fetch(svc.id, &svc.url)
+                .with_context(|| format!("handshaking {}", svc.url))?;
+            fetch_repo_entries_for_hashes(
+                db,
+                &client,
+                &caps,
+                name,
+                &svc.url,
+                *max_query_bits,
+                &hashes,
+                &naiad_netproto::NoopObserver,
+            )
+        })();
+        match outcome {
+            Ok((blake3_entries, sha256_entries, _missing)) => {
+                answered = true;
+                for (h, entry_tags) in blake3_entries.into_iter().chain(sha256_entries) {
+                    if h != hash {
+                        continue; // bucket neighbours — never surface them
+                    }
+                    for (tag, _author) in entry_tags {
+                        if seen.insert(tag.to_string()) {
+                            tags.push(tag);
+                        }
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("{name}: {e:#}")),
+        }
+    }
+    if !answered && !errors.is_empty() {
+        anyhow::bail!("{}", errors.join("; "));
+    }
+    tags.sort_unstable_by(|a, b| {
+        a.namespace
+            .cmp(&b.namespace)
+            .then_with(|| a.subtag.cmp(&b.subtag))
+    });
+    Ok(tags)
+}
+
 /// Pull tags for specific owned `hashes` from one subscribed repo — the
 /// per-file counterpart of [`pull_repo`]. Bucketed mode masks the requested
 /// hashes to the same privacy-clamped prefix a full pull would use, so a
@@ -1782,120 +2007,16 @@ pub fn pull_repo_for_hashes(
         }
     }
 
-    // Each domain's entries stay in their own bucket: they are merged
-    // separately, under their own provenance bit (#151), so that neither
-    // domain's authoritative removals touch the other's rows.
-    let mut blake3_entries: TaggedEntries = Vec::new();
-    let mut sha256_entries: TaggedEntries = Vec::new();
-    let mut missing_sha256: Vec<Hash> = Vec::new();
-
-    // ── Native BLAKE3 domain ────────────────────────────────────────────────
-    // Scoped pulls always use the plain (non-incremental) fetch even against an
-    // incremental repo — deltas are keyed to the full-pull cursor, which a
-    // scoped pull must not consume or advance.
-    if caps.serves(HashDomain::Blake3) {
-        observer.set_domain(Some("blake3"));
-        let snapshot = fetch_scoped_snapshot(
-            &client,
-            &caps,
-            &svc.url,
-            HashDomain::Blake3,
-            hashes,
-            max_query_bits,
-            observer,
-        )?;
-        blake3_entries.extend(mapping_snapshot_entries(snapshot));
-    }
-
-    // ── SHA-256 domain (#143) ───────────────────────────────────────────────
-    if caps.serves(HashDomain::Sha256) {
-        // Look up each requested file's interop hash. A file that cannot be
-        // resolved to a SHA-256 — NULL in the DB, an unparseable stored value,
-        // or simply not in the library — is reported in `missing_sha256` and
-        // skipped. Only the NULL case is repairable by a library backfill;
-        // unowned and corrupt entries stay missing regardless.
-        let mut sha_to_blake3: HashMap<String, Hash> = HashMap::new();
-        let mut sha_keys: Vec<Hash> = Vec::new();
-        let mut unparseable_n: u64 = 0;
-        let mut unparseable_samples: Vec<String> = Vec::new();
-        {
-            let db_guard = db.lock_recover();
-            for h in hashes {
-                match db_guard.sha256_of(h)? {
-                    Some(sha_hex) => {
-                        let sha_hex = sha_hex.to_lowercase();
-                        match sha_hex.parse::<Hash>() {
-                            Ok(sha_as_hash) => {
-                                sha_keys.push(sha_as_hash);
-                                sha_to_blake3.insert(sha_hex, *h);
-                            }
-                            Err(_) => {
-                                unparseable_n += 1;
-                                if unparseable_samples.len() < 3 {
-                                    unparseable_samples.push(truncate_for_log(&sha_hex));
-                                }
-                                missing_sha256.push(*h);
-                            }
-                        }
-                    }
-                    None => missing_sha256.push(*h),
-                }
-            }
-        }
-        if unparseable_n > 0 {
-            tracing::warn!(
-                target: "sync",
-                repo = %name,
-                files = unparseable_n,
-                sample = %unparseable_samples.join(", "),
-                "per-file pull: files have an unparseable sha256 stored in the DB \
-                 (data integrity issue); skipping their sha256-domain query"
-            );
-        }
-        if !missing_sha256.is_empty() {
-            tracing::warn!(
-                target: "sync",
-                repo = %name,
-                files = missing_sha256.len(),
-                "per-file pull: some files could not be resolved to a SHA-256 (NULL, \
-                 unparseable stored value, or not in the library); no sha256-domain query \
-                 was issued for them — the NULL case is repairable by a library backfill, \
-                 others are not"
-            );
-        }
-        if !sha_keys.is_empty() {
-            observer.set_domain(Some("sha256"));
-            let snapshot = fetch_scoped_snapshot(
-                &client,
-                &caps,
-                &svc.url,
-                HashDomain::Sha256,
-                &sha_keys,
-                max_query_bits,
-                observer,
-            )?;
-            // Translate sha256-keyed rows back to BLAKE3 identities.
-            let sha_entries = mapping_snapshot_entries(snapshot);
-            sha256_entries.extend(translate_sha256_entries(sha_entries, &sha_to_blake3));
-        }
-    }
-
-    // Coalesce each domain's entries by hash. A single domain can still emit a
-    // hash more than once (bucket responses are not deduplicated), and the
-    // file-scoped merge keys its per-file tag set by file_id, so a duplicate
-    // hash would otherwise have the later group overwrite the earlier one —
-    // the #143 regression. Coalescing is now per domain rather than across
-    // domains, since the two are merged separately.
-    let coalesce = |entries: TaggedEntries| -> TaggedEntries {
-        let mut by_hash: HashMap<Hash, Vec<(Tag, Option<String>)>> =
-            HashMap::with_capacity(entries.len());
-        for (hash, tags) in entries {
-            by_hash.entry(hash).or_default().extend(tags);
-        }
-        by_hash.into_iter().collect()
-    };
-    let blake3_entries = coalesce(blake3_entries);
-    let sha256_entries = coalesce(sha256_entries);
+    let (blake3_entries, sha256_entries, missing_sha256) = fetch_repo_entries_for_hashes(
+        db,
+        &client,
+        &caps,
+        name,
+        &svc.url,
+        max_query_bits,
+        hashes,
+        observer,
+    )?;
 
     // Brief lock: scoped, idempotent, domain-scoped merges — authoritative only
     // for `hashes` within each domain, never touching pull-state / incremental
@@ -4372,6 +4493,89 @@ mod tests {
             outcome.stats.mappings, 2,
             "both domain tags must be counted in mappings: {:?}",
             outcome.stats
+        );
+    }
+
+    /// The repo tagger's session backend: surfaces both domains' tags for the
+    /// file and — preview safety — writes NOTHING (no mappings, no pull-state).
+    #[test]
+    fn repo_session_tags_for_previews_both_domains_without_writing() {
+        use naiad_core::{FileRecord, hash_reader_dual};
+
+        let content = b"repo-session-preview";
+        let (blake3_hash, sha256_hex) = hash_reader_dual(&content[..]).unwrap();
+        let (addr, _snapshot_dir) = spawn_dual_domain_repo(
+            vec![(blake3_hash.to_hex(), "native:blake3-tag".to_string())],
+            &sha256_hex,
+        );
+        let url = format!("http://{addr}");
+
+        let db = Db::open_in_memory().unwrap();
+        db.insert_file(
+            &FileRecord::new(
+                blake3_hash,
+                "/lib/preview.png".into(),
+                content.len() as u64,
+                Some(1),
+            )
+            .with_sha256(sha256_hex.clone()),
+            1,
+        )
+        .unwrap();
+        let _svc = db.add_shared_service("session-repo", &url, None).unwrap();
+        let db = Mutex::new(db);
+        let cache = CapsCache::new();
+
+        let tags = repo_session_tags_for(
+            &db,
+            &cache,
+            &[("session-repo".to_string(), 256)],
+            &blake3_hash.to_hex(),
+        )
+        .unwrap();
+        let tag_strs: Vec<String> = tags.iter().map(std::string::ToString::to_string).collect();
+        assert!(
+            tag_strs.contains(&"native:blake3-tag".to_string()),
+            "blake3-domain tag must be proposed: {tag_strs:?}"
+        );
+        assert!(
+            tag_strs.contains(&"character:samus".to_string()),
+            "sha256-domain tag must be proposed under the blake3 identity: {tag_strs:?}"
+        );
+
+        let guard = db.lock_recover();
+        let fid = guard.file_id_by_hash(&blake3_hash).unwrap().unwrap();
+        assert!(
+            guard.tags_of(fid).unwrap().is_empty(),
+            "preview must write no mappings"
+        );
+    }
+
+    /// When every queried repo fails, the combined per-repo error surfaces so
+    /// the session can show it on the file's row.
+    #[test]
+    fn repo_session_tags_for_errors_when_no_repo_answers() {
+        use naiad_core::hash_reader_dual;
+
+        let db = Db::open_in_memory().unwrap();
+        // Reserved port 1 — connection refused immediately.
+        let _svc = db
+            .add_shared_service("dead-repo", "http://127.0.0.1:1", None)
+            .unwrap();
+        let db = Mutex::new(db);
+        let cache = CapsCache::new();
+        let (blake3_hash, _) = hash_reader_dual(&b"unreachable"[..]).unwrap();
+
+        let err = repo_session_tags_for(
+            &db,
+            &cache,
+            &[("dead-repo".to_string(), 256)],
+            &blake3_hash.to_hex(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("dead-repo:"),
+            "error must name the failing repo: {err:#}"
         );
     }
 

@@ -6,6 +6,7 @@ export type HotkeyAction =
   | { kind: 'cycle'; dir: 1 | -1 }
   | { kind: 'close-tab' }
   | { kind: 'new-gallery' }
+  | { kind: 'tag-files' }
   | { kind: 'activate-index'; n: number }
   | { kind: 'activate-last' }
   | { kind: 'focus-search' }
@@ -26,6 +27,9 @@ export function matchHotkey(e: KeyboardEvent, inEditable: boolean): HotkeyAction
   }
   if (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && e.key === ' ') {
     return inEditable ? null : { kind: 'quick-look' };
+  }
+  if (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 't') {
+    return inEditable ? null : { kind: 'tag-files' };
   }
   if (!e.ctrlKey || e.altKey || e.metaKey) return null;
 

@@ -4,12 +4,17 @@
   import { activity, type JobHandle } from '../lib/activity.svelte';
   import {
     health,
+    listTagSessions,
+    getTagSession,
+    deleteTagSession,
     type WatchStatus,
     type CatchupStatus,
     type WarmupStatus,
     type WarmupPhase,
   } from '../lib/api';
   import { catchup } from '../lib/catchup.svelte';
+  import { tabs } from '../lib/tabs.svelte';
+  import type { TagSessionSummary } from '../lib/types';
   import Icon from './Icon.svelte';
 
   /** How long a finished error/warning keeps the dot lit. The activity store is
@@ -268,6 +273,8 @@
       if (cancelled) return;
       online = res.ok;
       if (!res.ok) {
+        // Daemon offline: clear resume sessions and settle any in-flight jobs.
+        resumeSessions = [];
         // Daemon offline: settle any in-flight jobs so they do not remain
         // 'running' forever, then reset the latches so a fresh run on reconnect
         // is detected and surfaced as a new job.
@@ -300,6 +307,9 @@
         applyWarmupStatus(res.warmup);
         applyCatchupStatus(res.scan, res.warmup);
         catchup.set(res.scan);
+        // Fetch unfinished durable sessions on every poll (§9.3). Fire-and-forget:
+        // the effect has its own cancel guard so stale results are ignored.
+        fetchResumeSessions();
       }
       if (cancelled) return;
       // Poll fast only while the daemon says it is still warming. A pre-#130
@@ -472,6 +482,61 @@
   // thing the user came to look at.
   const entries = $derived(activity.activities.toReversed());
 
+  // Resume list: unfinished durable sessions (§9.3). Fetched when the daemon is
+  // online; replaced with [] on daemon offline. The activity pip does NOT change
+  // color for these (it signals health, not backlog).
+  let resumeSessions = $state<TagSessionSummary[]>([]);
+  let resumeWorking = $state(false);
+
+  /** Relative time label for the resume list (e.g. "2d ago", "3h ago"). */
+  function relTime(unixSec: number): string {
+    const diffSec = Math.floor(Date.now() / 1000) - unixSec;
+    if (diffSec < 60) return 'just now';
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+    return `${Math.floor(diffSec / 86400)}d ago`;
+  }
+
+  async function fetchResumeSessions() {
+    try {
+      const resp = await listTagSessions();
+      resumeSessions = resp.sessions;
+    } catch {
+      // Daemon may not support durable sessions (old daemon) — stay empty.
+      resumeSessions = [];
+    }
+  }
+
+  async function handleResume(s: TagSessionSummary) {
+    if (resumeWorking) return;
+    resumeWorking = true;
+    try {
+      const resp = await getTagSession(s.session_id);
+      // Build minimal FileDto stubs from the hash list — hash is all the session needs.
+      const files = resp.file_hashes.map((h) => ({
+        hash: h, name: h, size: 0, path: '', imported_at: 0,
+        created_at: null, modified_at: null, mime: null,
+      }));
+      tabs.openTagSessionRehydrate(resp, files);
+      // Remove from the resume list so it doesn't re-appear on the next poll.
+      resumeSessions = resumeSessions.filter((x) => x.session_id !== s.session_id);
+      open = false;
+    } catch {
+      // Silently ignore — the row stays in the list.
+    } finally {
+      resumeWorking = false;
+    }
+  }
+
+  async function handleDiscard(s: TagSessionSummary) {
+    try {
+      await deleteTagSession(s.session_id);
+      resumeSessions = resumeSessions.filter((x) => x.session_id !== s.session_id);
+    } catch {
+      // Silently ignore.
+    }
+  }
+
   // Dismissing unmounts the button that holds focus, which would drop focus to
   // <body> — outside the wrapper that owns the Escape handler, and past the
   // focusout guard that ignores a null relatedTarget. Hand focus back first.
@@ -558,7 +623,7 @@
 
   {#if open}
     <div id="activity-panel" class="panel" role="region" aria-label="activity">
-      {#if entries.length === 0}
+      {#if entries.length === 0 && resumeSessions.length === 0}
         <p class="empty">Nothing running.</p>
       {:else}
         <ul>
@@ -591,6 +656,30 @@
                   </div>
                 {/if}
               {/if}
+            </li>
+          {/each}
+          {#each resumeSessions as s (s.session_id)}
+            <li class="resume-li" data-stalled={s.status === 'stalled' || undefined}>
+              <div class="row">
+                <span class="label resume-label">{s.label}</span>
+              </div>
+              <p class="detail">
+                {s.proposals_streamed_pairs}/{s.files_total_pairs} streamed · {relTime(s.updated_at)}
+                {#if s.status === 'stalled'} · stalled{/if}
+              </p>
+              <div class="resume-actions">
+                <button
+                  class="ghost-btn"
+                  type="button"
+                  disabled={resumeWorking || s.status === 'stalled'}
+                  onclick={() => handleResume(s)}
+                >resume</button>
+                <button
+                  class="ghost-btn ghost-discard"
+                  type="button"
+                  onclick={() => handleDiscard(s)}
+                >discard</button>
+              </div>
             </li>
           {/each}
         </ul>
@@ -851,5 +940,44 @@
     display: block;
     height: 100%;
     background: var(--accent);
+  }
+
+  /* Resume session rows (§9.3) — discreet activity-panel idiom, ghost affordances. */
+  .resume-li {
+    opacity: 0.85;
+  }
+  .resume-li[data-stalled] {
+    opacity: 0.5;
+  }
+  .resume-label {
+    font: 500 11.5px/1 var(--mono);
+    color: var(--text-dim);
+  }
+  .resume-actions {
+    display: flex;
+    gap: 6px;
+    margin-top: 5px;
+  }
+  .ghost-btn {
+    height: 20px;
+    padding: 0 7px;
+    border: 1px solid var(--line-soft);
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-faint);
+    font: 500 11px/1 var(--mono);
+    cursor: pointer;
+  }
+  .ghost-btn:hover:not(:disabled) {
+    border-color: var(--accent-deep);
+    color: var(--accent);
+  }
+  .ghost-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+  .ghost-discard:hover:not(:disabled) {
+    border-color: var(--line-soft);
+    color: var(--err);
   }
 </style>

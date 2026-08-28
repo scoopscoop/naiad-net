@@ -13,16 +13,28 @@ export type PullFailureNotice =
  *  tests call this for a fresh instance. */
 export function createPullFailure() {
   let current = $state<PullFailureNotice | null>(null);
+  // A6: the runner hands over a thunk that re-runs the exact pull that failed
+  // (same hashes + callbacks), so the modal can offer "Retry pull" without the
+  // user re-locating and re-triggering the pull. Kept off `current` so the
+  // App-side `{...current}` spread stays a pure data payload (no function props).
+  let retry = $state<(() => void) | null>(null);
   return {
     get current(): PullFailureNotice | null {
       return current;
     },
-    /** Raise a notice, replacing any open one (#228 decision 5: latest wins). */
-    raise(notice: PullFailureNotice): void {
+    /** The retry action for the open notice, or null if none was supplied. */
+    get retry(): (() => void) | null {
+      return retry;
+    },
+    /** Raise a notice, replacing any open one (#228 decision 5: latest wins).
+     *  `onRetry` re-runs the failed pull; null when retry is not applicable. */
+    raise(notice: PullFailureNotice, onRetry?: () => void): void {
       current = notice;
+      retry = onRetry ?? null;
     },
     dismiss(): void {
       current = null;
+      retry = null;
     },
   };
 }

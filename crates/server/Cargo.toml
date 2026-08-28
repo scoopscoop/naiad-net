@@ -46,6 +46,8 @@ blake3.workspace = true
 tower.workspace = true
 http-body.workspace = true
 sysinfo.workspace = true
+csv.workspace = true
+base64.workspace = true
 
 [dev-dependencies]
 # Test-only writer for synthetic Hydrus snapshots; the `[dependencies]` entry

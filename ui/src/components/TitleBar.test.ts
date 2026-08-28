@@ -4,6 +4,8 @@ import TitleBar from './TitleBar.svelte';
 import { tabs } from '../lib/tabs.svelte';
 import * as api from '../lib/api';
 import { DEFAULT_SORT } from '../lib/gallery-sort';
+import { createTagSession, type TagSessionDeps } from '../lib/tag-session.svelte';
+import type { TagSessionApplySummary, TagSessionUnapplySummary } from '../lib/types';
 
 const win = { minimize: vi.fn(), toggleMaximize: vi.fn(), close: vi.fn() };
 vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => win }));
@@ -21,7 +23,7 @@ const file = (hash: string, name: string) => ({
 
 function resetTabs() {
   for (const tab of [...tabs.list]) {
-    if (tab.kind === 'detail') tabs.close(tab.id);
+    if (tab.kind === 'detail' || tab.kind === 'tag-session') tabs.close(tab.id);
   }
   while (tabs.galleryCount > 1) {
     const gallery = [...tabs.list].reverse().find((t) => t.kind === 'gallery');
@@ -460,6 +462,123 @@ describe('TitleBar', () => {
     } finally {
       delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
     }
+  });
+
+  // --- §9.17 tag-session tab progress badge ----------------------------------
+
+  function stubStream() {
+    const calls: { handlers: any }[] = [];
+    const stream: TagSessionDeps['stream'] = (_pluginId, _hashes, handlers) => {
+      calls.push({ handlers });
+      return () => {};
+    };
+    return { stream, calls };
+  }
+
+  function sessionDeps(over: Partial<TagSessionDeps> = {}): TagSessionDeps {
+    return {
+      stream: stubStream().stream,
+      apply: vi.fn(async () => ({ files: 0, mappings_applied: 0, skipped: 0, service_id: 1, origin: 'hydrus' } as TagSessionApplySummary)),
+      unapply: vi.fn(async () => ({ files: 0, mappings_removed: 0, skipped: 0 } as TagSessionUnapplySummary)),
+      knownTags: vi.fn(async () => []),
+      ...over,
+    };
+  }
+
+  /** Push a tag-session tab whose session is driven by an injected stub stream,
+   *  so the badge's live state is controllable (openTagSession would give a real
+   *  idle session with no way to enter the running state). */
+  function pushRunningSession(files = 4) {
+    const st = stubStream();
+    const fs = Array.from({ length: files }, (_, i) => file(`h${i}`, `f${i}.png`));
+    const session = createTagSession(fs, sessionDeps({ stream: st.stream }));
+    session.setMethod('hydrus');
+    const tab = { kind: 'tag-session' as const, id: 90000, files: fs, session, sessionId: null };
+    tabs.list.push(tab);
+    return { tab, session, st };
+  }
+
+  it('shows a live percentage badge on a running tag-session tab', async () => {
+    const { tab, session, st } = pushRunningSession(4);
+    await session.run(); // enters the streaming phase (unitsTotal = 4 files × 1 method)
+    st.calls[0].handlers.onResult({ hash: 'h0', tags: ['a'], index: 1, total: 4 }); // unitsDone = 1
+    const { container } = render(TitleBar);
+    const badge = await vi.waitFor(() => {
+      const b = container.querySelector('.tab .badge.run');
+      if (!b) throw new Error('badge not rendered');
+      return b as HTMLElement;
+    });
+    expect(badge.textContent).toContain('25%');
+    tabs.close(tab.id);
+  });
+
+  it('shows no badge on a settled (idle) tag-session tab', () => {
+    const { tab } = pushRunningSession(4);
+    // Never call run() → session stays idle → tabProgress returns null.
+    const { container } = render(TitleBar);
+    expect(container.querySelector('.tab .badge')).toBeNull();
+    tabs.close(tab.id);
+  });
+
+  // --- §9.24 terminal-outcome badge on a background tab ----------------------
+
+  /** Drive a session through a full run to its terminal state via the injected
+   *  stub, resolving/erroring the given counts then firing onSummary. */
+  async function finishRun(session: any, st: ReturnType<typeof stubStream>, resolved: number, errored: number) {
+    await session.run();
+    const h = st.calls[0].handlers;
+    const total = resolved + errored;
+    // Use the session's real file hashes (h0..) so the store's rowIndexByHash
+    // resolves each event to a row and the tallies actually move.
+    for (let i = 0; i < resolved; i++) h.onResult({ hash: `h${i}`, tags: ['a'], index: i + 1, total });
+    for (let i = 0; i < errored; i++) h.onFileError({ hash: `h${resolved + i}`, message: 'boom', index: resolved + i + 1, total });
+    h.onSummary({});
+  }
+
+  it('shows a "done" outcome badge on a completed background tag-session tab', async () => {
+    const { tab, session, st } = pushRunningSession(4);
+    await finishRun(session, st, 4, 0);
+    // tab is not active (gallery stays active) → outcome badge announces it.
+    const { container } = render(TitleBar);
+    const badge = await vi.waitFor(() => {
+      const b = container.querySelector('.tab .badge.outcome.done');
+      if (!b) throw new Error('outcome badge not rendered');
+      return b as HTMLElement;
+    });
+    expect(badge.textContent).toContain('done');
+    tabs.close(tab.id);
+  });
+
+  it('shows a warn outcome badge with the error count when a run errored', async () => {
+    const { tab, session, st } = pushRunningSession(4);
+    await finishRun(session, st, 2, 2);
+    const { container } = render(TitleBar);
+    const badge = await vi.waitFor(() => {
+      const b = container.querySelector('.tab .badge.outcome.done-warn');
+      if (!b) throw new Error('warn outcome badge not rendered');
+      return b as HTMLElement;
+    });
+    expect(badge.textContent).toContain('2⚠');
+    tabs.close(tab.id);
+  });
+
+  it('hides the outcome badge on the active tab (the reviewer is looking at it)', async () => {
+    const { tab, session, st } = pushRunningSession(4);
+    await finishRun(session, st, 4, 0);
+    tabs.activate(tab.id); // reviewer switches to the finished session
+    const { container } = render(TitleBar);
+    expect(container.querySelector('.tab .badge.outcome')).toBeNull();
+    tabs.close(tab.id);
+  });
+
+  it('clears the outcome once markOutcomeSeen() runs (pane mounted)', async () => {
+    const { tab, session, st } = pushRunningSession(4);
+    await finishRun(session, st, 4, 0);
+    expect(session.outcomeSeen).toBe(false);
+    session.markOutcomeSeen(); // the pane's mounted-and-settled effect
+    const { container } = render(TitleBar);
+    expect(container.querySelector('.tab .badge.outcome')).toBeNull();
+    tabs.close(tab.id);
   });
 
   it('wires the window control buttons', async () => {

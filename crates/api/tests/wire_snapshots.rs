@@ -193,6 +193,8 @@ fn repo_and_submit_dtos() {
             min_query_bits: None,
             advertised_bits: None,
             count: None,
+            detached: false,
+            kept_mappings: None,
         }
     );
     // Both bounds populated (#179): ceiling and floor known.
@@ -205,6 +207,29 @@ fn repo_and_submit_dtos() {
             min_query_bits: Some(16),
             advertised_bits: None,
             count: None,
+            detached: false,
+            kept_mappings: None,
+        }
+    );
+    // Detached row (#240): unsubscribed, tags kept; url empty, no caps fields.
+    assert_json_snapshot!(
+        "repo_dto_detached",
+        RepoDto {
+            name: "vps".into(),
+            url: String::new(),
+            max_query_bits: None,
+            min_query_bits: None,
+            advertised_bits: None,
+            count: None,
+            detached: true,
+            kept_mappings: Some(348_102),
+        }
+    );
+    assert_json_snapshot!(
+        "repo_reattach_req",
+        RepoReattachReq {
+            name: "vps".into(),
+            url: "http://127.0.0.1:9090".into(),
         }
     );
     assert_json_snapshot!("repo_pull_req", RepoPullReq { name: "ptr".into() });
@@ -357,6 +382,15 @@ fn tag_detail_and_block_dtos() {
             origin: None,
         }
     );
+    // Raw provenance row (/api/tags/raw): one per literal stored mapping.
+    assert_json_snapshot!(
+        "raw_tag_dto",
+        RawTagDto {
+            tag: "anthro".into(),
+            service: "my tags".into(),
+            status: "current".into(),
+        }
+    );
     // With a Some origin: the field appears in the wire JSON (not skipped).
     assert_json_snapshot!(
         "tag_detail_dto_with_origin",
@@ -440,7 +474,10 @@ fn plugin_and_import_dtos() {
             name: "Hydrus importer".into(),
             tagger: true,
             processor: false,
-            source: true
+            source: true,
+            kind: "builtin".into(),
+            state: "live".into(),
+            reason: String::new(),
         }
     );
     assert_json_snapshot!(
@@ -462,7 +499,8 @@ fn plugin_and_import_dtos() {
         TaggerLookupReq {
             plugin_id: "hydrus".into(),
             files: vec!["a".repeat(64)],
-            apply: false
+            apply: false,
+            runtime: None,
         }
     );
     assert_json_snapshot!(

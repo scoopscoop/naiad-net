@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createTabs } from './tabs.svelte';
+import { createTagSession, type TagSessionDeps } from './tag-session.svelte';
 import { DEFAULT_SORT, saveSort } from './gallery-sort';
-import type { FileDto } from './types';
+import type { FileDto, TagSessionApplySummary } from './types';
 
 const file = (hash: string, name: string): FileDto => ({
   hash,
@@ -240,5 +241,138 @@ describe('tabs store - uniform model', () => {
     const t = createTabs();
     const g = t.list[0];
     expect(g.kind === 'gallery' && g.loading).toBe(false);
+  });
+
+  it('openTagSession appends and activates a tag-session tab', () => {
+    const t = createTabs();
+    t.openTagSession([{ hash: 'a', name: 'a.png', size: 1, path: 'C:/a.png', imported_at: 0, created_at: null, modified_at: null, mime: null }]);
+    expect(t.activeTagSession?.kind).toBe('tag-session');
+    expect(t.activeTagSession?.files.map((f) => f.hash)).toEqual(['a']);
+  });
+
+  it('close() calls session.cancel() when closing a tag-session tab', () => {
+    const t = createTabs();
+    t.openTagSession([{ hash: 'a', name: 'a.png', size: 1, path: 'C:/a.png', imported_at: 0, created_at: null, modified_at: null, mime: null }]);
+    const tab = t.activeTagSession!;
+    const cancelSpy = vi.spyOn(tab.session, 'cancel');
+    t.close(tab.id);
+    expect(cancelSpy).toHaveBeenCalledOnce();
+    expect(t.activeTagSession).toBeNull();
+  });
+
+  // ---
+  // Close-confirm guardrail tests (#1, #3 regression + new behaviour from the
+  // Tier-1 review).
+  // ---
+
+  const sessionFile = { hash: 'a', name: 'a.png', size: 1, path: 'C:/a.png', imported_at: 0, created_at: null, modified_at: null, mime: null };
+
+  it('(a) requestClose on a dirty session sets pendingClose without closing', () => {
+    const t = createTabs();
+    t.openTagSession([sessionFile]);
+    const tab = t.activeTagSession!;
+    // Inject a proposal so the session is dirty.
+    (tab.session.rows[0] as any).proposals = [{ tag: 't', origin: 'p', selectionIndex: 0, vetoed: false }];
+    t.requestClose(tab.id);
+    expect(t.pendingClose).toBe(tab.id);
+    expect(t.activeTagSession).not.toBeNull();
+  });
+
+  it('(a) confirmClose closes the tab and clears pendingClose', () => {
+    const t = createTabs();
+    t.openTagSession([sessionFile]);
+    const tab = t.activeTagSession!;
+    (tab.session.rows[0] as any).proposals = [{ tag: 't', origin: 'p', selectionIndex: 0, vetoed: false }];
+    t.requestClose(tab.id);
+    expect(t.pendingClose).toBe(tab.id);
+    t.confirmClose();
+    expect(t.pendingClose).toBeNull();
+    expect(t.list.find((x) => x.id === tab.id)).toBeUndefined();
+  });
+
+  it('(a) cancelClose keeps the tab open and clears pendingClose', () => {
+    const t = createTabs();
+    t.openTagSession([sessionFile]);
+    const tab = t.activeTagSession!;
+    (tab.session.rows[0] as any).proposals = [{ tag: 't', origin: 'p', selectionIndex: 0, vetoed: false }];
+    t.requestClose(tab.id);
+    t.cancelClose();
+    expect(t.pendingClose).toBeNull();
+    expect(t.list.find((x) => x.id === tab.id)).toBeDefined();
+  });
+
+  it('(b) requestClose on a clean session (no proposals, not running) closes immediately', () => {
+    const t = createTabs();
+    t.openTagSession([sessionFile]);
+    const tab = t.activeTagSession!;
+    // Session starts idle with no proposals — clean.
+    t.requestClose(tab.id);
+    expect(t.pendingClose).toBeNull();
+    expect(t.list.find((x) => x.id === tab.id)).toBeUndefined();
+  });
+
+  it('(c) partial-apply state (applied=true + failedBatches non-empty) is considered dirty [regression #1]', async () => {
+    // Drive a real createTagSession to partial-apply state (one plugin succeeds,
+    // one fails), then inject it into a tab so requestClose sees the real flags.
+    // We cannot use vi.spyOn with a getter accessor on $state-proxied objects (Svelte
+    // rejects Object.defineProperty with accessor descriptors); the real-API route is
+    // the only reliable approach.
+    const calls: { pluginId: string; handlers: any }[] = [];
+    const stream: TagSessionDeps['stream'] = (pluginId, _hashes, handlers) => {
+      calls.push({ pluginId, handlers });
+      return () => {};
+    };
+    const apply = vi.fn(async (pluginId: string): Promise<TagSessionApplySummary> => {
+      if (pluginId === 'bad') throw new Error('bad');
+      return { files: 1, mappings_applied: 1, skipped: 0, service_id: 1, origin: 'good' };
+    });
+    const session = createTagSession(
+      [sessionFile],
+      { stream, apply, unapply: vi.fn(), knownTags: vi.fn(async () => []) },
+    );
+    session.setMethods(['good', 'bad']);
+    await session.run();
+    const cGood = calls.find((c) => c.pluginId === 'good')!;
+    const cBad  = calls.find((c) => c.pluginId === 'bad')!;
+    cGood.handlers.onResult({ hash: sessionFile.hash, tags: ['tg'], index: 1, total: 1 });
+    cBad.handlers.onResult({ hash: sessionFile.hash, tags: ['tb'], index: 1, total: 1 });
+    cGood.handlers.onSummary({ files: 1, results: 1, no_results: 0, errors: 0 });
+    cBad.handlers.onSummary({ files: 1, results: 1, no_results: 0, errors: 0 });
+    await session.apply(); // good succeeds, bad fails → applied=true, failedBatches.length=1
+
+    expect(session.applied).toBe(true);
+    expect(session.failedBatches).toHaveLength(1);
+
+    // Inject the real partial-apply session into a tab.
+    const t = createTabs();
+    t.openTagSession([sessionFile]);
+    const tab = t.activeTagSession!;
+    // Replacing the session reference works through the $state proxy (plain assignment,
+    // not Object.defineProperty — Svelte allows this).
+    (tab as any).session = session;
+
+    t.requestClose(tab.id);
+    // failedBatches non-empty → dirty → must require confirmation.
+    expect(t.pendingClose).toBe(tab.id);
+  });
+
+  it('(d) requestClose while pendingClose is already set does not repoint the modal [#3]', () => {
+    const t = createTabs();
+    t.openTagSession([sessionFile]);
+    const first = t.activeTagSession!;
+    (first.session.rows[0] as any).proposals = [{ tag: 't', origin: 'p', selectionIndex: 0, vetoed: false }];
+
+    // Open a second dirty session tab.
+    t.openTagSession([{ ...sessionFile, hash: 'b' }]);
+    const second = t.activeTagSession!;
+    (second.session.rows[0] as any).proposals = [{ tag: 'u', origin: 'p', selectionIndex: 0, vetoed: false }];
+
+    // Request close on first — sets pendingClose.
+    t.requestClose(first.id);
+    expect(t.pendingClose).toBe(first.id);
+
+    // A second requestClose on the second tab must not repoint.
+    t.requestClose(second.id);
+    expect(t.pendingClose).toBe(first.id);
   });
 });

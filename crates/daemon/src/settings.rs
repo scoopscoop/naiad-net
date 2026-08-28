@@ -46,7 +46,7 @@ const SCAFFOLD: &str = "\
 [log]
 # Log filter. A bare level (error | warn | info | debug | trace) OR full
 # per-target directives, e.g. \"info,db=debug,scan=debug\" (targets: db, scan,
-# thumb, watch, sync). RUST_LOG overrides this. Takes effect on daemon restart.
+# thumb, watch, sync, plugin). RUST_LOG overrides this. Takes effect on daemon restart.
 # level = \"info\"
 # Auto-open the desktop debug console window at launch (same as passing
 # --console or setting NAIAD_CONSOLE=1). Default: false.
@@ -166,6 +166,27 @@ pub struct Settings {
     /// as "detach everything". `Some(vec![])` would mean an explicit empty list.
     #[serde(default)]
     pub repos: Option<Vec<RepoEntry>>,
+    /// External-plugin settings (M4). Secrets are kept out of this file.
+    #[serde(default)]
+    pub plugins: PluginsSettings,
+}
+
+/// External-plugin settings in `naiad.toml`.
+///
+/// Only non-secret, structural settings (the plugins directory) live here.
+/// Per-plugin schema values are stored in the `plugin_settings` DB table;
+/// secrets are in the OS keyring / `plugins.secrets` file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PluginsSettings {
+    /// Plugins directory. `None` = use the default: `<db_dir>/plugins/`.
+    ///
+    /// Override precedence (first-set-wins):
+    /// 1. `--plugins-dir` CLI flag.
+    /// 2. `NAIAD_PLUGINS_DIR` environment variable.
+    /// 3. This `[plugins] dir` setting.
+    /// 4. Default: `<db_dir>/plugins/`.
+    #[serde(default)]
+    pub dir: Option<String>,
 }
 
 /// Network binding settings. Controls whether the daemon may bind to a
@@ -661,6 +682,7 @@ mod tests {
                 net: NetSettings::default(),
                 privacy: PrivacySettings::default(),
                 repos: None,
+                plugins: PluginsSettings::default(),
             }
         );
     }

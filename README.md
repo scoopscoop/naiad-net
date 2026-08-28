@@ -110,9 +110,13 @@ the background.
 The app uses the system's evergreen WebView2 runtime (standard on Windows 10/11). There is
 no installer and no embedded WebView2.
 
-**What's in the zip:** `naiad-desktop.exe` (the Tauri launcher) and `naiad.exe` (the daemon
-it spawns as a sidecar). Keep them together. The app creates `naiad.db` and `thumbs.db`
-beside the executable on first run — that folder is the whole self-contained, movable app.
+**What's in the zip:** `naiad-desktop.exe` (the Tauri launcher), `naiad.exe` (the daemon
+it spawns as a sidecar), and `plugins/` (the bundled plugins — auto-discovered on first
+run, since the plugin folder lives beside the database). Keep them together. The app
+creates `naiad.db` and `thumbs.db` beside the executable on first run — that folder is
+the whole self-contained, movable app. The bundled plugins are Python scripts, so they
+need a `python3`/`python` on `PATH` to actually run; without one the app works fine and
+the plugins simply stay unavailable.
 
 The window appears immediately on launch: it opens on a bundled loading page that shows the
 daemon's most recent output line while it starts, then navigates to the gallery once the
@@ -197,10 +201,34 @@ options.
 
 ---
 
+## Plugins
+
+Naiad has an external plugin system: a plugin is just a program (any language — the
+flagship one is a Python script) in a folder under `<db_dir>/plugins/`, described by a
+small `plugin.toml`. The daemon spawns it, talks newline-JSON over stdin/stdout, and
+supervises it — a crashing plugin never takes naiad down. Plugins can look up tags for a
+file (`tagger`), act on files (`processor`), or bulk-import mappings (`source`); every
+tag they emit is stamped with a validated *origin* so you can always filter by where a
+tag came from.
+
+Ships with two bundled taggers:
+
+- **booru** (`plugins/booru/` — danbooru/gelbooru SHA-256 lookup, see its
+  [README](plugins/booru/README.md))
+- **rule34** (`plugins/rule34/` — rule34.xxx MD5 lookup via authenticated dapi,
+  see its [README](plugins/rule34/README.md))
+
+Manage plugins with `naiad plugin list|reload|config|tag|import`; write your own
+with the **[plugin authoring guide](docs/plugin-authoring-guide.md)**.
+
+---
+
 ## Diving deeper
 
 - **[Design & architecture](docs/design.md)** — the detailed *why* behind the how: data
   model, search, the distributed tag protocol, safety model, roadmap, and tech stack.
+- **[Plugin authoring guide](docs/plugin-authoring-guide.md)** — write a tagger, processor,
+  or source plugin in any language.
 - **[Quickstart guide](docs/quickstart.md)** — full CLI reference, configuration, and
   advanced setup.
 - **[Logging](docs/logging.md)** — log targets, levels, and persistent file output.

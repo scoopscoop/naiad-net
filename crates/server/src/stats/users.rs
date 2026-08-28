@@ -121,6 +121,15 @@ impl UserCounter {
         g.day_set.insert(h);
     }
 
+    /// Live distinct counts for the *in-progress* windows:
+    /// `(current_hour_count, current_day_count)`. Used by the dashboard so
+    /// "unique users" is visible before the window closes (the persisted
+    /// `users_hour` / `users_day` rows only exist for completed windows).
+    pub(crate) fn snapshot(&self) -> (u64, u64) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (g.hour_set.len() as u64, g.day_set.len() as u64)
+    }
+
     /// Emit completed-window counts and reset crossed windows.
     ///
     /// Returns `(metric, ts, count)` rows to persist:
@@ -212,6 +221,19 @@ mod tests {
             .find(|(m, _, _)| *m == "users_hour")
             .expect("users_hour row present");
         assert_eq!(hour.2, 3);
+    }
+
+    #[test]
+    fn snapshot_reports_in_progress_window_counts() {
+        let uc = UserCounter::new(|| 0, || Some([3u8; 32]));
+        assert_eq!(uc.snapshot(), (0, 0), "empty before any observation");
+        uc.observe(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        uc.observe(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+        uc.observe(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))); // duplicate
+        assert_eq!(uc.snapshot(), (2, 2), "distinct count, live, no roll needed");
+        // Roll the hour only: hour set resets, day set persists.
+        uc.roll(3600);
+        assert_eq!(uc.snapshot(), (0, 2), "hour window reset, day window kept");
     }
 
     #[test]

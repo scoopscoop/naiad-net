@@ -193,7 +193,7 @@ pub async fn spawn_stats(
     let started = Instant::now();
     match crate::stats::http::StatsHttpState::open(&cfg.db_path, started) {
         Ok(state) => {
-            let state = Arc::new(state);
+            let state = Arc::new(state.with_users(Arc::clone(&users)));
             match tokio::net::TcpListener::bind(cfg.listen).await {
                 Ok(listener) => {
                     let router = crate::stats::http::app(state);

@@ -72,3 +72,5 @@ test-output/
 
 # Lavish review artifacts (transient browser review surfaces)
 .lavish/
+node_modules/
+__pycache__/

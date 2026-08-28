@@ -218,6 +218,29 @@ async fn tag_add_list_remove_round_trip() {
 }
 
 #[tokio::test]
+async fn tags_raw_carries_service_provenance() {
+    let (state, _f, _t) = state_with_two_files();
+    let hash = hash_of_a(&state).await;
+
+    let (s1, _) = post(
+        &state,
+        "/api/tags/add",
+        json!({ "file": hash, "tags": ["anthro"] }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+
+    let (s2, body) = get(&state, &format!("/api/tags/raw?file={hash}")).await;
+    assert_eq!(s2, StatusCode::OK);
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["tag"], "anthro");
+    // Seeded local service display name (0002_tags.sql) and literal row status.
+    assert_eq!(rows[0]["service"], "my tags");
+    assert_eq!(rows[0]["status"], "current");
+}
+
+#[tokio::test]
 async fn tag_on_unknown_file_is_bad_request() {
     let (state, _f, _t) = state_with_two_files();
     let (status, _) = post(

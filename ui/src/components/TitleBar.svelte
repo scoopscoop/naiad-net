@@ -3,6 +3,7 @@
   import { tick } from 'svelte';
   import { tabs, type GalleryTab, type Tab } from '../lib/tabs.svelte';
   import { thumbUrl } from '../lib/api';
+  import { tabProgress, tabOutcome } from '../lib/tag-tab-progress';
   import Icon from './Icon.svelte';
   import Logo from './Logo.svelte';
   import ActivityIndicator from './ActivityIndicator.svelte';
@@ -23,7 +24,7 @@
   const menuRows = $derived(
     tabs.list.map((tab) => ({
       tab,
-      closable: tab.kind === 'detail' || tabs.galleryCount > 1,
+      closable: tab.kind !== 'gallery' || tabs.galleryCount > 1,
     })),
   );
 
@@ -130,7 +131,7 @@
 
   async function closeFromStrip(id: number) {
     const wasOpen = menuOpen;
-    tabs.close(id);
+    tabs.requestClose(id);
     if (!wasOpen) return;
     await tick();
     updateOverflow();
@@ -149,7 +150,7 @@
 
   async function closeFromMenu(id: number) {
     const position = tabs.list.findIndex((t) => t.id === id);
-    tabs.close(id);
+    tabs.requestClose(id);
     await tick();
     updateOverflow();
     await tick();
@@ -232,7 +233,9 @@
   }
 
   function tabLabel(tab: Tab): string {
-    return tab.kind === 'gallery' ? galleryLabel(tab) : tab.file.name;
+    if (tab.kind === 'gallery') return galleryLabel(tab);
+    if (tab.kind === 'tag-session') return tab.files.length === 1 ? 'tag: 1 file' : `tag: ${tab.files.length} files`;
+    return tab.file.name;
   }
 
   $effect(() => {
@@ -312,13 +315,57 @@
             </button>
           {/if}
         </div>
-      {:else}
+      {:else if tab.kind === 'detail'}
         <div class="tab detail" class:active={tabs.activeId === tab.id} data-tab-id={tab.id}>
           <button class="tab-main" onclick={(e) => activateFromStrip(tab.id, e)}>
             <img class="chip" src={thumbUrl(tab.file.hash)} alt="" />
             <span class="name">{tab.file.name}</span>
           </button>
           <button class="x" aria-label={`close ${tab.file.name}`} onclick={() => closeFromStrip(tab.id)}>
+            <Icon name="close" size={16} />
+          </button>
+        </div>
+      {:else}
+        {@const prog = tabProgress(tab.session)}
+        {@const outcome = prog || tabs.activeId === tab.id ? null : tabOutcome({
+          running: tab.session.running,
+          preparing: tab.session.preparing,
+          hydrating: tab.session.hydrating,
+          completed: tab.session.completed,
+          error: tab.session.error,
+          errored: tab.session.runTally.errored,
+          withTags: tab.session.runTally.withTags,
+          noNew: tab.session.runTally.noNew,
+          outcomeSeen: tab.session.outcomeSeen,
+        })}
+        <div class="tab detail" class:active={tabs.activeId === tab.id} data-tab-id={tab.id}>
+          <button class="tab-main" onclick={(e) => activateFromStrip(tab.id, e)}>
+            <span class="ico"><Icon name="tag" size={14} /></span>
+            <span class="name">{tabLabel(tab)}</span>
+            {#if prog}
+              <!-- Live run progress so a long tagging job stays visibly alive
+                   from the tab strip even while another tab is active (§9.17). -->
+              <span
+                class="badge {prog.phase}"
+                class:indeterminate={prog.fraction === null}
+                title={prog.title}
+                aria-label={prog.title}
+              >
+                {#if prog.fraction !== null}
+                  <span class="badge-fill" style={`width:${Math.round(prog.fraction * 100)}%`}></span>
+                {/if}
+                <span class="badge-text">{prog.label}</span>
+              </span>
+            {:else if outcome}
+              <!-- Terminal outcome badge: a long run that finished (or failed)
+                   while the reviewer was on another tab announces itself from the
+                   strip; dismissed the moment they view the pane (§9.24). -->
+              <span class="badge outcome {outcome.phase}" title={outcome.title} aria-label={outcome.title}>
+                <span class="badge-text">{outcome.label}</span>
+              </span>
+            {/if}
+          </button>
+          <button class="x" aria-label={`close ${tabLabel(tab)}`} onclick={() => closeFromStrip(tab.id)}>
             <Icon name="close" size={16} />
           </button>
         </div>
@@ -367,8 +414,10 @@
               >
                 {#if row.tab.kind === 'gallery'}
                   <span class="menu-icon"><Icon name="grid" size={14} /></span>
-                {:else}
+                {:else if row.tab.kind === 'detail'}
                   <img class="chip" src={thumbUrl(row.tab.file.hash)} alt="" />
+                {:else}
+                  <span class="menu-icon"><Icon name="tag" size={14} /></span>
                 {/if}
                 <span class="menu-name">{tabLabel(row.tab)}</span>
               </button>
@@ -589,6 +638,67 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  /* Live run-progress badge on a tag-session tab (§9.17). A determinate run
+     shows a percentage over a tonal accent fill; the pre-stream/reconnect
+     phases render a soft pulsing pill instead of a bar. */
+  .badge {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    min-width: 30px;
+    height: 15px;
+    padding: 0 5px;
+    border-radius: 4px;
+    overflow: hidden;
+    background: var(--raise);
+    color: var(--text-mute);
+    font: 500 10px/1 var(--mono);
+  }
+  .badge-fill {
+    position: absolute;
+    inset: 0 auto 0 0;
+    background: color-mix(in oklab, var(--accent) 32%, transparent);
+  }
+  .badge-text {
+    position: relative;
+  }
+  .badge.run .badge-text {
+    color: var(--text);
+  }
+  .badge.reconnect {
+    color: var(--warn);
+  }
+  .badge.indeterminate {
+    animation: badge-pulse 1.6s ease-in-out infinite;
+  }
+  /* Terminal-outcome badge (§9.24): a settled run's result on a background tab.
+     'done' is a quiet accent tick; a run with row errors or a stream failure
+     reads in the warn ink so a mass-failure is legible at a glance. */
+  .badge.outcome.done {
+    background: color-mix(in oklab, var(--accent) 18%, var(--raise));
+  }
+  .badge.outcome.done .badge-text {
+    color: var(--accent);
+  }
+  .badge.outcome.done-warn,
+  .badge.outcome.failed {
+    background: color-mix(in oklab, var(--warn) 20%, var(--raise));
+  }
+  .badge.outcome.done-warn .badge-text,
+  .badge.outcome.failed .badge-text {
+    color: var(--warn);
+  }
+  @keyframes badge-pulse {
+    0%,
+    100% {
+      opacity: 0.55;
+    }
+    50% {
+      opacity: 1;
+    }
   }
   .x {
     display: flex;

@@ -1,0 +1,19 @@
+# Fixture plugin — in-repo, for protocol-conformance tests.
+# Not installed into a user plugins dir; tests point directly at this dir.
+
+[plugin]
+id          = "fixture"
+name        = "Fixture Plugin"
+version     = "0.1.0"
+description = "In-repo test fixture that exercises every PluginHost code path."
+protocol    = 1
+origin      = "fixture"
+
+[entry]
+runtime = "python"
+script  = "entry.py"
+
+[capabilities]
+tagger    = true
+processor = true
+source    = true

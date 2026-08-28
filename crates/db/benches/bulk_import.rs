@@ -5,7 +5,7 @@
 //! (`author IS NULL`) mapping insert now bumps *two* version counters
 //! (`trust_score_version` from 0021, `relation_graph_version` from 0016+0022)
 //! instead of one. The Hydrus importer inserts exactly this shape: many local
-//! rows, in bulk, inside one transaction (`Db::apply_hydrus_mappings`).
+//! rows, in bulk, inside one transaction (`Db::apply_mappings_batch`).
 //!
 //! Per maxim #12 ("optimize when a benchmark says so"), this measures the
 //! real cost before deciding whether to batch/defer the version bump.
@@ -46,7 +46,7 @@ fn bench_bulk_import(c: &mut Criterion) {
                     .map(|i| (fid, Tag::parse(&format!("bulk:t{}", base + i)).unwrap()))
                     .collect::<Vec<_>>()
             },
-            |items| black_box(db.apply_hydrus_mappings(svc, &items).unwrap()),
+            |items| black_box(db.apply_mappings_batch(svc, &items).unwrap()),
             BatchSize::LargeInput,
         )
     });

@@ -1,0 +1,9 @@
+---
+source: crates/api/tests/wire_snapshots.rs
+expression: "RawTagDto\n{ tag: \"anthro\".into(), service: \"my tags\".into(), status: \"current\".into(), }"
+---
+{
+  "tag": "anthro",
+  "service": "my tags",
+  "status": "current"
+}

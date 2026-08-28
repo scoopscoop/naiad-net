@@ -7,10 +7,14 @@
     repos?: string[];
     message: string;
     ondismiss: () => void;
+    /** A6: re-run the failed pull. When present, a "Retry pull" CTA is shown and
+     *  becomes the primary/autofocused action. Absent → dismiss-only (old flow). */
+    onretry?: () => void;
   }
-  let { kind, repos = [], message, ondismiss }: Props = $props();
+  let { kind, repos = [], message, ondismiss, onretry }: Props = $props();
 
   let dismissEl = $state<HTMLButtonElement | undefined>();
+  let retryEl = $state<HTMLButtonElement | undefined>();
   // The element that had focus when this overlay opened; restored on destroy.
   let previousFocus: HTMLElement | null = null;
 
@@ -22,7 +26,9 @@
     // button that disabled itself); restoring to body is a no-op at best.
     const active = document.activeElement as HTMLElement | null;
     previousFocus = active !== document.body ? active : null;
-    dismissEl?.focus();
+    // Prefer the Retry CTA when offered so Enter re-runs the pull rather than
+    // dismissing; otherwise the sole Dismiss button (unchanged dismiss-only flow).
+    (retryEl ?? dismissEl)?.focus();
   });
 
   onDestroy(() => {
@@ -55,9 +61,15 @@
   tabindex="-1"
   use:trapFocus
   onkeydown={(e) => {
-    // Both Escape and Enter dismiss: with one action the mapping is unambiguous
-    // and satisfies keyboard-first without modifier gymnastics (#228 decision 4).
-    if (e.key === 'Escape' || e.key === 'Enter') {
+    // Escape always dismisses. Enter: with no retry action the mapping stays
+    // unambiguous single-action dismiss (#228 decision 4); with a "Retry pull"
+    // CTA present, let Enter activate the focused button natively (retry by
+    // default) instead of force-dismissing next to the copyable error (A6).
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      ondismiss();
+    } else if (e.key === 'Enter' && !onretry) {
       e.preventDefault();
       e.stopPropagation();
       ondismiss();
@@ -82,7 +94,11 @@
   {/if}
 
   <div class="actions">
-    <button class="btn-cta" bind:this={dismissEl} onclick={ondismiss}>Dismiss</button>
+    <button class="btn-dismiss" bind:this={dismissEl} onclick={ondismiss}>Dismiss</button>
+    {#if onretry}
+      <!-- A6: primary CTA re-runs the exact pull that failed (same files). -->
+      <button class="btn-cta" bind:this={retryEl} onclick={onretry}>Retry pull</button>
+    {/if}
   </div>
 </div>
 
@@ -135,7 +151,26 @@
     gap: 8px;
     margin-top: 2px;
   }
-  /* Single CTA — Dusk Periwinkle gradient fill */
+  /* Outline secondary — the Dismiss workhorse (mirrors ReportModal .btn-cancel) */
+  .btn-dismiss {
+    height: 32px;
+    padding: 0 14px;
+    background: var(--ink-900);
+    border: 1px solid var(--line-soft);
+    border-radius: 8px;
+    color: var(--accent);
+    font: 600 12px/1 var(--mono);
+    cursor: pointer;
+    transition: border-color 0.15s;
+  }
+  .btn-dismiss:hover {
+    border-color: var(--accent);
+  }
+  .btn-dismiss:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  /* Primary CTA — Dusk Periwinkle gradient fill */
   .btn-cta {
     height: 32px;
     padding: 0 14px;

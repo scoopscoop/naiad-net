@@ -16,7 +16,8 @@ use axum::{
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 
-use crate::stats::store::{Range, query_payload_conn};
+use crate::stats::store::{Range, UsersNow, query_payload_conn};
+use crate::stats::users::UserCounter;
 
 // ── State ──────────────────────────────────────────────────────────────────────
 
@@ -29,6 +30,9 @@ pub struct StatsHttpState {
     /// not be `Send + Sync` without the guard.
     pub(crate) ro_conn: Mutex<Connection>,
     pub(crate) started: Instant,
+    /// Live user-counter handle for in-progress-window counts; `None` when the
+    /// state is built over a bare db file (tests, tooling).
+    pub(crate) users: Option<Arc<UserCounter>>,
 }
 
 impl StatsHttpState {
@@ -45,7 +49,15 @@ impl StatsHttpState {
         Ok(Self {
             ro_conn: Mutex::new(conn),
             started,
+            users: None,
         })
+    }
+
+    /// Attach the live [`UserCounter`] so `/api/stats` can report the
+    /// in-progress hour/day unique counts (`users_now` + a live series point).
+    pub(crate) fn with_users(mut self, users: Arc<UserCounter>) -> Self {
+        self.users = Some(users);
+        self
     }
 }
 
@@ -92,6 +104,15 @@ async fn api_stats(State(st): State<Arc<StatsHttpState>>, Query(q): Query<RangeQ
         .unwrap_or_default()
         .as_secs() as i64;
 
+    // Snapshot the live in-progress-window unique counts before the blocking
+    // query; appended to the payload afterwards so the dashboard shows "today
+    // so far" instead of only completed windows.
+    let users_now = st
+        .users
+        .as_ref()
+        .map(|u| u.snapshot())
+        .map(|(hour, day)| UsersNow { hour, day });
+
     let st2 = Arc::clone(&st);
     let result = tokio::task::spawn_blocking(move || {
         let conn = st2.ro_conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -106,7 +127,24 @@ async fn api_stats(State(st): State<Arc<StatsHttpState>>, Query(q): Query<RangeQ
     .await;
 
     match result {
-        Ok(Ok(payload)) => Json(payload).into_response(),
+        Ok(Ok(mut payload)) => {
+            if let Some(now) = users_now {
+                payload.users_now = Some(now);
+                // Append the live partial-window points so the charts include
+                // the current hour/day; the page renders them as provisional.
+                payload
+                    .series
+                    .entry("users_hour".to_owned())
+                    .or_default()
+                    .push((generated_at, now.hour as f64));
+                payload
+                    .series
+                    .entry("users_day".to_owned())
+                    .or_default()
+                    .push((generated_at, now.day as f64));
+            }
+            Json(payload).into_response()
+        }
         Ok(Err(e)) => {
             tracing::warn!(target: "stats", error = %e, "stats query failed");
             err_500()

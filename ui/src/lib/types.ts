@@ -40,6 +40,15 @@ export interface ScanProgress {
  *  the shared service names that supply it for this file. `presence` is which of
  *  this client's services carry the tag; `services` is empty when presence is
  *  "local". Used by the ghost-reject flow. */
+/** Mirror of `naiad_api::RawTagDto` — one literal stored mapping row: the tag,
+ *  the display name of the service storing it, and the row status. A tag stored
+ *  by N services appears in N rows. Feeds the raw list's provenance menu. */
+export interface RawTagRow {
+  tag: string;
+  service: string;
+  status: string;
+}
+
 export interface TagDetail {
   tag: string;
   presence: 'local' | 'pulled' | 'both';
@@ -50,6 +59,67 @@ export interface TagDetail {
   /** Generation source (ADR 0026): the tool that made this tag, e.g. 'hydrus'
    *  or 'wd14-tagger'. Absent = manual/local. Read-only display metadata. */
   origin?: string;
+}
+
+/** Mirror of `naiad_api::TagSessionResult` — one method's proposed tags for one
+ *  file. `tags` empty = no-results. */
+export interface TagSessionResult {
+  hash: string;
+  tags: string[];
+  index: number;
+  total: number;
+}
+
+/** Mirror of `naiad_api::TagSessionFileError` — the method errored for one file
+ *  (non-fatal; the run continues). */
+export interface TagSessionFileError {
+  hash: string;
+  message: string;
+  index: number;
+  total: number;
+}
+
+/** Mirror of `naiad_api::TagSessionRunSummary` — terminal run tally. */
+export interface TagSessionRunSummary {
+  files: number;
+  results: number;
+  no_results: number;
+  errors: number;
+}
+
+/** Mirror of `naiad_api::TagSessionApplyFile` — one curated file for apply. */
+export interface TagSessionApplyFile {
+  hash: string;
+  tags: string[];
+}
+
+/** Mirror of `naiad_api::TagSessionApplySummary`. */
+export interface TagSessionApplySummary {
+  files: number;
+  mappings_applied: number;
+  skipped: number;
+  service_id: number;
+  origin: string | null;
+  inserted?: TagSessionApplyFile[];
+}
+
+/** Mirror of `naiad_api::TagSessionUnapplySummary`. */
+export interface TagSessionUnapplySummary {
+  files: number;
+  mappings_removed: number;
+  skipped: number;
+}
+
+/** A pickable method in the tag-session header: a Tagger-capable plugin. */
+export interface TaggerMethod {
+  id: string;
+  name: string;
+  /**
+   * Plugin origin ("builtin" | "external"), mirrored from `PluginDto.kind`.
+   * Lets the header caption external taggers — whose ids are not the built-in
+   * `hydrus`/`repo` — instead of leaving them with no source context at all.
+   */
+  kind?: string;
 }
 
 /** One tag in a relation section — tag text plus how many files share the relation. */
@@ -97,6 +167,11 @@ export interface RepoDto {
   /** Distinct-hash count from cached caps. Drives crowd↔bits conversion and
    *  download estimate. None → bits-only control with no size estimate. */
   count?: number;
+  /** True for a detached service (#240): unsubscribed but keeping the tags it
+   *  contributed. `url` is empty and no caps fields are populated. */
+  detached?: boolean;
+  /** For a detached service: the number of mapping rows it still contributes. */
+  kept_mappings?: number;
 }
 
 /** Mirror of `naiad_api::FilePullRepoResult` — one repo's per-file pull outcome. */
@@ -121,6 +196,41 @@ export interface PluginDto {
   tagger: boolean;
   processor: boolean;
   source: boolean;
+  /** "builtin" | "external" */
+  kind: string;
+  /** "unspawned" | "live" | "failed" | "quarantined" */
+  state: string;
+  /**
+   * Last spawn/handshake/request failure reason for a "failed"/"quarantined"
+   * external plugin; empty for healthy/built-in plugins. Optional so older
+   * daemons (no `reason` field) still deserialize.
+   */
+  reason?: string;
+}
+
+/** Mirror of `naiad_api::PluginSettingDto`. */
+export interface PluginSettingDto {
+  key: string;
+  /** "string" | "int" | "bool" | "enum" (serde-renamed from Rust `ty`). */
+  type: string;
+  secret: boolean;
+  runtime: boolean;
+  required: boolean;
+  description: string;
+  /** Present only for enum; absent → treat as []. */
+  values?: string[];
+  /** Resolved value as a string (secrets in plaintext), or null when unset with no default. */
+  value: string | null;
+  is_default: boolean;
+  /** Int bounds from the manifest; absent for non-int. */
+  min?: number | null;
+  max?: number | null;
+}
+
+/** Mirror of `naiad_api::PluginConfigResponse`. */
+export interface PluginConfigResponse {
+  plugin_id: string;
+  settings: PluginSettingDto[];
 }
 
 /** One file's tag candidates from a tagger plugin lookup. */
@@ -329,5 +439,72 @@ export interface BackupSummary {
   bytes: number;
   /** Wall-clock duration of the backup in milliseconds. */
   duration_ms: number;
+}
+
+// ── Tag session lifecycle DTOs (spec 2026-08-25-tag-session-resilience, M5) ──
+
+/** Mirror of `naiad_api::TagSessionCreateResp` — returned by POST /api/tagger/session. */
+export interface TagSessionCreateResp {
+  session_id: number;
+}
+
+/** Mirror of `naiad_api::TagSessionSummary` — one entry in the resume list. */
+export interface TagSessionSummary {
+  session_id: number;
+  label: string;
+  file_count: number;
+  plugin_ids: string[];
+  /** "active" | "applied" | "stalled" */
+  status: string;
+  created_at: number;
+  updated_at: number;
+  /** How many (file, plugin) pairs have finished streaming for this session. */
+  proposals_streamed_pairs: number;
+  /** Total expected pairs: file_count × plugin_ids.length. */
+  files_total_pairs: number;
+  /** Total proposal rows in the session. */
+  proposals_total: number;
+}
+
+/** Mirror of `naiad_api::TagSessionListResp` — GET /api/tagger/sessions response. */
+export interface TagSessionListResp {
+  sessions: TagSessionSummary[];
+}
+
+/** Mirror of `naiad_api::TagSessionProposalDto` — one proposed tag inside a rehydrated pair. */
+export interface TagSessionProposalDto {
+  tag: string;
+  vetoed: boolean;
+  applied: boolean;
+}
+
+/** Mirror of `naiad_api::TagSessionPair` — one (file, plugin) pair with its cursor outcome. */
+export interface TagSessionPair {
+  file_hash: string;
+  plugin_id: string;
+  /** "done" | "error" */
+  outcome: string;
+  error_msg?: string;
+  proposals: TagSessionProposalDto[];
+}
+
+/** Mirror of `naiad_api::TagSessionGetResp` — GET /api/tagger/session/{id} rehydrate response. */
+export interface TagSessionGetResp {
+  session_id: number;
+  file_hashes: string[];
+  plugin_ids: string[];
+  /** "active" | "applied" | "stalled" */
+  status: string;
+  label: string;
+  /** One entry per (file, plugin) pair that has finished streaming. */
+  pairs: TagSessionPair[];
+}
+
+/** Mirror of `naiad_api::TagSessionVeto` — one veto-state change in a curation batch. */
+export interface TagSessionVeto {
+  file_hash: string;
+  plugin_id: string;
+  tag: string;
+  vetoed: boolean;
 }
 

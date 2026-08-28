@@ -10,10 +10,16 @@
 //!
 //! `insert_defs_hashes` and `insert_defs_tags` are bare statement executors
 //! that require the caller to hold an outer transaction (fast batch via
-//! `conn().unchecked_transaction()`). `write_tag_set`, `apply_mutations`, and
-//! `set_flag` each execute a single statement and are self-transacting (SQLite
-//! autocommit per statement) — callers that batch many of them should wrap in
-//! an outer transaction themselves.
+//! `conn().unchecked_transaction()`). `write_tag_set` and `set_flag` each
+//! execute a single statement and are self-transacting (SQLite autocommit per
+//! statement) — callers that batch many of them should wrap in an outer
+//! transaction themselves. `apply_mutations` is a read-modify-write across two
+//! statements (SELECT via `read_tag_set`, then INSERT/DELETE via
+//! `write_tag_set`) and is NOT atomic on its own; callers that need atomicity
+//! must hold an outer transaction. `merge_tag_ids` delegates to
+//! `apply_mutations` and shares the same contract: not atomic standalone; must
+//! run inside the caller's chunk transaction under single-writer ingest, same
+//! contract as `write_ingest_checkpoint`.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -29,6 +35,19 @@ pub const SIDECAR_SCHEMA_VERSION: i64 = 1;
 
 /// The only shipped hash-key width: full 32-byte sha256 (spec §"Hash key width").
 pub const HASH_KEY_WIDTH_FULL: i64 = 32;
+
+/// `sync_state` key labelling an attribution sidecar's single datasource origin
+/// (#264). Written once on create; a reopen with a different `--origin` is a hard
+/// error. Absent on a PTR sidecar (whose tags serve origin-less).
+pub const SIDECAR_ORIGIN_KEY: &str = "sidecar_origin";
+/// `sync_state` key holding the resumable ingest checkpoint JSON (#264).
+pub const INGEST_CKPT_KEY: &str = "ingest_ckpt";
+/// Cap on the in-memory tag→id intern cache during ingest. `<site> id:` tags are
+/// unique per row and never re-hit, so the cache exists only to spare the hot
+/// `artist:`/`posted:` tags a DB round-trip; clearing it at the cap simply lets
+/// them repopulate. Correctness never depends on the cache — `intern_tag`'s
+/// `ON CONFLICT(tag)` get-or-create against `defs_tags` is authoritative.
+pub const TAG_CACHE_CAP: usize = 1 << 20;
 
 /// Chunk size for `IN (...)` defs lookups, safe under the legacy 999-var limit.
 const DEFS_LOOKUP_CHUNK: usize = 900;
@@ -186,6 +205,7 @@ impl Sidecar {
         let conn = Connection::open(path)
             .with_context(|| format!("creating sidecar {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.set_prepared_statement_cache_capacity(32);
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::apply_writer_pragmas(&conn)?;
         conn.execute_batch(DDL).context("creating sidecar schema")?;
@@ -207,6 +227,7 @@ impl Sidecar {
         let conn = Connection::open(path)
             .with_context(|| format!("opening sidecar {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.set_prepared_statement_cache_capacity(32);
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::apply_writer_pragmas(&conn)?;
         let me = Self { conn };
@@ -469,11 +490,8 @@ impl Sidecar {
     pub fn read_tag_set(&self, hash: &[u8; 32]) -> anyhow::Result<Vec<u64>> {
         let blob: Option<Vec<u8>> = self
             .conn
-            .query_row(
-                "SELECT tag_ids FROM bucket_map WHERE hash = ?1",
-                [&hash[..]],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT tag_ids FROM bucket_map WHERE hash = ?1")?
+            .query_row([&hash[..]], |r| r.get(0))
             .optional()?;
         match blob {
             None => Ok(Vec::new()),
@@ -488,17 +506,18 @@ impl Sidecar {
         let hp = hex::encode(&hash[..6]);
         if ids.is_empty() {
             self.conn
-                .execute("DELETE FROM bucket_map WHERE hash = ?1", [&hash[..]])
+                .prepare_cached("DELETE FROM bucket_map WHERE hash = ?1")?
+                .execute([&hash[..]])
                 .with_context(|| format!("deleting bucket_map row {hp}"))?;
             return Ok(());
         }
         let packed = pack_tag_ids(ids);
         self.conn
-            .execute(
+            .prepare_cached(
                 "INSERT INTO bucket_map (hash, tag_ids) VALUES (?1, ?2)
              ON CONFLICT(hash) DO UPDATE SET tag_ids = excluded.tag_ids",
-                rusqlite::params![&hash[..], packed],
-            )
+            )?
+            .execute(rusqlite::params![&hash[..], packed])
             .with_context(|| format!("upserting bucket_map row {hp}"))?;
         Ok(())
     }
@@ -506,12 +525,16 @@ impl Sidecar {
     /// Apply an in-wire-order list of `(service_tag_id, is_delete)` mutations to
     /// one hash: read the set once, mutate in order, persist once (reap if empty).
     /// Deletes of an absent id and adds of a present id are no-ops (idempotent).
+    ///
+    /// Returns the number of ids **newly added** by this call (0 on an idempotent
+    /// re-apply where every add id was already present).
     pub fn apply_mutations(
         &self,
         hash: &[u8; 32],
         mutations: &[(u64, bool)],
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<usize> {
         let mut set: Vec<u64> = self.read_tag_set(hash)?;
+        let mut newly_added: usize = 0;
         for &(id, is_delete) in mutations {
             if is_delete {
                 if let Ok(pos) = set.binary_search(&id) {
@@ -519,9 +542,11 @@ impl Sidecar {
                 }
             } else if let Err(pos) = set.binary_search(&id) {
                 set.insert(pos, id);
+                newly_added += 1;
             }
         }
-        self.write_tag_set(hash, &set)
+        self.write_tag_set(hash, &set)?;
+        Ok(newly_added)
     }
 
     // ── Stats count helpers (bridge gauges, #235/#236) ────────────────────────
@@ -934,6 +959,186 @@ impl Sidecar {
             v.dedup();
         }
         Ok((out, spent))
+    }
+}
+
+// ── Attribution-sidecar write primitives (#264) ───────────────────────────────
+
+impl Sidecar {
+    /// Open (or create) an *attribution sidecar* at `path` for datasource
+    /// `origin` (#264). Creates the schema-v1 sidecar (idempotent), ensures the
+    /// unique `defs_tags(tag)` index the interner needs, and stamps
+    /// `sidecar_origin`: absent → set it; present and equal → reuse; present and
+    /// different → hard error. One sidecar = one datasource = one origin.
+    ///
+    /// # Errors
+    /// Returns an error on a create/validate failure or an origin mismatch.
+    pub fn open_or_create_attribution(
+        path: impl AsRef<Path>,
+        origin: &str,
+    ) -> anyhow::Result<Self> {
+        let path = path.as_ref();
+        let me = Self::create(path)?;
+        // Additive to THIS file only (never the PTR sidecar): lets the interner
+        // do an O(log n) get-or-create instead of a full defs_tags scan, and
+        // makes a re-run byte-identical (stable ids). Readers ignore indexes;
+        // SIDECAR_SCHEMA_VERSION is unchanged.
+        me.conn
+            .execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS idx_defs_tags_tag ON defs_tags(tag);")
+            .context("creating defs_tags(tag) unique index on attribution sidecar")?;
+        // Guard: refuse silent adoption of a populated origin-less (PTR) sidecar.
+        // An existing file with NO `sidecar_origin` stamp but with `bucket_map`
+        // rows is a populated PTR sidecar — stamping it as an attribution sidecar
+        // would corrupt the datasource contract. An origin-less empty file is the
+        // fresh-create path and keeps current behavior.
+        if me.get_flag(SIDECAR_ORIGIN_KEY)?.is_none() {
+            let bucket_rows: i64 = me
+                .conn
+                .query_row("SELECT COUNT(*) FROM bucket_map", [], |r| r.get(0))
+                .context("checking bucket_map for PTR adoption guard")?;
+            if bucket_rows > 0 {
+                bail!(
+                    "refusing to stamp {} as an attribution sidecar: the file has no \
+                     sidecar_origin stamp but contains {} populated bucket_map rows — \
+                     this looks like a PTR sidecar. Use a separate --sidecar file for \
+                     attribution ingest.",
+                    path.display(),
+                    bucket_rows
+                );
+            }
+        }
+        match me.get_flag(SIDECAR_ORIGIN_KEY)? {
+            None => me.set_flag(SIDECAR_ORIGIN_KEY, origin)?,
+            Some(existing) if existing == origin => {}
+            Some(existing) => bail!(
+                "attribution sidecar {} was built for origin {existing:?}, but this run \
+                 uses --origin {origin:?}; refusing to mix datasources in one sidecar \
+                 (use a separate --sidecar file per origin)",
+                path.display()
+            ),
+        }
+        Ok(me)
+    }
+
+    /// The datasource origin stamped on this sidecar, or `None` for a PTR sidecar.
+    ///
+    /// # Errors
+    /// Returns an error if the `sync_state` read fails.
+    pub fn origin(&self) -> anyhow::Result<Option<String>> {
+        self.get_flag(SIDECAR_ORIGIN_KEY)
+    }
+
+    /// Get-or-create the `service_tag_id` for `tag`, caching hot tags in `cache`.
+    ///
+    /// Authoritative path: `INSERT … ON CONFLICT(tag) … RETURNING service_tag_id`
+    /// (needs `idx_defs_tags_tag`; the `service_tag_id` rowid auto-assigns on
+    /// insert). Stable across runs, so a re-run re-derives byte-identical packed
+    /// rows. `cache` is a pure perf optimization, cleared at `TAG_CACHE_CAP`.
+    ///
+    /// For high-cardinality per-row-unique tags (e.g. `<site> id:N`) use
+    /// [`Self::intern_tag_uncached`] instead to avoid polluting the cache.
+    ///
+    /// # Errors
+    /// Returns an error if the statement fails.
+    pub fn intern_tag(&self, cache: &mut HashMap<String, u64>, tag: &str) -> anyhow::Result<u64> {
+        if let Some(&id) = cache.get(tag) {
+            return Ok(id);
+        }
+        let id: i64 = self
+            .conn
+            .prepare_cached(
+                "INSERT INTO defs_tags(tag) VALUES(?1) \
+                 ON CONFLICT(tag) DO UPDATE SET tag = tag RETURNING service_tag_id",
+            )?
+            .query_row([tag], |r| r.get(0))
+            .with_context(|| format!("interning tag {tag:?} into defs_tags"))?;
+        if cache.len() >= TAG_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(tag.to_string(), id as u64);
+        Ok(id as u64)
+    }
+
+    /// Get-or-create the `service_tag_id` for `tag` without touching the intern cache.
+    ///
+    /// Identical to [`Self::intern_tag`] but skips both the cache lookup and the
+    /// cache insert. Use this for high-cardinality per-row-unique tags such as
+    /// `<site> id:N`: routing them through the cache would fill the `TAG_CACHE_CAP`
+    /// budget and evict hot `artist:`/`posted:` entries at the cap-clear, thrashing
+    /// the cache for every row. The DB get-or-create is authoritative in both cases;
+    /// the cache is a pure perf layer.
+    ///
+    /// # Errors
+    /// Returns an error if the statement fails.
+    pub fn intern_tag_uncached(&self, tag: &str) -> anyhow::Result<u64> {
+        let id: i64 = self
+            .conn
+            .prepare_cached(
+                "INSERT INTO defs_tags(tag) VALUES(?1) \
+                 ON CONFLICT(tag) DO UPDATE SET tag = tag RETURNING service_tag_id",
+            )?
+            .query_row([tag], |r| r.get(0))
+            .with_context(|| format!("interning tag {tag:?} into defs_tags (uncached)"))?;
+        Ok(id as u64)
+    }
+
+    /// Merge `tag_ids` into hash `hash`'s current `bucket_map` set (adds only) —
+    /// the ingest per-row write. Read-merge-write reusing [`Self::apply_mutations`]
+    /// (hence `pack_tag_ids`); re-merging present ids is a no-op.
+    ///
+    /// Returns the number of **newly-written mappings** (ids that were not already
+    /// in the set). On an idempotent re-run over the same data this is 0.
+    ///
+    /// # Transaction contract
+    /// Not atomic standalone: delegates to `apply_mutations` which issues a
+    /// SELECT (`read_tag_set`) then an INSERT/DELETE (`write_tag_set`) — two
+    /// statements, not one. Must run inside the caller's chunk transaction under
+    /// single-writer ingest, same contract as [`Self::write_ingest_checkpoint`].
+    ///
+    /// # Errors
+    /// Returns an error if the read or write fails.
+    pub fn merge_tag_ids(&self, hash: &[u8; 32], tag_ids: &[u64]) -> anyhow::Result<usize> {
+        let adds: Vec<(u64, bool)> = tag_ids.iter().map(|&id| (id, false)).collect();
+        self.apply_mutations(hash, &adds)
+    }
+
+    /// Read the ingest checkpoint from `sync_state` (#264). `Ok(None)` when
+    /// absent; corrupt JSON is a **hard error** (it governs destructive resume
+    /// control flow — it must stop the run, not silently restart from scratch).
+    ///
+    /// # Errors
+    /// Returns an error on a query failure or unparseable JSON.
+    pub fn read_ingest_checkpoint(
+        &self,
+    ) -> anyhow::Result<Option<crate::bridge::fuzzysearch_ingest::IngestCheckpoint>> {
+        match self.get_flag(INGEST_CKPT_KEY)? {
+            None => Ok(None),
+            Some(s) => Ok(Some(
+                serde_json::from_str(&s)
+                    .context("parsing ingest_ckpt sync_state row (corrupt checkpoint)")?,
+            )),
+        }
+    }
+
+    /// Upsert the ingest checkpoint JSON into `sync_state`. Call **inside** the
+    /// chunk transaction (`set_flag` uses this connection) so a committed
+    /// checkpoint always implies its `bucket_map` rows are durable.
+    ///
+    /// # Errors
+    /// Returns an error if the write fails.
+    pub fn write_ingest_checkpoint(&self, json: &str) -> anyhow::Result<()> {
+        self.set_flag(INGEST_CKPT_KEY, json)
+    }
+
+    /// Clear the ingest checkpoint. Idempotent (a no-op when absent).
+    ///
+    /// # Errors
+    /// Returns an error if the delete fails.
+    pub fn clear_ingest_checkpoint(&self) -> anyhow::Result<()> {
+        self.conn
+            .execute("DELETE FROM sync_state WHERE key = ?1", [INGEST_CKPT_KEY])
+            .with_context(|| format!("clearing {INGEST_CKPT_KEY} sync_state row"))?;
+        Ok(())
     }
 }
 
@@ -1670,5 +1875,135 @@ mod store {
             estimate >= lo && estimate <= hi,
             "approx_mapping_count estimate {estimate} should be within 50% of true count {true_count}"
         );
+    }
+
+    // ── Attribution-sidecar tests (#264) ─────────────────────────────────────
+
+    #[test]
+    fn attribution_open_stamps_origin_and_reopen_mismatch_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("attr.db");
+        let sc = Sidecar::open_or_create_attribution(&p, "fuzzysearch").unwrap();
+        assert_eq!(sc.origin().unwrap().as_deref(), Some("fuzzysearch"));
+        drop(sc);
+        // Same origin reopens fine.
+        Sidecar::open_or_create_attribution(&p, "fuzzysearch").unwrap();
+        // A different origin is a hard error naming both origins.
+        let err = Sidecar::open_or_create_attribution(&p, "e621").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("fuzzysearch") && msg.contains("e621"),
+            "names both: {msg}"
+        );
+    }
+
+    /// `open_or_create_attribution` must hard-error on a populated origin-less
+    /// (PTR) sidecar, naming the path and the nature of the refusal. An
+    /// origin-less empty file (the fresh-create path) must still succeed.
+    #[test]
+    fn open_or_create_attribution_refuses_populated_ptr_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("ptr.db");
+        // Build a PTR sidecar (no sidecar_origin) with one populated bucket_map row.
+        {
+            let sc = Sidecar::create(&p).unwrap();
+            sc.write_tag_set(&h(0x01), &[1]).unwrap();
+        }
+        // Attempting to open it as an attribution sidecar must hard-error.
+        let err = Sidecar::open_or_create_attribution(&p, "fuzzysearch").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("attribution"),
+            "error must mention attribution: {msg}"
+        );
+        assert!(
+            msg.contains("PTR") || msg.contains("sidecar_origin") || msg.contains("populated"),
+            "error must indicate the nature of the refusal: {msg}"
+        );
+        assert!(
+            msg.contains(p.to_string_lossy().as_ref()),
+            "error must name the path: {msg}"
+        );
+        // An origin-less empty sidecar (fresh create) must still succeed.
+        let p2 = dir.path().join("fresh.db");
+        Sidecar::open_or_create_attribution(&p2, "fuzzysearch")
+            .expect("empty origin-less sidecar must be accepted as fresh attribution sidecar");
+    }
+
+    #[test]
+    fn intern_tag_is_stable_across_calls_and_cache_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let sc =
+            Sidecar::open_or_create_attribution(dir.path().join("a.db"), "fuzzysearch").unwrap();
+        let mut cache = std::collections::HashMap::new();
+        let a1 = sc.intern_tag(&mut cache, "artist:someone").unwrap();
+        let a2 = sc.intern_tag(&mut cache, "artist:someone").unwrap(); // cache hit
+        assert_eq!(a1, a2, "same tag → same id");
+        cache.clear(); // force the DB get-or-create path
+        let a3 = sc.intern_tag(&mut cache, "artist:someone").unwrap();
+        assert_eq!(
+            a1, a3,
+            "id stable across a cache clear (get-or-create is authoritative)"
+        );
+        let b = sc.intern_tag(&mut cache, "furaffinity id:7776031").unwrap();
+        assert_ne!(a1, b, "distinct tags get distinct ids");
+        // defs_tags has exactly two rows (no duplicate for the re-interned tag).
+        let n: i64 = sc
+            .conn()
+            .query_row("SELECT COUNT(*) FROM defs_tags", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2);
+        // Restart stability: drop the sidecar, reopen via open_or_create_attribution
+        // on the same path, and re-intern the same tag — id must be unchanged.
+        drop(sc);
+        let sc2 =
+            Sidecar::open_or_create_attribution(dir.path().join("a.db"), "fuzzysearch").unwrap();
+        let mut cache2 = std::collections::HashMap::new();
+        let a4 = sc2.intern_tag(&mut cache2, "artist:someone").unwrap();
+        assert_eq!(
+            a1, a4,
+            "intern_tag id must be stable across a sidecar reopen (restart stability)"
+        );
+    }
+
+    #[test]
+    fn merge_tag_ids_read_merges_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let sc =
+            Sidecar::open_or_create_attribution(dir.path().join("a.db"), "fuzzysearch").unwrap();
+        let hash = [0x42u8; 32];
+        sc.merge_tag_ids(&hash, &[10, 20]).unwrap();
+        sc.merge_tag_ids(&hash, &[20, 30]).unwrap(); // overlap 20, new 30
+        assert_eq!(sc.read_tag_set(&hash).unwrap(), vec![10, 20, 30]);
+        // Re-merging the same ids is a no-op (set unchanged, blob byte-identical).
+        sc.merge_tag_ids(&hash, &[10, 20, 30]).unwrap();
+        assert_eq!(sc.read_tag_set(&hash).unwrap(), vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn ingest_checkpoint_roundtrip_corrupt_and_clear() {
+        use crate::bridge::fuzzysearch_ingest::IngestCheckpoint;
+        let dir = tempfile::tempdir().unwrap();
+        let sc =
+            Sidecar::open_or_create_attribution(dir.path().join("a.db"), "fuzzysearch").unwrap();
+        assert!(sc.read_ingest_checkpoint().unwrap().is_none());
+        let ck = IngestCheckpoint {
+            v: 1,
+            byte_offset: 9,
+            file_fp: "x".into(),
+            sites: "e621,furaffinity,weasyl".into(),
+            origin: "fuzzysearch".into(),
+            rows_done: 3,
+            skipped_no_sha: 0,
+        };
+        sc.write_ingest_checkpoint(&serde_json::to_string(&ck).unwrap())
+            .unwrap();
+        assert_eq!(sc.read_ingest_checkpoint().unwrap().unwrap().byte_offset, 9);
+        // Corrupt JSON is a hard error (governs destructive resume control flow).
+        sc.set_flag(INGEST_CKPT_KEY, "not-json").unwrap();
+        assert!(sc.read_ingest_checkpoint().is_err());
+        sc.clear_ingest_checkpoint().unwrap();
+        assert!(sc.read_ingest_checkpoint().unwrap().is_none());
+        sc.clear_ingest_checkpoint().unwrap(); // idempotent
     }
 }

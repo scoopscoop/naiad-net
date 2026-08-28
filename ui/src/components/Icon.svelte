@@ -41,5 +41,9 @@
     <path d="M10 3 5 8 10 13" />
   {:else if name === 'chevron-right'}
     <path d="M6 3 11 8 6 13" />
+  {:else if name === 'tag'}
+    <!-- price-tag: rotated-square body with a small hole punch -->
+    <path d="M2 8.5 L8.5 2 H13.5 V7 L7 13.5 Z" />
+    <circle cx="10.5" cy="4.5" r="1.2" />
   {/if}
 </svg>

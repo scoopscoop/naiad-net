@@ -12,6 +12,7 @@ members = [
     "crates/cli",
     "crates/test-support",
     "crates/plugin",
+    "crates/plugin-host",
     "crates/plugin-hydrus",
 ]
 exclude = [
@@ -19,7 +20,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.3.4"
+version = "0.3.77"
 edition = "2024"
 license = "WTFPL"
 repository = "https://github.com/scoopscoop/naiad-net"
@@ -37,6 +38,7 @@ naiad-netproto = { path = "crates/netproto" }
 naiad-server = { path = "crates/server" }
 naiad-daemon = { path = "crates/daemon" }
 naiad-test-support = { path = "crates/test-support" }
+naiad-plugin-host = { path = "crates/plugin-host" }
 naiad-plugin-hydrus = { path = "crates/plugin-hydrus" }
 
 # External
@@ -71,6 +73,7 @@ notify-debouncer-full = "0.7"
 tokio-stream = "0.1"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4"
+md-5 = "0.10"
 sha2 = "0.10"
 rand_core = { version = "0.6", features = ["getrandom"] }
 getrandom = "0.2"
@@ -80,6 +83,14 @@ serde_ignored = "0.1"
 sysinfo = { version = "0.32", default-features = false, features = ["system", "network"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Platform features are opt-in in keyring 3.x; without them every platform
+# gets the in-memory mock store, which accepts writes and never returns them
+# (secrets silently black-holed). No Linux feature on purpose: secret-service
+# needs dbus system libs, and containers use the plugins.secrets file store
+# via FallbackSecretStore's keyring probe.
+keyring = { version = "3", features = ["windows-native", "apple-native"] }
+csv = "1"
+base64 = "0.22"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

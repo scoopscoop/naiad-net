@@ -19,6 +19,7 @@ naiad-indexer.workspace = true
 naiad-api.workspace = true
 naiad-netproto.workspace = true
 naiad-plugin.workspace = true
+naiad-plugin-host.workspace = true
 naiad-plugin-hydrus.workspace = true
 axum = { workspace = true, features = ["ws"] }
 tokio.workspace = true
@@ -36,8 +37,11 @@ serde_ignored.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 blake3.workspace = true
+hex.workspace = true
+md-5.workspace = true
 tempfile.workspace = true
 rusqlite.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 # Dev-only cycle: test-support normally depends on naiad-daemon (for
@@ -49,6 +53,9 @@ naiad-db.workspace = true
 # Test-only writer for synthetic Hydrus snapshots; the `[dependencies]` entry
 # above stays featureless so normal builds keep the read-only crate read-only.
 naiad-plugin-hydrus = { workspace = true, features = ["fixture"] }
+# Needed by the external-plugin E2E test to build a DaemonRegistry (secret
+# store) pointed at the in-repo fixture plugin.
+naiad-plugin-host.workspace = true
 serde_json.workspace = true
 tower.workspace = true
 hex.workspace = true

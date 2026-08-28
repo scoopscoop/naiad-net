@@ -1,8 +1,9 @@
 ---
 source: crates/api/tests/wire_snapshots.rs
-expression: "RepoDto { name: \"ptr\".into(), url: \"http://127.0.0.1:9090\".into(), max_query_bits: None, min_query_bits: None, }"
+expression: "RepoDto\n{\n    name: \"ptr\".into(), url: \"http://127.0.0.1:9090\".into(), max_query_bits:\n    None, min_query_bits: None, advertised_bits: None, count: None, detached:\n    false, kept_mappings: None,\n}"
 ---
 {
   "name": "ptr",
-  "url": "http://127.0.0.1:9090"
+  "url": "http://127.0.0.1:9090",
+  "detached": false
 }

@@ -658,6 +658,7 @@ fn sidecar_mode_seed_sync_pull_lands_on_blake3() {
         ptr_key: String::new(),
         // sc_path is absolute, so db_path below is irrelevant.
         state_db: sc_path.to_str().unwrap().to_string(),
+        extra_sidecars: Vec::new(),
     };
     let domains = DomainConfig::from_settings(
         HashDomain::Blake3,

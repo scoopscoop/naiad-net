@@ -20,6 +20,10 @@ vi.mock('../lib/api', async (importOriginal) => {
     listRepos: vi.fn(),
     addRepo: vi.fn(),
     removeRepo: vi.fn(),
+    reattachRepo: vi.fn(),
+    setRepoQueryBits: vi.fn(),
+    listPlugins: vi.fn(),
+    reloadPlugins: vi.fn(),
   };
 });
 
@@ -53,6 +57,13 @@ describe('SettingsPanel', () => {
     vi.mocked(api.addRepo).mockResolvedValue();
     vi.mocked(api.removeRepo).mockReset();
     vi.mocked(api.removeRepo).mockResolvedValue();
+    vi.mocked(api.listPlugins).mockReset();
+    vi.mocked(api.listPlugins).mockResolvedValue([
+      { id: 'hydrus', name: 'Hydrus importer', tagger: true, processor: false, source: true, kind: 'builtin', state: 'live' },
+      { id: 'repo', name: 'Repo tagger', tagger: true, processor: false, source: false, kind: 'builtin', state: 'live' },
+    ]);
+    vi.mocked(api.reloadPlugins).mockReset();
+    vi.mocked(api.reloadPlugins).mockResolvedValue();
     localStorage.clear();
     view.zoomLevel = 8;
     view.localOnly = false;
@@ -193,6 +204,11 @@ describe('SettingsPanel', () => {
     render(SettingsPanel, { onimported: () => {}, onremoved: () => {}, onrescope: () => {} });
     await open();
     await fireEvent.click(screen.getByRole('tab', { name: 'Plugins' }));
+    // Wait for the plugin list to load, then expand the Hydrus card
+    await vi.waitFor(() => {
+      expect(screen.getByRole('button', { name: /Hydrus importer/ })).toBeInTheDocument();
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Hydrus importer/ }));
   }
 
   it('saves the Hydrus config with parsed service ids', async () => {
@@ -449,7 +465,7 @@ describe('SettingsPanel', () => {
 
 describe('SettingsPanel repo cover-crowd control', () => {
   /** Navigate to Sync tab with a mocked single-repo response, return when rendered. */
-  async function renderWithRepo(repoObj: { name: string; url: string; max_query_bits?: number; min_query_bits?: number; advertised_bits?: number; count?: number }) {
+  async function renderWithRepo(repoObj: { name: string; url: string; max_query_bits?: number; min_query_bits?: number; advertised_bits?: number; count?: number; detached?: boolean; kept_mappings?: number }) {
     vi.mocked(api.listRoots).mockResolvedValue([]);
     vi.mocked(api.listRepos).mockResolvedValue([repoObj]);
     vi.mocked(api.hydrusConfigure).mockResolvedValue();
@@ -490,6 +506,56 @@ describe('SettingsPanel repo cover-crowd control', () => {
     expect(screen.getByText(/allow naked pulls/)).toBeInTheDocument();
   });
 
+  it('renders discrete crowd stops (#241); picking one saves that width as the ceiling', async () => {
+    vi.mocked(api.setRepoQueryBits).mockResolvedValue();
+    // The PTR shape: floor 16 → only two non-naked stops (~3000 / ~1500), no
+    // naked stops visible while the opt-in is off. Ceiling at the floor stop:
+    // the readout flags it as the server's cap.
+    await renderWithRepo({ name: 'ptr', url: 'http://x', max_query_bits: 16, min_query_bits: 16, advertised_bits: 24, count: 196_500_000 });
+    const group = screen.getByRole('radiogroup', { name: 'cover crowd for ptr' });
+    const radios = within(group).getAllByRole('radio');
+    expect(radios).toHaveLength(2);
+    expect(screen.getByText(/server floor/)).toBeInTheDocument();
+
+    // Finer stop = 17 bits (~1500); choosing it stores that width.
+    await fireEvent.click(radios[1]);
+    await vi.waitFor(() => expect(api.setRepoQueryBits).toHaveBeenCalledWith('ptr', 17));
+  });
+
+  it('detached service (#240): badge + kept count; purge confirms into removeRepo(purge)', async () => {
+    vi.mocked(api.removeRepo).mockResolvedValue();
+    await renderWithRepo({ name: 'vps', url: '', detached: true, kept_mappings: 348102 });
+    expect(screen.getByText('detached')).toBeInTheDocument();
+    expect(screen.getByText(/348,102 tags kept/)).toBeInTheDocument();
+    // No crowd/width controls on a detached row.
+    expect(screen.queryByText(/Cover crowd/)).toBeNull();
+    expect(screen.queryByText(/no bucketing yet/)).toBeNull();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'purge repo vps' }));
+    expect(screen.getByText(/delete its 348,102 kept tags/)).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole('button', { name: 'confirm purge vps' }));
+    await vi.waitFor(() => expect(api.removeRepo).toHaveBeenCalledWith('vps', true));
+  });
+
+  it('detached service re-attach: url prompt → reattachRepo(name, url)', async () => {
+    vi.mocked(api.reattachRepo).mockResolvedValue();
+    await renderWithRepo({ name: 'vps', url: '', detached: true, kept_mappings: 5 });
+    await fireEvent.click(screen.getByRole('button', { name: 're-attach repo vps' }));
+    const input = screen.getByLabelText('re-attach url for vps');
+    await fireEvent.input(input, { target: { value: 'http://h:9091' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'confirm re-attach vps' }));
+    await vi.waitFor(() => expect(api.reattachRepo).toHaveBeenCalledWith('vps', 'http://h:9091'));
+  });
+
+  it('naked opt-in reveals the sub-floor stops', async () => {
+    vi.mocked(api.setRepoQueryBits).mockResolvedValue();
+    await renderWithRepo({ name: 'ptr', url: 'http://x', max_query_bits: 17, min_query_bits: 16, advertised_bits: 24, count: 196_500_000 });
+    await fireEvent.click(screen.getByRole('checkbox', { name: /allow naked pulls/ }));
+    const group = screen.getByRole('radiogroup', { name: 'cover crowd for ptr' });
+    // 16..24 bits: 2 non-naked + 7 naked stops, no dead zone beyond advertised.
+    expect(within(group).getAllByRole('radio')).toHaveLength(9);
+  });
+
   it('bucketed repo that did not report its size: falls back to the bits-only control with the naked opt-in', async () => {
     await renderWithRepo({ name: 'ptr', url: 'http://x', max_query_bits: 24, advertised_bits: 18 });
     expect(screen.getByText(/query width ≤/)).toBeInTheDocument();
@@ -509,6 +575,12 @@ describe('SettingsPanel Hydrus DB picker under Tauri', () => {
     vi.mocked(api.sourceImportStream).mockReturnValue(() => {});
     vi.mocked(api.listRepos).mockReset();
     vi.mocked(api.listRepos).mockResolvedValue([]);
+    vi.mocked(api.listPlugins).mockReset();
+    vi.mocked(api.listPlugins).mockResolvedValue([
+      { id: 'hydrus', name: 'Hydrus importer', tagger: true, processor: false, source: true, kind: 'builtin', state: 'live' },
+    ]);
+    vi.mocked(api.reloadPlugins).mockReset();
+    vi.mocked(api.reloadPlugins).mockResolvedValue();
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
   });
 
@@ -522,6 +594,10 @@ describe('SettingsPanel Hydrus DB picker under Tauri', () => {
     render(SettingsPanel, { onimported: () => {}, onremoved: () => {}, onrescope: () => {} });
     await fireEvent.click(screen.getByLabelText('settings'));
     await fireEvent.click(screen.getByRole('tab', { name: 'Plugins' }));
+    await vi.waitFor(() => {
+      expect(screen.getByRole('button', { name: /Hydrus importer/ })).toBeInTheDocument();
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Hydrus importer/ }));
     await fireEvent.click(screen.getByLabelText('choose Hydrus DB folder'));
     expect(await screen.findByDisplayValue('/picked/hydrus')).toBeInTheDocument();
   });
@@ -532,6 +608,10 @@ describe('SettingsPanel Hydrus DB picker under Tauri', () => {
     render(SettingsPanel, { onimported: () => {}, onremoved: () => {}, onrescope: () => {} });
     await fireEvent.click(screen.getByLabelText('settings'));
     await fireEvent.click(screen.getByRole('tab', { name: 'Plugins' }));
+    await vi.waitFor(() => {
+      expect(screen.getByRole('button', { name: /Hydrus importer/ })).toBeInTheDocument();
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Hydrus importer/ }));
     await fireEvent.click(screen.getByLabelText('choose Hydrus DB folder'));
     expect((screen.getByLabelText('Hydrus DB directory') as HTMLInputElement).value).toBe('');
   });

@@ -495,6 +495,48 @@ describe('runPullTags failure modal (#228)', () => {
     expect(pullFailure.current).toBeNull();
   });
 
+  // A6: the notice carries a retry thunk that re-runs the exact same pull.
+  it('per-repo failure supplies a retry thunk that re-issues the pull with the same hashes', () => {
+    const closeMock = vi.fn();
+    let capturedHashes: string[] | undefined;
+    let captured: PullStreamHandlers | undefined;
+    vi.mocked(api.pullFileTagsStream).mockImplementation((hashes, handlers) => {
+      capturedHashes = hashes;
+      captured = handlers;
+      return closeMock;
+    });
+    runPullTags({ hashes: ['aabbccdd', 'eeff0011'] });
+    captured!.onSummary({
+      matched_files: 0,
+      mappings: 0,
+      results: [{ repo: 'ptr', matched_files: 0, mappings: 0, error: 'connection refused' }],
+    });
+    expect(pullFailure.retry).toBeInstanceOf(Function);
+
+    // Invoking the retry starts a brand-new stream over the identical hash set.
+    const before = capturedHashes;
+    pullFailure.retry!();
+    expect(api.pullFileTagsStream).toHaveBeenCalledTimes(2);
+    expect(capturedHashes).toEqual(before);
+    expect(capturedHashes).toEqual(['aabbccdd', 'eeff0011']);
+  });
+
+  it('fatal onError also supplies a retry thunk', () => {
+    let captured: PullStreamHandlers | undefined;
+    vi.mocked(api.pullFileTagsStream).mockImplementation((_hashes, handlers) => {
+      captured = handlers;
+      return vi.fn();
+    });
+    runPullTags({ hashes: ['aabbccdd'] });
+    captured!.onError!('daemon disconnected');
+    expect(pullFailure.retry).toBeInstanceOf(Function);
+  });
+
+  it('a clean success leaves no retry thunk', () => {
+    pullWithSummary([{ repo: 'r', matched_files: 1, mappings: 3, missing_sha256: 0 }], 1, 3);
+    expect(pullFailure.retry).toBeNull();
+  });
+
   it('a second failing pull replaces the first notice rather than stacking', () => {
     pullWithSummary([{ repo: 'first', matched_files: 0, mappings: 0, error: 'err 1' }]);
     expect(pullFailure.current).toMatchObject({ repos: expect.arrayContaining(['first']) });

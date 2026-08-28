@@ -6,6 +6,7 @@
 //! a large server store depending on which `Sink` the host supplies.
 
 use naiad_core::Tag;
+use serde::{Deserialize, Serialize};
 
 /// Error type for plugin operations.
 #[derive(Debug, thiserror::Error)]
@@ -35,12 +36,32 @@ pub enum RelationKind {
 }
 
 /// A file as a plugin sees it for an on-demand lookup.
-#[derive(Debug, Clone)]
+///
+/// Wire format (JSON): `{"blake3": "...", "sha256": "..."}`.
+/// `sha256` is omitted when `None` (backward-compatible — old plugins ignore
+/// unknown fields and are unaffected by new optional fields).
+/// `md5` is omitted when `None`; plugins that declare `needs = ["md5"]` in
+/// their manifest will receive it when naiad can compute it from the file.
+/// `filenames` is omitted when `None`; plugins that declare
+/// `needs = ["filename"]` in their manifest will receive it when naiad can
+/// resolve on-disk basenames for the file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileRef {
     /// BLAKE3 hex (Naiad identity).
     pub blake3: String,
     /// SHA-256 hex interop key, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// MD5 hex, resolved on demand for plugins that declare `needs = ["md5"]`.
+    /// `None` when not requested or when the file is missing/unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
+    /// Basenames of the file's present on-disk locations, resolved on demand
+    /// for plugins that declare `needs = ["filename"]`. Deduplicated
+    /// (order-preserving), capped at 8. `None` when not requested or when no
+    /// present location exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filenames: Option<Vec<String>>,
 }
 
 /// One normalized file→tag record emitted by a bulk `Source`.
@@ -193,6 +214,98 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── FileRef serde compat ──────────────────────────────────────────────────
+
+    #[test]
+    fn file_ref_serializes_without_optional_fields() {
+        // When sha256 and md5 are None they must be omitted from the JSON wire
+        // form — old plugins must see no change.
+        let f = FileRef {
+            blake3: "abc".to_owned(),
+            sha256: None,
+            md5: None,
+            filenames: None,
+        };
+        let json = serde_json::to_string(&f).unwrap();
+        // Must contain blake3 key.
+        assert!(json.contains("\"blake3\""), "blake3 expected: {json}");
+        // Must NOT contain sha256 or md5 when None.
+        assert!(
+            !json.contains("\"sha256\""),
+            "sha256 must be absent when None: {json}"
+        );
+        assert!(
+            !json.contains("\"md5\""),
+            "md5 must be absent when None: {json}"
+        );
+    }
+
+    #[test]
+    fn file_ref_serializes_with_optional_fields() {
+        let f = FileRef {
+            blake3: "abc".to_owned(),
+            sha256: Some("sha256hex".to_owned()),
+            md5: Some("md5hex".to_owned()),
+            filenames: None,
+        };
+        let json = serde_json::to_string(&f).unwrap();
+        assert!(json.contains("\"sha256\""), "sha256 expected: {json}");
+        assert!(json.contains("\"md5\""), "md5 expected: {json}");
+    }
+
+    #[test]
+    fn file_ref_old_wire_json_parses_without_md5() {
+        // Simulate an old wire message that has no md5 field — must parse OK.
+        let old_json = r#"{"blake3":"abc","sha256":"sha256hex"}"#;
+        let f: FileRef = serde_json::from_str(old_json).unwrap();
+        assert_eq!(f.blake3, "abc");
+        assert_eq!(f.sha256.as_deref(), Some("sha256hex"));
+        assert!(
+            f.md5.is_none(),
+            "md5 must default to None for old wire JSON"
+        );
+    }
+
+    #[test]
+    fn file_ref_round_trips_all_fields() {
+        let orig = FileRef {
+            blake3: "blake3hex".to_owned(),
+            sha256: Some("sha256hex".to_owned()),
+            md5: Some("md5hex".to_owned()),
+            filenames: None,
+        };
+        let json = serde_json::to_string(&orig).unwrap();
+        let back: FileRef = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.blake3, orig.blake3);
+        assert_eq!(back.sha256, orig.sha256);
+        assert_eq!(back.md5, orig.md5);
+    }
+
+    #[test]
+    fn fileref_filenames_roundtrip_and_omission() {
+        // None → field absent on the wire (old-plugin compat).
+        let r = FileRef {
+            blake3: "aa".into(),
+            sha256: None,
+            md5: None,
+            filenames: None,
+        };
+        let j = serde_json::to_value(&r).unwrap();
+        assert!(j.get("filenames").is_none());
+        // Old wire JSON (no field) → deserializes to None.
+        let r2: FileRef = serde_json::from_str(r#"{"blake3": "bb"}"#).unwrap();
+        assert!(r2.filenames.is_none());
+        // Some → round-trips.
+        let r3 = FileRef {
+            blake3: "cc".into(),
+            sha256: None,
+            md5: None,
+            filenames: Some(vec!["a.jpg".into(), "b.png".into()]),
+        };
+        let j3 = serde_json::to_value(&r3).unwrap();
+        assert_eq!(j3["filenames"], serde_json::json!(["a.jpg", "b.png"]));
+    }
 
     struct Dummy;
     impl Plugin for Dummy {

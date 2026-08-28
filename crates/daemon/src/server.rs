@@ -9,29 +9,36 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{ConnectInfo, Path as PathParam, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as PathParam, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use std::convert::Infallible;
 use tokio_stream::StreamExt;
+use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use naiad_api::{
     AccountDto, BackupReq, BackupSummary, BlockAddReq, BlockRuleDto, FileDto, FilePullRepoResult,
     FilePullReq, GallerySortDto, HydrusConfigDto, HydrusConfigReq, ImportProgress, ParentDto,
-    PluginDto, PullConnecting, PullError, PullProgress, PullRepoOutcome, PullStage, PullSummary,
-    RejectRequest, RejectResponse, RejectionDto, RelationEdgeDto, RelationPullReq,
-    RelationPullSummary, RelationSectionDto, RelationStatusDto, RelationSubmitReq, RelationTagDto,
-    RelationsImportSummary, RelationsProgress, RepoAddReq, RepoDto, RepoPriorityReq, RepoPullReq,
-    RepoPullSummary, RepoQueryBitsReq, ReportRequest, ScanError, ScanProgress, ScanReq,
-    ScanSummary, SiblingDto, SiblingRemoveReq, SourceImportReq, SourceImportSummary, SubmitReq,
-    TagDetailDto, TagRelationsDto, TaggerLookupItem, TaggerLookupReq, TagsReq,
+    PluginConfigResponse, PluginDto, PluginSettingDto, PullConnecting, PullError, PullProgress,
+    PullRepoOutcome, PullStage, PullSummary, RawTagDto, RejectRequest, RejectResponse,
+    RejectionDto, RelationEdgeDto, RelationPullReq, RelationPullSummary, RelationSectionDto,
+    RelationStatusDto, RelationSubmitReq, RelationTagDto, RelationsImportSummary,
+    RelationsProgress, RepoAddReq, RepoDto, RepoPriorityReq, RepoPullReq, RepoPullSummary,
+    RepoQueryBitsReq, RepoReattachReq, ReportRequest, ScanError, ScanProgress, ScanReq,
+    ScanSummary, SetPluginConfigReq, SiblingDto, SiblingRemoveReq, SourceImportReq,
+    SourceImportSummary, SubmitReq, TagDetailDto, TagRelationsDto, TagSessionApplyFile,
+    TagSessionApplyReq, TagSessionApplySummary, TagSessionCreateReq, TagSessionCreateResp,
+    TagSessionCurationReq, TagSessionFileError, TagSessionGetResp, TagSessionListResp,
+    TagSessionPair, TagSessionProposalDto, TagSessionResult, TagSessionRunSummary,
+    TagSessionStreamReq, TagSessionSummary, TagSessionUnapplyReq, TagSessionUnapplySummary,
+    TaggerKnownTagsReq, TaggerLookupItem, TaggerLookupReq, TagsReq,
 };
 use naiad_core::Hash;
-use naiad_db::{Db, FileListing};
+use naiad_db::{Db, FileListing, TagSessionRow};
 use serde::Deserialize;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
@@ -54,6 +61,13 @@ const DB_LOCK_WARN: Duration = Duration::from_secs(1);
 
 const GALLERY_SORT_SETTING_KEY: &str = "ui.gallery_sort";
 
+/// Body limit for tagger-session routes that carry the full file set in one
+/// JSON payload. A 90k-file session is ~6 MB of hashes on create/stream and can
+/// reach tens of MB of `file → tags` on apply/unapply — well past axum's 2 MB
+/// default, which made large sessions fail with 413 before any work started.
+/// The daemon is loopback-bound, so a generous limit is safe.
+const TAGGER_SESSION_BODY_LIMIT: usize = 256 * 1024 * 1024;
+
 /// Build the axum router. Exposed so tests can drive it via `oneshot`.
 ///
 /// When `state.ui_dir` is set, a `ServeDir` for that directory becomes the
@@ -70,6 +84,7 @@ pub fn app(state: AppState) -> Router {
         .route(naiad_api::API_SCAN, post(scan_handler))
         .route(naiad_api::API_SCAN_STREAM, get(scan_stream_handler))
         .route(naiad_api::API_TAGS, get(tags_handler))
+        .route(naiad_api::API_TAGS_RAW, get(tags_raw_handler))
         .route(naiad_api::API_TAGS_DETAILED, get(tags_detailed_handler))
         .route(naiad_api::API_TAGS_RELATIONS, get(tags_relations_handler))
         .route(naiad_api::API_TAGS_ADD, post(tags_add_handler))
@@ -95,6 +110,7 @@ pub fn app(state: AppState) -> Router {
                 .post(repos_add_handler)
                 .delete(repos_remove_handler),
         )
+        .route(naiad_api::API_REPOS_REATTACH, post(repos_reattach_handler))
         .route(naiad_api::API_REPOS_PULL, post(repos_pull_handler))
         .route(
             naiad_api::API_FILES_PULL_TAGS,
@@ -137,16 +153,58 @@ pub fn app(state: AppState) -> Router {
             get(view_sort_get_handler).post(view_sort_set_handler),
         )
         .route(naiad_api::API_PLUGINS, get(plugins_handler))
+        .route(naiad_api::API_PLUGINS_RELOAD, post(plugins_reload_handler))
+        .route(
+            &format!("{}/{{plugin_id}}", naiad_api::API_PLUGINS_CONFIG),
+            get(plugin_config_get_handler).post(plugin_config_set_handler),
+        )
         .route(
             naiad_api::API_HYDRUS_CONFIGURE,
             post(hydrus_configure_handler),
         )
         .route(naiad_api::API_HYDRUS_CONFIG, get(hydrus_config_get_handler))
         .route(naiad_api::API_TAGGER_LOOKUP, post(tagger_lookup_handler))
+        .route(
+            naiad_api::API_TAGGER_KNOWN_TAGS,
+            post(tagger_known_tags_handler).layer(DefaultBodyLimit::max(TAGGER_SESSION_BODY_LIMIT)),
+        )
         .route(naiad_api::API_SOURCE_IMPORT, post(source_import_handler))
         .route(
             naiad_api::API_SOURCE_IMPORT_STREAM,
             get(source_import_stream_handler),
+        )
+        .route(
+            naiad_api::API_TAGGER_SESSION_STREAM,
+            post(tagger_session_stream_handler)
+                .layer(DefaultBodyLimit::max(TAGGER_SESSION_BODY_LIMIT)),
+        )
+        .route(
+            naiad_api::API_TAGGER_SESSION_APPLY,
+            post(tagger_session_apply_handler)
+                .layer(DefaultBodyLimit::max(TAGGER_SESSION_BODY_LIMIT)),
+        )
+        .route(
+            "/api/tagger/session/unapply",
+            post(tagger_session_unapply_handler)
+                .layer(DefaultBodyLimit::max(TAGGER_SESSION_BODY_LIMIT)),
+        )
+        // ── Durable session lifecycle (spec 2026-08-25-tag-session-resilience M2) ──
+        .route(
+            naiad_api::API_TAGGER_SESSION,
+            post(tagger_session_create_handler)
+                .layer(DefaultBodyLimit::max(TAGGER_SESSION_BODY_LIMIT)),
+        )
+        .route(
+            naiad_api::API_TAGGER_SESSIONS,
+            get(tagger_session_list_handler),
+        )
+        .route(
+            naiad_api::API_TAGGER_SESSION_ID,
+            get(tagger_session_get_handler).delete(tagger_session_delete_handler),
+        )
+        .route(
+            naiad_api::API_TAGGER_SESSION_CURATION,
+            patch(tagger_session_curation_handler),
         )
         .route(
             naiad_api::API_HYDRUS_RELATIONS,
@@ -1152,18 +1210,40 @@ async fn repos_list_handler(State(state): State<AppState>) -> Result<Json<Vec<Re
                     min_query_bits: min_qb,
                     advertised_bits,
                     count,
+                    detached: false,
+                    kept_mappings: None,
                 }
             })
+            // Detached services ride along flagged (#240): unsubscribed but
+            // still contributing their kept tags to every read — the UI must
+            // surface them for purge/re-attach rather than leave them orphaned.
+            .chain(
+                db.list_detached_shared_services()?
+                    .into_iter()
+                    .map(|d| RepoDto {
+                        name: d.name,
+                        url: String::new(),
+                        max_query_bits: None,
+                        min_query_bits: None,
+                        advertised_bits: None,
+                        count: None,
+                        detached: true,
+                        kept_mappings: Some(d.kept_mappings),
+                    }),
+            )
             .collect::<Vec<_>>())
     })
     .await?;
     // Second pass: populate max_query_bits outside the DB closure. This two-pass
     // approach keeps `state` (which owns the settings and caps_cache) out of the
     // `move` closure that runs on the DB thread — the closure already moved `caps_cache`.
+    // Detached rows keep `None`: nothing pulls from them, so no ceiling applies.
     let repos: Vec<RepoDto> = repos
         .into_iter()
         .map(|mut r| {
-            r.max_query_bits = Some(repo_max_query_bits(&state, &r.name));
+            if !r.detached {
+                r.max_query_bits = Some(repo_max_query_bits(&state, &r.name));
+            }
             r
         })
         .collect();
@@ -1312,7 +1392,78 @@ async fn repos_add_handler(
         min_query_bits: None,
         advertised_bits: None,
         count: None,
+        detached: false,
+        kept_mappings: None,
     }))
+}
+
+/// `POST /api/repos/reattach` — re-subscribe a detached service under its kept
+/// name (#240). Validates the URL answers the caps handshake before anything
+/// persists, requires that a detached row with this exact name exists (the
+/// plain add flow never re-attaches implicitly under a server-advertised
+/// name), and rejects a URL another service is already subscribed to. On
+/// success the row re-attaches via `subscribe_shared_service` (keeping its
+/// pull cursors — see `detach_service`) and the toml gains its `[[repos]]`
+/// entry; a failed toml write detaches again and fails the call.
+async fn repos_reattach_handler(
+    State(state): State<AppState>,
+    Json(req): Json<RepoReattachReq>,
+) -> Result<StatusCode, ApiError> {
+    let url = req.url.trim().trim_end_matches('/').to_string();
+    if url.is_empty() {
+        return Err(bad("repo url must be non-empty"));
+    }
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return Err(bad("repo name must be non-empty"));
+    }
+    // Off-lock handshake — a server that cannot shake hands never re-attaches.
+    {
+        let probe_url = url.clone();
+        tokio::task::spawn_blocking(move || {
+            naiad_netproto::RepoClient::new(&probe_url).fetch_caps()
+        })
+        .await
+        .map_err(internal)?
+        .map_err(|e| bad(format!("{url} did not answer the caps handshake: {e:#}")))?;
+    }
+    let settings = state.settings.clone();
+    on_db(&state, move |db| {
+        let Some(id) = db.detached_service_by_name(&name)? else {
+            anyhow::bail!("no detached repo named {name}");
+        };
+        // Duplicate-URL check inside the write lock (mirrors the add flow):
+        // re-attaching to a URL another service subscribes to would duplicate
+        // every pulled tag across the two rows.
+        let svcs = db.list_shared_services()?;
+        if let Some(existing) = svcs
+            .iter()
+            .find(|s| s.url.trim().trim_end_matches('/') == url.as_str())
+        {
+            anyhow::bail!("already subscribed to {url} as {}", existing.name);
+        }
+        db.subscribe_shared_service(&name, &url, None)?;
+        if let Some(settings) = settings {
+            let prev = settings.settings().repos.unwrap_or_default();
+            if let Err(toml_err) = settings.set_repos(&current_repo_entries(db, &prev)?) {
+                match db.detach_service(id) {
+                    Ok(()) => {}
+                    Err(rollback_err) => {
+                        tracing::error!(
+                            target: "sync",
+                            "reattach rollback: toml write failed ({toml_err:#}) AND \
+                             detach rollback failed ({rollback_err:#}); DB and toml may be \
+                             out of sync until boot reconcile heals it"
+                        );
+                    }
+                }
+                anyhow::bail!("persisting naiad.toml failed ({toml_err:#}); re-attach rolled back");
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::OK)
 }
 
 /// Extract the hostname from a URL string.
@@ -1388,6 +1539,16 @@ async fn repos_remove_handler(
     let purge = q.purge;
     let removed = on_db(&state, move |db| {
         let Some(svc) = db.shared_service_by_name(&name)? else {
+            // Not subscribed — but a detached row of this name (#240) can still
+            // be purged: it has no toml entry, so this is a pure DB delete.
+            // Non-purge removal of a detached service is a no-op by definition
+            // (it is already detached), reported as not-found.
+            if purge {
+                if let Some(id) = db.detached_service_by_name(&name)? {
+                    db.drop_service(id)?;
+                    return Ok(true);
+                }
+            }
             return Ok(false);
         };
         db.detach_service(svc.id)?;
@@ -2166,6 +2327,34 @@ async fn tags_handler(
 }
 
 #[derive(Deserialize)]
+struct TagRawQuery {
+    file: String,
+}
+
+/// `GET /api/tags/raw?file=` — the literal stored mapping rows with provenance:
+/// one entry per row, each carrying the storing service's display name and the
+/// row status. The plain `/api/tags?raw=true` view stays as the bare string
+/// list; this variant feeds the raw list's per-tag provenance menu.
+async fn tags_raw_handler(
+    State(state): State<AppState>,
+    Query(q): Query<TagRawQuery>,
+) -> Result<Json<Vec<RawTagDto>>, ApiError> {
+    let rows = on_read_db(&state, move |db| {
+        ops::list_tags_with_provenance(db, &q.file)
+    })
+    .await?;
+    let dto = rows
+        .into_iter()
+        .map(|r| RawTagDto {
+            tag: r.tag.to_string(),
+            service: r.service,
+            status: r.status,
+        })
+        .collect();
+    Ok(Json(dto))
+}
+
+#[derive(Deserialize)]
 struct TagDetailQuery {
     file: String,
     #[serde(default)]
@@ -2802,18 +2991,192 @@ async fn parents_remove_handler(
 }
 
 /// `GET /api/plugins` — list registered plugins with their capabilities.
-async fn plugins_handler() -> Json<Vec<PluginDto>> {
-    let list = crate::plugins::list_plugins()
-        .into_iter()
-        .map(|(id, name, tagger, processor, source)| PluginDto {
-            id,
-            name,
-            tagger,
-            processor,
-            source,
+async fn plugins_handler(State(state): State<AppState>) -> Json<Vec<PluginDto>> {
+    Json(state.plugin_registry.list())
+}
+
+/// `POST /api/plugins/reload` — re-scan the plugins directory and hot-swap
+/// the external plugin set, clearing any quarantine.
+async fn plugins_reload_handler(State(state): State<AppState>) -> StatusCode {
+    let Some(dir) = state.plugins_dir.as_deref() else {
+        // No plugins dir configured (e.g. in-process tests); nothing to reload.
+        return StatusCode::OK;
+    };
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        state.plugin_registry.reload(&dir);
+    })
+    .await
+    .ok();
+    StatusCode::OK
+}
+
+/// `GET /api/plugins/config/<id>` — list all resolved settings for the named
+/// external plugin. Secret values are returned in plaintext (not masked);
+/// the spawn-time logging path still redacts secrets via `redact_settings`.
+async fn plugin_config_get_handler(
+    State(state): State<AppState>,
+    PathParam(plugin_id): PathParam<String>,
+) -> Result<Json<PluginConfigResponse>, ApiError> {
+    use naiad_plugin_host::manifest::SettingType;
+    use serde_json::Value;
+
+    let manifest = state
+        .plugin_registry
+        .manifest_for(&plugin_id)
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                format!("plugin {plugin_id:?} not found"),
+            )
+        })?;
+
+    // Resolve for DISPLAY (configured > default) WITHOUT enforcing `required`.
+    // The settings form must render even when a required key is still empty —
+    // using the spawn-time `resolve()` here would 500 on exactly the plugin the
+    // user opened the panel to configure, locking them out of the field.
+    let resolved_map: std::collections::HashMap<String, Value> = {
+        let db = state.db.clone();
+        let secret_store = state
+            .plugin_secret_store
+            .clone()
+            .ok_or_else(|| internal("plugin secret store not initialised"))?;
+        let manifest_clone = manifest.clone();
+        tokio::task::spawn_blocking(move || {
+            let resolver = crate::plugin_settings::DaemonSettingsResolver::new(
+                manifest_clone.id.clone(),
+                db,
+                secret_store,
+            );
+            resolver.resolve_for_display(&manifest_clone)
+        })
+        .await
+        .map_err(|e| internal(format!("task join: {e}")))?
+        .map_err(|e| internal(format!("settings resolution: {e}")))?
+    };
+
+    // Build per-spec DTOs from the un-redacted resolved map.
+    let settings: Vec<PluginSettingDto> = manifest
+        .settings_schema
+        .iter()
+        .map(|spec| {
+            let ty_str = match &spec.ty {
+                SettingType::String => "string",
+                SettingType::Int { .. } => "int",
+                SettingType::Bool => "bool",
+                SettingType::Enum { .. } => "enum",
+            };
+            let values = match &spec.ty {
+                SettingType::Enum { values } => values.clone(),
+                _ => vec![],
+            };
+            let (min, max) = match &spec.ty {
+                SettingType::Int { min, max } => (*min, *max),
+                _ => (None, None),
+            };
+            // `is_default` = the resolved value is null (no configured or default
+            // value) or equals the manifest default.
+            let raw_val = resolved_map.get(&spec.key);
+            let is_default = matches!(raw_val, None | Some(Value::Null));
+            // Render the plaintext value as a string for the DTO.
+            let value_str = resolved_map.get(&spec.key).and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                Value::Bool(b) => Some(b.to_string()),
+                Value::Null => None,
+                _ => None,
+            });
+            PluginSettingDto {
+                key: spec.key.clone(),
+                ty: ty_str.to_owned(),
+                secret: spec.secret,
+                runtime: spec.runtime,
+                required: spec.required,
+                description: spec.description.clone(),
+                values,
+                value: value_str,
+                is_default,
+                min,
+                max,
+            }
         })
         .collect();
-    Json(list)
+
+    Ok(Json(PluginConfigResponse {
+        plugin_id,
+        settings,
+    }))
+}
+
+/// `POST /api/plugins/config/<id>` — validate and set one plugin setting.
+/// Secret settings go to the secret store; non-secret to the DB.
+async fn plugin_config_set_handler(
+    State(state): State<AppState>,
+    PathParam(plugin_id): PathParam<String>,
+    Json(req): Json<SetPluginConfigReq>,
+) -> Result<StatusCode, ApiError> {
+    use naiad_plugin_host::settings::{find_spec_for_write, validate_value};
+
+    let manifest = state
+        .plugin_registry
+        .manifest_for(&plugin_id)
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                format!("plugin {plugin_id:?} not found"),
+            )
+        })?;
+
+    // Validate: find the spec, check secret/non-secret confusion, type/range.
+    let spec = find_spec_for_write(&manifest, &req.key, false)
+        .or_else(|_| find_spec_for_write(&manifest, &req.key, true))
+        .map_err(bad)?;
+
+    // Validate the value. For a secret key, never echo the (rejected) value
+    // back — the validation message for int/enum/bool types embeds the raw
+    // value, which would leak the secret into the HTTP response and any error
+    // log. Return a value-free message instead.
+    validate_value(spec, &req.value).map_err(|e| {
+        if spec.secret {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("setting {:?}: invalid value for secret setting", req.key),
+            )
+        } else {
+            bad(e)
+        }
+    })?;
+
+    if spec.secret {
+        // Route to secret store.
+        let secret_store = state
+            .plugin_secret_store
+            .clone()
+            .ok_or_else(|| internal("plugin secret store not initialised"))?;
+        let (pid, key, val) = (plugin_id.clone(), req.key, req.value);
+        tokio::task::spawn_blocking(move || secret_store.set(&pid, &key, &val))
+            .await
+            .map_err(|e| internal(format!("task join: {e}")))?
+            .map_err(|e| internal(format!("secret store: {e}")))?;
+    } else {
+        // Route to DB.
+        let db = state.db.clone();
+        let (pid, key, val) = (plugin_id.clone(), req.key, req.value);
+        tokio::task::spawn_blocking(move || {
+            let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+            guard.set_plugin_setting(&pid, &key, &val)
+        })
+        .await
+        .map_err(|e| internal(format!("task join: {e}")))?
+        .map_err(|e| internal(format!("db: {e}")))?;
+    }
+
+    // Shut down the plugin (if running) so its next use respawns and picks up
+    // the new value via the resolver. Spec: a settings change takes effect on
+    // the plugin's next spawn, not while a warm child is mid-serve.
+    state.plugin_registry.shutdown_plugin(&plugin_id);
+
+    Ok(StatusCode::OK)
 }
 
 /// Build the live Hydrus config from the settings file. Unconfigured (no settings
@@ -2859,20 +3222,123 @@ async fn hydrus_config_get_handler(State(state): State<AppState>) -> Json<Hydrus
     })
 }
 
-/// `POST /api/tagger/lookup` — look up tags for files from the Hydrus tagger.
-/// When `apply=true`, the tags are also written into the local service.
+/// `POST /api/tagger/known-tags` — batched known-tags lookup for tag-session
+/// dedup: for each resolvable hash, the union of its effective (display) tags
+/// under `Merged` scope and its raw stored mapping tags (any status), as plain
+/// tag strings. Unresolvable hashes are omitted from the map (the client
+/// treats them as empty sets). Replaces the UI's two GETs per file
+/// (`/api/tags/detailed` + `/api/tags/raw`), which at 90k files meant 180k
+/// requests fired at once — freezing the tab before any stream opened.
+/// Files resolved per tag-lane acquisition inside `tagger_known_tags_handler`.
+/// Small enough that a queued interactive tag read (detail panel, autocomplete)
+/// waits at most one sub-batch of short indexed reads before the lane frees,
+/// large enough that per-acquisition overhead stays negligible against the
+/// ~4096-file client chunk it splits.
+const KNOWN_TAGS_SUBBATCH: usize = 256;
+
+async fn tagger_known_tags_handler(
+    State(state): State<AppState>,
+    Json(req): Json<TaggerKnownTagsReq>,
+) -> Result<Json<std::collections::HashMap<String, Vec<String>>>, ApiError> {
+    // Merged display tags resolve through the relation graph; wait (off-lane)
+    // for the background warmup so this read doesn't build it inline on the
+    // single tag-lane connection (#126, same rule as tags_detailed_handler).
+    await_relation_graph(&state).await;
+    let total = req.hashes.len();
+    let started = Instant::now();
+    tracing::info!(
+        target: "plugin",
+        files = total,
+        "known-tags batch: start"
+    );
+    // Sub-batch the chunk across several tag-lane acquisitions instead of holding
+    // the single lane connection for the whole chunk (~4096 files of short indexed
+    // reads). Each `on_tag_db` closure runs one KNOWN_TAGS_SUBBATCH slice and then
+    // releases the lane, so a queued detail-panel/autocomplete read gets a turn
+    // between slices instead of stalling for the entire chunk — at 90k files the
+    // prep fires ~22 chunks, and without sub-batching each held the lane long
+    // enough to make the rest of the UI's tag reads feel frozen for its duration.
+    let mut map = std::collections::HashMap::with_capacity(req.hashes.len());
+    let hashes = std::sync::Arc::new(req.hashes);
+    for start in (0..hashes.len()).step_by(KNOWN_TAGS_SUBBATCH) {
+        let end = (start + KNOWN_TAGS_SUBBATCH).min(hashes.len());
+        let hashes = hashes.clone();
+        let slice = on_tag_db(&state, move |db| {
+            let mut out: Vec<(String, Vec<String>)> = Vec::with_capacity(end - start);
+            for hash in &hashes[start..end] {
+                let Ok(file_id) = ops::resolve_file(db, hash) else {
+                    continue; // unknown hash → omitted; client defaults to empty
+                };
+                let mut tags: std::collections::HashSet<String> = db
+                    .display_tags_of(file_id, naiad_db::ReadScope::Merged)?
+                    .into_iter()
+                    // Plain tag string, NOT ops::render_tag's `*`-prefixed form:
+                    // a prefixed entry would never match a proposed tag, silently
+                    // breaking dedup for every pulled-only tag.
+                    .map(|t| t.tag.to_string())
+                    .collect();
+                for row in db.tags_of_with_provenance(file_id)? {
+                    tags.insert(row.tag.to_string());
+                }
+                out.push((hash.clone(), tags.into_iter().collect::<Vec<_>>()));
+            }
+            Ok(out)
+        })
+        .await?;
+        map.extend(slice);
+        // Log roughly every 10k files (once per ~10k/subbatch acquisitions).
+        if end % 10_000 < KNOWN_TAGS_SUBBATCH {
+            tracing::info!(
+                target: "plugin",
+                done = end,
+                total,
+                "known-tags batch: progress"
+            );
+        }
+    }
+    tracing::info!(
+        target: "plugin",
+        files = total,
+        resolved = map.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "known-tags batch: done"
+    );
+    Ok(Json(map))
+}
+
+/// `POST /api/tagger/lookup` — look up tags for files from any registered
+/// tagger plugin.  `plugin_id = "hydrus"` routes to the compiled-in Hydrus
+/// plugin (existing behavior, no origin stamp); any other id routes to a
+/// registered external plugin with full origin stamping on `apply = true`.
+///
+/// `runtime` carries per-invocation overrides for settings marked `runtime =
+/// true` in the plugin manifest (only honored for external plugins; Hydrus
+/// does not declare a settings schema here).
 async fn tagger_lookup_handler(
     State(state): State<AppState>,
     Json(req): Json<TaggerLookupReq>,
 ) -> Result<Json<Vec<TaggerLookupItem>>, ApiError> {
     let db = state.db.clone();
+    let registry = state.plugin_registry.clone();
     let cfg = hydrus_config(&state);
+    let runtime = req.runtime.unwrap_or_default();
+    // Each file lookup may block for up to 30 s (external plugin child call).
+    // The DB mutex is acquired only in brief bursts inside `lookup_any`; it is
+    // NEVER held across the child call.  See `plugins::lookup_any` for the
+    // lock-burst discipline.
     let items = tokio::task::spawn_blocking(move || {
-        let db = db.lock_recover();
         let mut out = Vec::new();
         for f in req.files {
-            let tags =
-                crate::plugins::lookup(&db, &cfg, &f, req.apply).map_err(|e| e.to_string())?;
+            let tags = crate::plugins::lookup_any(
+                &db,
+                &registry,
+                &cfg,
+                &req.plugin_id,
+                &f,
+                req.apply,
+                &runtime,
+            )
+            .map_err(|e| e.to_string())?;
             out.push(TaggerLookupItem {
                 file: f,
                 tags: tags.iter().map(|t| t.to_string()).collect(),
@@ -2886,25 +3352,41 @@ async fn tagger_lookup_handler(
     Ok(Json(items))
 }
 
-/// `POST /api/source/import` — bulk Hydrus import. `library_only` pulls tags just
-/// for files already in the library; otherwise every Hydrus-owned file plus the
-/// relation graph. Reads (`/file`, `/search`, …) use a separate connection, so
-/// the UI stays responsive while this writer runs.
+/// `POST /api/source/import` — bulk import from any registered source plugin.
 ///
-/// For the full (non-library) import the writer mutex is held only in short
-/// bursts — setup, one burst per write batch (4 096 records), and a final
-/// resolve — so interactive writes can interleave.
+/// `plugin_id = "hydrus"` routes to the compiled-in Hydrus path (unchanged
+/// behavior: `library_only` flag, sha256 backfill, staged + resolve).
+/// Any other id routes to the external plugin registry: the child streams
+/// records into `BatchSink`, which flushes in short lock bursts; the DB
+/// mutex is NEVER held across the child's blocking call.
+///
+/// For the Hydrus full (non-library) import the writer mutex is held only in
+/// short bursts — setup, one burst per write batch (4 096 records), and a
+/// final resolve — so interactive writes can interleave.
 async fn source_import_handler(
     State(state): State<AppState>,
     Json(req): Json<SourceImportReq>,
 ) -> Result<Json<SourceImportSummary>, ApiError> {
     let db = state.db.clone();
     let cfg = hydrus_config(&state);
+    let registry = state.plugin_registry.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        if req.library_only {
-            crate::plugins::run_library_import(&db, &cfg).map_err(|e| e.to_string())
+        if req.plugin_id == "hydrus" {
+            if req.library_only {
+                crate::plugins::run_library_import(&db, &cfg).map_err(|e| e.to_string())
+            } else {
+                crate::plugins::run_import(&db, &cfg).map_err(|e| e.to_string())
+            }
         } else {
-            crate::plugins::run_import(&db, &cfg).map_err(|e| e.to_string())
+            crate::plugins::run_plugin_source_import(
+                &db,
+                &registry,
+                &cfg,
+                &req.plugin_id,
+                &std::collections::HashMap::new(),
+                |_done, _total| {},
+            )
+            .map_err(|e| e.to_string())
         }
     })
     .await
@@ -2921,7 +3403,6 @@ async fn source_import_handler(
 
 #[derive(Deserialize)]
 struct ImportStreamQuery {
-    #[allow(dead_code)]
     plugin_id: Option<String>,
 }
 
@@ -2931,43 +3412,81 @@ enum ImportMsg {
     Failed(String),
 }
 
-/// `GET /api/source/import/stream` — SSE variant of the **library** import: emits
-/// `progress` ticks as files are tagged (tags are committed in batches, so they
-/// land file-by-file and survive an interrupted stream), then a terminal
-/// `summary` (or `error`) event. The synchronous `POST /api/source/import`
-/// remains the canonical path for the full import and the CLI.
+/// `GET /api/source/import/stream` — SSE streaming import for any source plugin.
+///
+/// `plugin_id = "hydrus"` (or absent) routes to the Hydrus library import with
+/// file-by-file `progress` ticks.  Any other id routes to the external plugin
+/// registry: the child's `progress` notifications are relayed as SSE `progress`
+/// events (using `files` = `done`, `total` = `total`, `mappings` = 0).
+/// A terminal `summary` or `error` event closes the stream.
 async fn source_import_stream_handler(
     State(state): State<AppState>,
-    Query(_q): Query<ImportStreamQuery>,
+    Query(q): Query<ImportStreamQuery>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ImportMsg>();
     let db = state.db.clone();
     let cfg = hydrus_config(&state);
+    let registry = state.plugin_registry.clone();
+    let plugin_id = q.plugin_id.unwrap_or_else(|| "hydrus".to_owned());
+
     tokio::task::spawn_blocking(move || {
-        let tx_prog = tx.clone();
-        let res = crate::plugins::run_library_import_with_progress(
-            &db,
-            &cfg,
-            |files, total, mappings| {
-                let _ = tx_prog.send(ImportMsg::Progress(ImportProgress {
-                    files,
-                    total,
-                    mappings,
-                }));
-            },
-        );
-        match res {
-            Ok(o) => {
-                let _ = tx.send(ImportMsg::Done(SourceImportSummary {
-                    mappings_staged: o.mappings_staged,
-                    mappings_resolved: o.mappings_resolved,
-                    siblings: o.siblings,
-                    parents: o.parents,
-                    sha256_backfilled: o.sha256_backfilled,
-                }));
+        if plugin_id == "hydrus" {
+            let tx_prog = tx.clone();
+            let res = crate::plugins::run_library_import_with_progress(
+                &db,
+                &cfg,
+                |files, total, mappings| {
+                    let _ = tx_prog.send(ImportMsg::Progress(ImportProgress {
+                        files,
+                        total,
+                        mappings,
+                    }));
+                },
+            );
+            match res {
+                Ok(o) => {
+                    let _ = tx.send(ImportMsg::Done(SourceImportSummary {
+                        mappings_staged: o.mappings_staged,
+                        mappings_resolved: o.mappings_resolved,
+                        siblings: o.siblings,
+                        parents: o.parents,
+                        sha256_backfilled: o.sha256_backfilled,
+                    }));
+                }
+                Err(e) => {
+                    let _ = tx.send(ImportMsg::Failed(e.to_string()));
+                }
             }
-            Err(e) => {
-                let _ = tx.send(ImportMsg::Failed(e.to_string()));
+        } else {
+            // External plugin: relay child progress notifications as SSE ticks.
+            let tx_prog = tx.clone();
+            let res = crate::plugins::run_plugin_source_import(
+                &db,
+                &registry,
+                &cfg,
+                &plugin_id,
+                &std::collections::HashMap::new(),
+                |done, total| {
+                    let _ = tx_prog.send(ImportMsg::Progress(ImportProgress {
+                        files: done,
+                        total: total.unwrap_or(0),
+                        mappings: 0,
+                    }));
+                },
+            );
+            match res {
+                Ok(o) => {
+                    let _ = tx.send(ImportMsg::Done(SourceImportSummary {
+                        mappings_staged: o.mappings_staged,
+                        mappings_resolved: o.mappings_resolved,
+                        siblings: o.siblings,
+                        parents: o.parents,
+                        sha256_backfilled: o.sha256_backfilled,
+                    }));
+                }
+                Err(e) => {
+                    let _ = tx.send(ImportMsg::Failed(e.to_string()));
+                }
             }
         }
     });
@@ -2981,6 +3500,860 @@ async fn source_import_stream_handler(
         Ok(ev.unwrap_or_else(|_| Event::default().event("error").data("serialize error")))
     });
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// One lifecycle message from a streamed tag-session run, mapped 1:1 onto SSE
+/// events. Mirrors `PullMsg`.
+enum SessionMsg {
+    Result(TagSessionResult),
+    FileError(TagSessionFileError),
+    Summary(TagSessionRunSummary),
+    /// Stream-fatal (unknown/incapable plugin, empty request). Terminal.
+    Error(String),
+}
+
+/// True when `plugin_id` names a registered plugin whose tagger capability is on.
+///
+/// Consults the live registry (builtins **and** discovered external plugins),
+/// not the hardcoded builtin list — external taggers like `rule34`/`booru` only
+/// appear via the registry, so gating on the builtin list alone would reject
+/// them with "has no tagger capability" even when their manifest declares it.
+fn is_tagger(state: &AppState, plugin_id: &str) -> bool {
+    state
+        .plugin_registry
+        .list()
+        .iter()
+        .any(|p| p.id == plugin_id && p.tagger)
+}
+
+/// Per-file preview lookup for a non-repo tag-session run.
+///
+/// Dispatch: `hydrus` → its dedicated off-lock session backend
+/// ([`crate::plugins::session_tags_for_with_reader`], sharing one Hydrus DB
+/// handle for the whole run via `hydrus_reader` — the handler passes the same
+/// cache slot for every file, so the Hydrus DB is opened at most once per run
+/// instead of once per file); any other id → the external-plugin registry via
+/// [`crate::plugins::lookup_any`] with `apply = false` (preview-only, no
+/// writes). Routing externals through the Hydrus backend instead would reject
+/// them with "unknown tagger plugin" — that backend is Hydrus-only by
+/// contract. An open failure (e.g. Hydrus unconfigured) is cached too, so
+/// every file reports the same error without retrying the open 90k times.
+fn session_preview_local(
+    db: &std::sync::Mutex<Db>,
+    registry: &crate::plugins::RegistryHandle,
+    cfg: &crate::plugins::HydrusConfig,
+    hydrus_reader: &mut Option<Result<naiad_plugin_hydrus::HydrusReader, String>>,
+    plugin_id: &str,
+    hash: &str,
+) -> Result<Vec<naiad_core::Tag>, String> {
+    if plugin_id == crate::plugins::HYDRUS_PLUGIN_ID {
+        let reader = hydrus_reader.get_or_insert_with(|| {
+            crate::plugins::session_hydrus_reader(cfg).map_err(|e| e.to_string())
+        });
+        match reader {
+            Ok(r) => {
+                crate::plugins::session_tags_for_with_reader(db, r, hash).map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e.clone()),
+        }
+    } else {
+        let no_overrides = std::collections::HashMap::new();
+        crate::plugins::lookup_any(db, registry, cfg, plugin_id, hash, false, &no_overrides)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// `POST /api/tagger/session/stream` — SSE preview run of a Tagger method over a
+/// file selection. Emits one `result` (or `file_error`) event per file in
+/// completion order, then a terminal `summary` (or a single `error` for a
+/// cannot-begin condition). Preview-only — no writes (the `Tagger` contract).
+/// Transport/framing mirror `files_pull_tags_stream_handler`; per-file failures
+/// stay non-fatal, exactly as per-repo failures do in the pull path.
+async fn tagger_session_stream_handler(
+    State(state): State<AppState>,
+    Json(req): Json<TagSessionStreamReq>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    // Bounded channel (not unbounded): on a large-session reconnect the replay
+    // loop below emits one `result` event per already-done pair — up to ~90k
+    // messages, each cloning a hash + its tag Vec. With an unbounded channel the
+    // blocking producer races ahead of the network-bound SSE consumer and buffers
+    // the whole burst in RAM (tens of MB) before the client drains a byte. A
+    // bounded channel applies natural backpressure: the producer thread parks in
+    // `blocking_send` when the consumer falls behind, capping resident memory and
+    // pacing the replay to the socket. SESSION_CHAN_CAP is comfortably larger than
+    // FLUSH_N so the steady-state live loop never blocks on a healthy client.
+    const SESSION_CHAN_CAP: usize = 1024;
+    let (tx, rx) = tokio::sync::mpsc::channel::<SessionMsg>(SESSION_CHAN_CAP);
+
+    // Cannot-begin conditions: single terminal error, like prepare_pull_stream.
+    let mut hashes = req.hashes;
+    // Durable sessions persist their file list at create time (create_session),
+    // so the client may omit the (up to ~6MB at 90k files) hashes array from the
+    // stream and reconnect requests and let the daemon load it from the session
+    // row here. This removes a large repeated JSON.stringify off the client's main
+    // thread and a multi-MB upload on every backoff reconnect (spec §9.8). A
+    // load failure leaves `hashes` empty, so the empty-check below reports the
+    // cannot-begin error (the warn log carries the real cause).
+    if hashes.is_empty() {
+        if let Some(sid) = req.session_id {
+            let db_load = state.db.clone();
+            match tokio::task::spawn_blocking(move || {
+                db_load.lock_recover().session_file_hashes(sid)
+            })
+            .await
+            {
+                Ok(Ok(Some(loaded))) => hashes = loaded,
+                Ok(Ok(None)) => {
+                    tracing::warn!(
+                        target: "plugin",
+                        session = sid,
+                        "tag session: session not found when loading hashes"
+                    );
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        target: "plugin",
+                        session = sid,
+                        error = %e,
+                        "tag session: failed to load session hashes"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "plugin",
+                        session = sid,
+                        error = %e,
+                        "tag session: hash-load task join error"
+                    );
+                }
+            }
+        }
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    if hashes.is_empty() {
+        tracing::warn!(
+            target: "plugin",
+            plugin = %req.plugin_id,
+            "tag session rejected: no hashes given"
+        );
+        let _ = tx
+            .send(SessionMsg::Error("no hashes given".to_string()))
+            .await;
+    } else if !is_tagger(&state, &req.plugin_id) {
+        tracing::warn!(
+            target: "plugin",
+            plugin = %req.plugin_id,
+            "tag session rejected: plugin has no tagger capability"
+        );
+        let _ = tx
+            .send(SessionMsg::Error(format!(
+                "plugin {:?} has no tagger capability",
+                req.plugin_id
+            )))
+            .await;
+    } else {
+        // The repo tagger resolves its repo set once per run — subscribed
+        // repos in priority order, each with its effective privacy ceiling.
+        // An empty set is a cannot-begin condition, like an unknown plugin.
+        let repo_set: Result<Option<Vec<(String, u32)>>, String> =
+            if req.plugin_id == crate::plugins::REPO_PLUGIN_ID {
+                match on_read_db(&state, |db| {
+                    let mut with_p = ops::list_repos(db)?
+                        .into_iter()
+                        .map(|s| {
+                            let p = db.service_priority(s.id)?;
+                            Ok((p, s))
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    with_p.sort_by_key(|(p, s)| (std::cmp::Reverse(*p), s.id));
+                    Ok(with_p.into_iter().map(|(_, s)| s.name).collect::<Vec<_>>())
+                })
+                .await
+                {
+                    Ok(names) if names.is_empty() => Err("no repos subscribed".to_string()),
+                    Ok(names) => Ok(Some(
+                        names
+                            .into_iter()
+                            .map(|n| {
+                                let bits = repo_max_query_bits(&state, &n);
+                                (n, bits)
+                            })
+                            .collect(),
+                    )),
+                    Err(e) => Err(format!("listing repos failed: {}", e.1)),
+                }
+            } else {
+                Ok(None)
+            };
+        match repo_set {
+            Err(m) => {
+                tracing::warn!(
+                    target: "plugin",
+                    plugin = %req.plugin_id,
+                    reason = %m,
+                    "tag session rejected: cannot begin"
+                );
+                let _ = tx.send(SessionMsg::Error(m)).await;
+            }
+            Ok(repo_set) => {
+                let db = state.db.clone();
+                let cfg = hydrus_config(&state);
+                let caps_cache = state.caps_cache.clone();
+                let registry = state.plugin_registry.clone();
+                let plugin_id = req.plugin_id;
+                let session_id = req.session_id;
+                let started = Instant::now();
+                tokio::task::spawn_blocking(move || {
+                    let total = hashes.len();
+                    let mut results = 0u64;
+                    let mut no_results = 0u64;
+                    let mut errors = 0u64;
+
+                    // ── Durable-mode setup (spec §7.2) ──────────────────────
+                    // Back-fill plugin_id into the session row. The UI creates
+                    // the session with plugin_ids=[] before any stream request
+                    // arrives; the first (and any subsequent) stream request
+                    // persists the actual plugin id so that
+                    // session_is_fully_streamed and the list summary are correct.
+                    if let Some(sid) = session_id {
+                        let guard = db.lock_recover();
+                        if let Err(e) = guard.add_session_plugin(sid, &plugin_id) {
+                            tracing::warn!(
+                                target: "plugin",
+                                session = sid,
+                                plugin = %plugin_id,
+                                error = %e,
+                                "tag session: failed to persist plugin_id"
+                            );
+                        }
+                    }
+                    // Map file_hash → tags for cursor-complete ('done') pairs:
+                    // these are SKIPPED in the live loop and their stored result
+                    // events are replayed first. 'error' pairs are NOT in this
+                    // map — they are re-streamed live (spec §13: "file_error
+                    // writes an error outcome and is not skipped on re-run").
+                    // Two set-based queries (not one file_proposals per done
+                    // file): on a large-session reconnect the former N+1 loop
+                    // issued up to ~90k round-trips under a single DB-lock hold,
+                    // freezing unrelated UI queries every time the stream dropped.
+                    let done_pairs: std::collections::HashMap<String, Vec<String>> =
+                        if let Some(sid) = session_id {
+                            db.lock_recover()
+                                .stream_done_proposals(sid, &plugin_id)
+                                .unwrap_or_default()
+                            // 'error' pairs are excluded → re-streamed live.
+                        } else {
+                            std::collections::HashMap::new()
+                        };
+                    let skipped_count = done_pairs.len();
+
+                    tracing::info!(
+                        target: "plugin",
+                        plugin = %plugin_id,
+                        files = total,
+                        session = ?session_id,
+                        resume = skipped_count,
+                        "tag session started"
+                    );
+
+                    // ── Replay already-done pairs (in original order) ────────
+                    // Emit stored `result` events for 'done' cursor pairs so a
+                    // reconnecting UI repaints all previously-streamed rows.
+                    // 'error' pairs are NOT replayed — they will be re-run live.
+                    // Tally replayed pairs into the summary counters so that
+                    // results + no_results + errors == files on a resumed run
+                    // (finding 4).
+                    for (i, hash) in hashes.iter().enumerate() {
+                        if let Some(tags) = done_pairs.get(hash) {
+                            crate::plugins::tally_replay_pair(tags, &mut results, &mut no_results);
+                            let index = i + 1;
+                            // blocking_send parks this blocking thread when the
+                            // bounded channel is full, pacing the replay burst to
+                            // the SSE consumer. An Err means the client dropped mid
+                            // -replay — stop replaying (no consumer left to feed).
+                            if tx
+                                .blocking_send(SessionMsg::Result(TagSessionResult {
+                                    hash: hash.clone(),
+                                    tags: tags.clone(),
+                                    index,
+                                    total,
+                                }))
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+
+                    // ── Live streaming loop ──────────────────────────────────
+                    // One Hydrus DB handle for the whole run (opened lazily on
+                    // the first hydrus file; an open failure is cached so it
+                    // isn't retried per file). A transiently-failed open thus
+                    // errors the whole run, but those files persist as 'error'
+                    // cursor rows, which resume re-runs with a fresh cache —
+                    // self-healing on the next reconnect.
+                    let mut hydrus_reader: Option<
+                        Result<naiad_plugin_hydrus::HydrusReader, String>,
+                    > = None;
+                    let mut live_done: u64 = 0;
+                    // Buffer of durable stream writes, flushed in batches of
+                    // FLUSH_N (below) instead of one transaction per file.
+                    const FLUSH_N: usize = 256;
+                    let mut buffer: Vec<crate::plugins::StreamPersistItem> =
+                        Vec::with_capacity(FLUSH_N);
+                    for (i, hash) in hashes.iter().enumerate() {
+                        if done_pairs.contains_key(hash) {
+                            continue; // already done, replayed above
+                        }
+                        // Server-side cancel: the receiver is dropped when the client
+                        // disconnects, so abandon the run at the next file boundary.
+                        if tx.is_closed() {
+                            // Persist whatever is buffered so a mid-batch disconnect
+                            // doesn't discard that progress (resume would otherwise
+                            // re-run those already-looked-up files).
+                            if let Some(sid) = session_id {
+                                if !buffer.is_empty() {
+                                    let _ = crate::plugins::persist_stream_batch(
+                                        &db, sid, &plugin_id, &buffer, true,
+                                    );
+                                    buffer.clear();
+                                }
+                            }
+                            tracing::info!(
+                                target: "plugin",
+                                plugin = %plugin_id,
+                                session = ?session_id,
+                                files = total,
+                                done = skipped_count as u64 + live_done,
+                                results,
+                                no_results,
+                                errors,
+                                elapsed_ms = started.elapsed().as_millis() as u64,
+                                "tag session cancelled (client disconnected)"
+                            );
+                            return;
+                        }
+                        let index = i + 1;
+                        let looked_up = match &repo_set {
+                            Some(repos) => {
+                                ops::repo_session_tags_for(&db, &caps_cache, repos, hash)
+                                    .map_err(|e| format!("{e:#}"))
+                            }
+                            None => session_preview_local(
+                                &db,
+                                &registry,
+                                &cfg,
+                                &mut hydrus_reader,
+                                &plugin_id,
+                                hash,
+                            ),
+                        };
+                        match &looked_up {
+                            Ok(tags) => {
+                                let tag_strs: Vec<String> =
+                                    tags.iter().map(|t| t.to_string()).collect();
+                                if tag_strs.is_empty() {
+                                    no_results += 1;
+                                } else {
+                                    results += 1;
+                                }
+                                // Buffer the durable write; the batch is flushed
+                                // every FLUSH_N files (below) in one transaction
+                                // instead of one fsync per file. Emitting the SSE
+                                // event ahead of the flush is safe: the DB is the
+                                // source of truth on resume, so a file emitted but
+                                // lost in an unflushed batch is simply re-streamed.
+                                if session_id.is_some() {
+                                    buffer.push(crate::plugins::StreamPersistItem {
+                                        file_hash: hash.clone(),
+                                        tags: tag_strs.clone(),
+                                        outcome: "done",
+                                        error_msg: None,
+                                    });
+                                }
+                                let _ = tx.blocking_send(SessionMsg::Result(TagSessionResult {
+                                    hash: hash.clone(),
+                                    tags: tag_strs,
+                                    index,
+                                    total,
+                                }));
+                            }
+                            Err(message) => {
+                                errors += 1;
+                                // Error outcome: buffer an 'error' cursor row (not
+                                // 'done'), so resume re-runs this pair. Flushed with
+                                // the rest of the batch below.
+                                if session_id.is_some() {
+                                    buffer.push(crate::plugins::StreamPersistItem {
+                                        file_hash: hash.clone(),
+                                        tags: Vec::new(),
+                                        outcome: "error",
+                                        error_msg: Some(message.clone()),
+                                    });
+                                }
+                                let _ =
+                                    tx.blocking_send(SessionMsg::FileError(TagSessionFileError {
+                                        hash: hash.clone(),
+                                        message: message.clone(),
+                                        index,
+                                        total,
+                                    }));
+                            }
+                        }
+                        live_done += 1;
+                        // Flush the buffered durable writes every FLUSH_N files in
+                        // one transaction (folding the §7.2/§10 updated_at bump into
+                        // it via `touch`). This replaces the old per-file persist +
+                        // per-25-file touch: ~256× fewer lock grabs and fsyncs, so
+                        // the run stays fast and stops starving unrelated UI queries
+                        // of the global DB lock.
+                        if let Some(sid) = session_id {
+                            if buffer.len() >= FLUSH_N {
+                                if let Err(e) = crate::plugins::persist_stream_batch(
+                                    &db, sid, &plugin_id, &buffer, true,
+                                ) {
+                                    tracing::warn!(
+                                        target: "plugin",
+                                        session = sid,
+                                        error = %e,
+                                        "tag session: failed to persist stream batch"
+                                    );
+                                }
+                                buffer.clear();
+                                tracing::info!(
+                                    target: "plugin",
+                                    session = sid,
+                                    plugin = %plugin_id,
+                                    done = skipped_count as u64 + live_done,
+                                    total,
+                                    "tag session streaming"
+                                );
+                            }
+                        }
+                    }
+                    // Final flush: commit the last partial batch before the summary.
+                    if let Some(sid) = session_id {
+                        if !buffer.is_empty() {
+                            if let Err(e) = crate::plugins::persist_stream_batch(
+                                &db, sid, &plugin_id, &buffer, true,
+                            ) {
+                                tracing::warn!(
+                                    target: "plugin",
+                                    session = sid,
+                                    error = %e,
+                                    "tag session: failed to persist final stream batch"
+                                );
+                            }
+                            buffer.clear();
+                        }
+                    }
+                    tracing::info!(
+                        target: "plugin",
+                        plugin = %plugin_id,
+                        session = ?session_id,
+                        files = total as u64,
+                        results,
+                        no_results,
+                        errors,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "tag session finished"
+                    );
+                    let _ = tx.blocking_send(SessionMsg::Summary(TagSessionRunSummary {
+                        files: total as u64,
+                        results,
+                        no_results,
+                        errors,
+                    }));
+                });
+            }
+        }
+    }
+
+    let stream = ReceiverStream::new(rx).map(|msg| {
+        let ev = match msg {
+            SessionMsg::Result(r) => Event::default().event("result").json_data(r),
+            SessionMsg::FileError(f) => Event::default().event("file_error").json_data(f),
+            SessionMsg::Summary(s) => Event::default().event("summary").json_data(s),
+            SessionMsg::Error(m) => Event::default()
+                .event("error")
+                .json_data(PullError { message: m }),
+        };
+        Ok(ev.unwrap_or_else(|_| Event::default().event("error").data("serialize error")))
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// `POST /api/tagger/session/apply` — write the curated `file → tags` map into
+/// the method's local service, origin stamped (ADR 0026). Synchronous JSON, one
+/// bounded batch under the write lock — the `source_import_handler` shape.
+///
+/// When `session_id` is present the daemon reads accepted proposals from the DB
+/// (ignoring `files`), and `apply_session` flips `applied=1` on inserted rows
+/// and updates session status inside the same transaction (spec §7.4).
+async fn tagger_session_apply_handler(
+    State(state): State<AppState>,
+    Json(req): Json<TagSessionApplyReq>,
+) -> Result<Json<TagSessionApplySummary>, ApiError> {
+    let db = state.db.clone();
+    let cfg = hydrus_config(&state);
+    let registry = state.plugin_registry.clone();
+    let plugin_id = req.plugin_id.clone();
+    let session_id = req.session_id;
+    let started = Instant::now();
+    let log_id = plugin_id.clone();
+
+    // Durable path: load accepted proposals from the DB (ignore request files).
+    // Stateless path: use request files directly.
+    let files: Vec<(String, Vec<String>)> = if let Some(sid) = session_id {
+        let db2 = db.clone();
+        let pid = plugin_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = db2.lock_recover();
+            guard
+                .accepted_proposals_for_plugin(sid, &pid)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(internal)?
+        .map_err(bad)?
+    } else {
+        req.files.into_iter().map(|f| (f.hash, f.tags)).collect()
+    };
+
+    let file_count = files.len();
+    tracing::info!(
+        target: "plugin",
+        plugin = %plugin_id,
+        session = ?session_id,
+        files = file_count,
+        "tag session apply started"
+    );
+    let out = tokio::task::spawn_blocking(move || {
+        let guard = db.lock_recover();
+        crate::plugins::apply_session(&guard, &registry, &cfg, &plugin_id, &files, session_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|e| {
+        tracing::warn!(
+            target: "plugin",
+            plugin = %log_id,
+            files = file_count,
+            error = %e,
+            "tag session apply failed"
+        );
+        bad(e)
+    })?;
+    tracing::info!(
+        target: "plugin",
+        plugin = %log_id,
+        session = ?session_id,
+        files = out.files,
+        mappings_applied = out.mappings_applied,
+        skipped = out.skipped,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "tag session apply finished"
+    );
+    let mut inserted_by_hash: Vec<TagSessionApplyFile> = Vec::new();
+    for (hash, tag) in out.inserted {
+        match inserted_by_hash.last_mut() {
+            Some(f) if f.hash == hash => f.tags.push(tag),
+            _ => inserted_by_hash.push(TagSessionApplyFile {
+                hash,
+                tags: vec![tag],
+            }),
+        }
+    }
+    Ok(Json(TagSessionApplySummary {
+        files: out.files,
+        mappings_applied: out.mappings_applied,
+        skipped: out.skipped,
+        service_id: out.service_id,
+        origin: out.origin,
+        inserted: inserted_by_hash,
+    }))
+}
+
+/// `POST /api/tagger/session/unapply` — remove a previously-applied curated
+/// `file → tags` map (the Undo of `session/apply`). Synchronous JSON, one
+/// bounded batch under the write lock.
+///
+/// When `session_id` is present the daemon reads `applied=1` rows from the DB
+/// (ignoring `files`) and clears their `applied` flag after a successful undo,
+/// reverting the session to `active` if it was previously `applied` (spec §7.4).
+async fn tagger_session_unapply_handler(
+    State(state): State<AppState>,
+    Json(req): Json<TagSessionUnapplyReq>,
+) -> Result<Json<TagSessionUnapplySummary>, ApiError> {
+    let db = state.db.clone();
+    let registry = state.plugin_registry.clone();
+    let plugin_id = req.plugin_id.clone();
+    let session_id = req.session_id;
+    let started = Instant::now();
+    let log_id = plugin_id.clone();
+
+    // Durable path: load applied rows from the DB (ignore request files).
+    // Stateless path: use request files directly.
+    let files: Vec<(String, Vec<String>)> = if let Some(sid) = session_id {
+        let db2 = db.clone();
+        let pid = plugin_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = db2.lock_recover();
+            guard
+                .applied_proposals_for_plugin(sid, &pid)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(internal)?
+        .map_err(bad)?
+    } else {
+        req.files.into_iter().map(|f| (f.hash, f.tags)).collect()
+    };
+
+    let file_count = files.len();
+    tracing::info!(
+        target: "plugin",
+        plugin = %plugin_id,
+        session = ?session_id,
+        files = file_count,
+        "tag session unapply started"
+    );
+    let out = tokio::task::spawn_blocking(move || {
+        let guard = db.lock_recover();
+        // Durable path (session_id Some): unapply_session wraps removals,
+        // applied-flag clear, and status revert in ONE transaction (finding 2).
+        // Stateless path (None): byte-identical to the pre-session behavior.
+        let result =
+            crate::plugins::unapply_session(&guard, &registry, &plugin_id, &files, session_id)
+                .map_err(|e| e.to_string())?;
+        Ok::<_, String>(result)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|e| {
+        tracing::warn!(
+            target: "plugin",
+            plugin = %log_id,
+            files = file_count,
+            error = %e,
+            "tag session unapply failed"
+        );
+        bad(e)
+    })?;
+    tracing::info!(
+        target: "plugin",
+        plugin = %log_id,
+        session = ?session_id,
+        files = out.files,
+        mappings_removed = out.mappings_removed,
+        skipped = out.skipped,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "tag session unapply finished"
+    );
+    Ok(Json(TagSessionUnapplySummary {
+        files: out.files,
+        mappings_removed: out.mappings_removed,
+        skipped: out.skipped,
+    }))
+}
+
+// ── Durable session lifecycle handlers (spec 2026-08-25-tag-session-resilience M2) ──
+
+/// Helper: parse a JSON-array stored in the DB into a `Vec<String>`.
+fn parse_json_str_array(s: &str) -> Vec<String> {
+    serde_json::from_str(s).unwrap_or_default()
+}
+
+/// Helper: convert a `TagSessionRow` into a `TagSessionSummary` DTO given
+/// the counts returned by `Db::session_counts`.
+fn row_to_summary(row: TagSessionRow, streamed: i64, proposals: i64) -> TagSessionSummary {
+    let plugin_ids: Vec<String> = parse_json_str_array(&row.plugin_ids_json);
+    let file_hashes: Vec<String> = parse_json_str_array(&row.file_hashes_json);
+    let file_count = file_hashes.len();
+    let files_total_pairs = file_count * plugin_ids.len();
+    TagSessionSummary {
+        session_id: row.id,
+        label: row.label,
+        file_count,
+        plugin_ids,
+        status: row.status,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        proposals_streamed_pairs: streamed,
+        files_total_pairs,
+        proposals_total: proposals,
+    }
+}
+
+/// `POST /api/tagger/session` — create a durable tag-curation session.
+async fn tagger_session_create_handler(
+    State(state): State<AppState>,
+    Json(req): Json<TagSessionCreateReq>,
+) -> Result<Json<TagSessionCreateResp>, ApiError> {
+    let db = state.db.clone();
+    let file_hashes = req.file_hashes.clone();
+    let plugin_ids = req.plugin_ids.clone();
+    let label = req.label.clone();
+    if file_hashes.is_empty() {
+        return Err(bad("file_hashes must not be empty".to_string()));
+    }
+    let session_id = tokio::task::spawn_blocking(move || {
+        let guard = db.lock_recover();
+        guard
+            .create_session(&file_hashes, &plugin_ids, label.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(internal)?
+    .map_err(bad)?;
+    tracing::info!(
+        target: "plugin",
+        session = session_id,
+        files = req.file_hashes.len(),
+        methods = req.plugin_ids.len(),
+        "tag session created"
+    );
+    Ok(Json(TagSessionCreateResp { session_id }))
+}
+
+/// `GET /api/tagger/sessions` — list unfinished sessions for the resume surface.
+async fn tagger_session_list_handler(
+    State(state): State<AppState>,
+) -> Result<Json<TagSessionListResp>, ApiError> {
+    let db = state.db.clone();
+    let sessions = tokio::task::spawn_blocking(move || {
+        let guard = db.lock_recover();
+        let rows = guard
+            .list_unfinished_sessions()
+            .map_err(|e| e.to_string())?;
+        let mut summaries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id = row.id;
+            let (streamed, proposals) = guard.session_counts(id).map_err(|e| e.to_string())?;
+            summaries.push(row_to_summary(row, streamed, proposals));
+        }
+        Ok::<_, String>(summaries)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(bad)?;
+    Ok(Json(TagSessionListResp { sessions }))
+}
+
+/// `GET /api/tagger/session/:id` — rehydrate a session for the UI.
+async fn tagger_session_get_handler(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<i64>,
+) -> Result<Json<TagSessionGetResp>, ApiError> {
+    let db = state.db.clone();
+    let started = std::time::Instant::now();
+    tracing::info!(target: "plugin", session = id, "tag session rehydrate started");
+    let resp = tokio::task::spawn_blocking(move || {
+        let guard = db.lock_recover();
+        let row = guard
+            .get_session(id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("session {id} not found"))?;
+        let file_hashes: Vec<String> = parse_json_str_array(&row.file_hashes_json);
+        let plugin_ids: Vec<String> = parse_json_str_array(&row.plugin_ids_json);
+        let pairs_raw = guard.get_session_pairs(id).map_err(|e| e.to_string())?;
+        let pairs: Vec<TagSessionPair> = pairs_raw
+            .into_iter()
+            .map(
+                |(file_hash, plugin_id, outcome, error_msg, props)| TagSessionPair {
+                    file_hash,
+                    plugin_id,
+                    outcome,
+                    error_msg,
+                    proposals: props
+                        .into_iter()
+                        .map(|(tag, vetoed, applied)| TagSessionProposalDto {
+                            tag,
+                            vetoed,
+                            applied,
+                        })
+                        .collect(),
+                },
+            )
+            .collect();
+        Ok::<_, String>(TagSessionGetResp {
+            session_id: row.id,
+            file_hashes,
+            plugin_ids,
+            status: row.status,
+            label: row.label,
+            pairs,
+        })
+    })
+    .await
+    .map_err(internal)?
+    .map_err(bad)?;
+    tracing::info!(
+        target: "plugin",
+        session = id,
+        files = resp.file_hashes.len(),
+        pairs = resp.pairs.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "tag session rehydrate served"
+    );
+    Ok(Json(resp))
+}
+
+/// `DELETE /api/tagger/session/:id` — discard a session (cascades to proposals
+/// and cursor). Applied mappings are not removed.
+async fn tagger_session_delete_handler(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<i64>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let guard = db.lock_recover();
+        guard.delete_session(id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(internal)?
+    .map_err(bad)?;
+    tracing::info!(
+        target: "plugin",
+        session = id,
+        "tag session deleted"
+    );
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// `PATCH /api/tagger/session/:id/curation` — persist a batch of veto-state
+/// changes. Applies each in one transaction and bumps `updated_at`.
+async fn tagger_session_curation_handler(
+    State(state): State<AppState>,
+    PathParam(id): PathParam<i64>,
+    Json(req): Json<TagSessionCurationReq>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    let db = state.db.clone();
+    let changes = req.changes;
+    tokio::task::spawn_blocking(move || {
+        let guard = db.lock_recover();
+        guard
+            .with_tx(|db| {
+                for change in &changes {
+                    db.set_veto(
+                        id,
+                        &change.file_hash,
+                        &change.plugin_id,
+                        &change.tag,
+                        change.vetoed,
+                    )?;
+                }
+                db.touch_session(id)?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(internal)?
+    .map_err(bad)?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 /// `POST /api/hydrus/relations` — pull the full Hydrus sibling/parent graph
@@ -3070,6 +4443,7 @@ async fn hydrus_relations_stream_handler(
 #[cfg(test)]
 mod lane_tests {
     use super::app;
+    use crate::lock::LockRecover;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
@@ -3773,6 +5147,1635 @@ mod lane_tests {
         );
         assert!(!text.contains("event: summary"), "must not emit a summary");
         assert_eq!(text.matches("event: error").count(), 1, "exactly one error");
+        drop(db_dir);
+    }
+
+    /// Build an `AppState` backed by a file-scoped DB with one imported PNG.
+    /// Returns (state, hash_hex, _keep_alive_dirs) — the caller MUST keep the
+    /// returned tuple alive for the duration of the test.
+    fn state_with_one_file() -> (
+        crate::AppState,
+        String,
+        (tempfile::TempDir, tempfile::TempDir),
+    ) {
+        let (db_dir, files_dir, db_path, db, hash) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64).with_read_db(&db_path);
+        (state, hash, (db_dir, files_dir))
+    }
+
+    #[tokio::test]
+    async fn tagger_session_apply_writes_tags() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let (state, hash, _dirs) = state_with_one_file();
+        let app = app(state);
+
+        let body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "files": [ { "hash": hash, "tags": ["maid", "character:samus"] } ]
+        })
+        .to_string();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_APPLY)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let summary: naiad_api::TagSessionApplySummary = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(summary.files, 1);
+        assert_eq!(summary.mappings_applied, 2);
+        assert_eq!(summary.origin.as_deref(), Some("hydrus"));
+    }
+
+    /// The batched known-tags endpoint returns each resolvable hash's stored
+    /// tags as plain strings (no `*` presence prefix) and omits unknown hashes
+    /// instead of failing the whole batch.
+    #[tokio::test]
+    async fn tagger_known_tags_batch_returns_stored_tags() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let (state, hash, _dirs) = state_with_one_file();
+        let app = app(state);
+
+        // Seed tags through the same write path the session apply uses.
+        let apply_body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "files": [ { "hash": hash, "tags": ["maid", "character:samus"] } ]
+        })
+        .to_string();
+        let apply_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_APPLY)
+                    .header("content-type", "application/json")
+                    .body(Body::from(apply_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(apply_res.status(), StatusCode::OK);
+
+        let bogus = "0".repeat(64);
+        let body = serde_json::json!({ "hashes": [hash, bogus] }).to_string();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_KNOWN_TAGS)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let map: std::collections::HashMap<String, Vec<String>> =
+            serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(map.len(), 1, "bogus hash must be omitted, got: {map:?}");
+        let tags = map.get(&hash).expect("seeded hash present");
+        // seed_db pre-tags the file (character:alice); assert the applied tags
+        // are present rather than pinning the full set.
+        for want in ["maid", "character:samus"] {
+            assert!(
+                tags.iter().any(|t| t == want),
+                "missing {want:?} in {tags:?}"
+            );
+        }
+        assert!(
+            tags.iter().all(|t| !t.starts_with('*')),
+            "tags must be plain strings without presence prefix: {tags:?}"
+        );
+    }
+
+    /// A request that spans several `KNOWN_TAGS_SUBBATCH` acquisitions still
+    /// returns a hash that lands in a later sub-batch: the per-slice results are
+    /// accumulated across lane releases, not just the first slice's. The real
+    /// hash is placed well past the first sub-batch boundary among distinct
+    /// (cheap, unresolvable) bogus hashes so the loop runs multiple `on_tag_db`
+    /// closures.
+    #[tokio::test]
+    async fn tagger_known_tags_batch_spans_subbatches() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let (state, hash, _dirs) = state_with_one_file();
+        let app = app(state);
+
+        let apply_body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "files": [ { "hash": hash, "tags": ["maid"] } ]
+        })
+        .to_string();
+        let apply_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_APPLY)
+                    .header("content-type", "application/json")
+                    .body(Body::from(apply_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(apply_res.status(), StatusCode::OK);
+
+        // KNOWN_TAGS_SUBBATCH distinct bogus hashes precede the real one, so the
+        // real hash sits in the second sub-batch acquisition.
+        let mut hashes: Vec<String> = (0..super::KNOWN_TAGS_SUBBATCH + 5)
+            .map(|i| format!("{i:064x}"))
+            .collect();
+        hashes.push(hash.clone());
+        let body = serde_json::json!({ "hashes": hashes }).to_string();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_KNOWN_TAGS)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let map: std::collections::HashMap<String, Vec<String>> =
+            serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(map.len(), 1, "only the real hash resolves, got: {map:?}");
+        let tags = map
+            .get(&hash)
+            .expect("real hash present from a later sub-batch");
+        assert!(
+            tags.iter().any(|t| t == "maid"),
+            "missing seeded tag in {tags:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tagger_session_unapply_removes_tags() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let (state, hash, _dirs) = state_with_one_file();
+        let app = app(state);
+
+        let apply_body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "files": [ { "hash": hash, "tags": ["maid", "character:samus"] } ]
+        })
+        .to_string();
+        let apply_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_APPLY)
+                    .header("content-type", "application/json")
+                    .body(Body::from(apply_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(apply_res.status(), StatusCode::OK);
+        let apply_bytes = axum::body::to_bytes(apply_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let apply_summary: naiad_api::TagSessionApplySummary =
+            serde_json::from_slice(&apply_bytes).unwrap();
+        assert_eq!(apply_summary.mappings_applied, 2);
+        assert!(
+            !apply_summary.inserted.is_empty(),
+            "apply summary must report the newly-inserted tags"
+        );
+
+        let unapply_body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "files": apply_summary.inserted,
+        })
+        .to_string();
+        let unapply_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tagger/session/unapply")
+                    .header("content-type", "application/json")
+                    .body(Body::from(unapply_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unapply_res.status(), StatusCode::OK);
+        let unapply_bytes = axum::body::to_bytes(unapply_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let unapply_summary: naiad_api::TagSessionUnapplySummary =
+            serde_json::from_slice(&unapply_bytes).unwrap();
+        assert_eq!(unapply_summary.files, 1);
+        assert_eq!(unapply_summary.mappings_removed, 2);
+        assert_eq!(unapply_summary.skipped, 0);
+    }
+
+    #[tokio::test]
+    async fn tagger_session_stream_unknown_plugin_errors() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let (state, _hash, _dirs) = state_with_one_file();
+        let app = app(state);
+        let body = serde_json::json!({ "plugin_id": "nope", "hashes": ["ab"] }).to_string();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_STREAM)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK); // SSE opens 200; the error is in-band
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("event: error"),
+            "expected a terminal error event, got: {text}"
+        );
+        assert!(text.contains("has no tagger capability"), "got: {text}");
+    }
+
+    /// Two well-formed blake3 hashes sent to `plugin_id: "hydrus"` with no
+    /// Hydrus dir configured.  `hydrus_plugin(cfg)` errors on every file, so
+    /// the stream must emit one `file_error` per hash (per-file isolation,
+    /// loop continues), then exactly one `summary` with `errors==2`/`results==0`,
+    /// and no top-level `error` (this is not a cannot-begin condition).
+    #[tokio::test]
+    async fn tagger_session_stream_emits_per_file_errors_and_summary() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        // Two syntactically valid 64-hex blake3 hashes not present in the db.
+        let hash_a = "a".repeat(64);
+        let hash_b = "b".repeat(64);
+
+        // state_with_one_file() does NOT set a Hydrus directory, so
+        // `hydrus_plugin(&cfg)` returns Err for each hash → per-file errors.
+        let (state, _hash, _dirs) = state_with_one_file();
+        let app = app(state);
+        let body =
+            serde_json::json!({ "plugin_id": "hydrus", "hashes": [hash_a, hash_b] }).to_string();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_STREAM)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+
+        // One `file_error` frame per input hash (loop continued past each error).
+        assert_eq!(
+            text.matches("event: file_error").count(),
+            2,
+            "expected one file_error per hash, got: {text}"
+        );
+        // Exactly one terminal `summary` frame.
+        assert_eq!(
+            text.matches("event: summary").count(),
+            1,
+            "expected exactly one summary, got: {text}"
+        );
+        // The summary must report errors==2 and results==0.
+        // Find the summary data line and parse it.
+        let summary_data = text
+            .lines()
+            .skip_while(|l| !l.starts_with("event: summary"))
+            .nth(1) // next line is `data: {...}`
+            .and_then(|l| l.strip_prefix("data: "))
+            .expect("summary data line missing");
+        let v: serde_json::Value = serde_json::from_str(summary_data).unwrap();
+        assert_eq!(v["errors"], 2, "summary.errors must be 2, got: {v}");
+        assert_eq!(v["results"], 0, "summary.results must be 0, got: {v}");
+        // No top-level `error` event — this is per-file, not cannot-begin.
+        assert!(
+            !text.contains("event: error"),
+            "must not emit a cannot-begin error event, got: {text}"
+        );
+    }
+
+    // ── M2: lifecycle endpoint tests ──────────────────────────────────────────
+
+    /// `POST /api/tagger/session` creates a session; `GET /api/tagger/session/:id`
+    /// returns it with matching file_hashes and plugin_ids.
+    #[tokio::test]
+    async fn tagger_session_create_get_round_trips_payload() {
+        let (db_dir, _files, db_path, db, _hash) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64).with_read_db(&db_path);
+        let app = app(state);
+
+        // Create.
+        let create_body = serde_json::json!({
+            "file_hashes": ["aabb", "ccdd"],
+            "plugin_ids": ["e621"],
+            "label": "test session"
+        })
+        .to_string();
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION)
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(create_res.into_body(), 4096)
+            .await
+            .unwrap();
+        let resp: naiad_api::TagSessionCreateResp = serde_json::from_slice(&bytes).unwrap();
+        let session_id = resp.session_id;
+        assert!(session_id > 0);
+
+        // Get.
+        let get_res = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/tagger/session/{session_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(get_res.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let get: naiad_api::TagSessionGetResp = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(get.session_id, session_id);
+        assert_eq!(get.status, "active");
+        assert_eq!(get.label, "test session");
+        assert_eq!(get.file_hashes, vec!["aabb", "ccdd"]);
+        assert_eq!(get.plugin_ids, vec!["e621"]);
+        assert!(
+            get.pairs.is_empty(),
+            "no streaming done yet, pairs must be empty"
+        );
+        drop(db_dir);
+    }
+
+    /// Large-library regression (#262 follow-up): a session over tens of
+    /// thousands of files carries a multi-MB JSON hash list, which axum's
+    /// default 2 MB body limit rejected with 413 before any work started.
+    /// Pins that the tagger routes accept payloads well past that default.
+    #[tokio::test]
+    async fn tagger_session_create_accepts_multi_megabyte_hash_list() {
+        let (db_dir, _files, db_path, db, _hash) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64).with_read_db(&db_path);
+        let app = app(state);
+
+        // 40 000 distinct 64-char hashes ≈ 2.7 MB of JSON — past the 2 MB default.
+        let hashes: Vec<String> = (0..40_000u32).map(|i| format!("{i:064x}")).collect();
+        let body = serde_json::json!({
+            "file_hashes": hashes,
+            "plugin_ids": ["e621"],
+            "label": "large session"
+        })
+        .to_string();
+        assert!(
+            body.len() > 2 * 1024 * 1024,
+            "payload must exceed axum's default limit"
+        );
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        drop(db_dir);
+    }
+
+    /// `GET /api/tagger/sessions` lists only active/stalled sessions.
+    #[tokio::test]
+    async fn tagger_session_list_filters_to_unfinished() {
+        let (db_dir, _files, db_path, db, _hash) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64).with_read_db(&db_path);
+        let arc_db = state.db.clone();
+        let app = app(state);
+
+        // Create two sessions.
+        for label in ["alpha", "beta"] {
+            let body = serde_json::json!({
+                "file_hashes": ["aa"],
+                "plugin_ids": ["e621"],
+                "label": label
+            })
+            .to_string();
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(naiad_api::API_TAGGER_SESSION)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+
+        // Mark one as applied directly in DB via the shared Arc<Mutex<Db>>.
+        {
+            let guard = arc_db.lock_recover();
+            let rows = guard.list_unfinished_sessions().unwrap();
+            guard.set_session_status(rows[0].id, "applied").unwrap();
+        }
+
+        // List must return exactly one.
+        let list_res = app
+            .oneshot(
+                Request::builder()
+                    .uri(naiad_api::API_TAGGER_SESSIONS)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(list_res.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let list: naiad_api::TagSessionListResp = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            list.sessions.len(),
+            1,
+            "only the active session must appear"
+        );
+        drop(db_dir);
+    }
+
+    /// `PATCH /api/tagger/session/:id/curation` persists veto changes.
+    #[tokio::test]
+    async fn tagger_session_curation_persists_veto() {
+        let (db_dir, _files, db_path, db, _hash) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64).with_read_db(&db_path);
+        let arc_db = state.db.clone();
+        let app = app(state);
+
+        // Create a session and seed proposals directly in the DB.
+        let session_id: i64 = {
+            let body = serde_json::json!({
+                "file_hashes": ["aabb"],
+                "plugin_ids": ["e621"],
+            })
+            .to_string();
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(naiad_api::API_TAGGER_SESSION)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let bytes = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+            let resp: naiad_api::TagSessionCreateResp = serde_json::from_slice(&bytes).unwrap();
+            resp.session_id
+        };
+        {
+            let guard = arc_db.lock_recover();
+            guard
+                .upsert_proposal(session_id, "aabb", "e621", "cat")
+                .unwrap();
+            guard
+                .mark_stream_pair(session_id, "aabb", "e621", "done", None)
+                .unwrap();
+        }
+
+        // PATCH: veto the tag.
+        let patch_body = serde_json::json!({
+            "changes": [
+                { "file_hash": "aabb", "plugin_id": "e621", "tag": "cat", "vetoed": true }
+            ]
+        })
+        .to_string();
+        let patch_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/tagger/session/{session_id}/curation"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(patch_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_res.status(), StatusCode::NO_CONTENT);
+
+        // Verify via GET.
+        let get_res = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/tagger/session/{session_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(get_res.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let resp: naiad_api::TagSessionGetResp = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(resp.pairs.len(), 1);
+        let proposal = &resp.pairs[0].proposals[0];
+        assert_eq!(proposal.tag, "cat");
+        assert!(proposal.vetoed, "veto must be persisted");
+        drop(db_dir);
+    }
+
+    /// `DELETE /api/tagger/session/:id` returns 204 and cascades.
+    #[tokio::test]
+    async fn tagger_session_delete_cascades() {
+        let (db_dir, _files, db_path, db, _hash) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64).with_read_db(&db_path);
+        let app = app(state);
+
+        // Create.
+        let body = serde_json::json!({
+            "file_hashes": ["aabb"],
+            "plugin_ids": ["e621"],
+        })
+        .to_string();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        let resp: naiad_api::TagSessionCreateResp = serde_json::from_slice(&bytes).unwrap();
+        let session_id = resp.session_id;
+
+        // Delete.
+        let del_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/tagger/session/{session_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+
+        // GET must return 400 (session gone) — our handler maps not-found to bad().
+        let get_res = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/tagger/session/{session_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Not-found returns a 400 from bad() per existing handler idiom.
+        assert_ne!(
+            get_res.status(),
+            StatusCode::OK,
+            "deleted session must not be found"
+        );
+        drop(db_dir);
+    }
+
+    // ── M3: durable streaming tests ───────────────────────────────────────────
+
+    /// Durable persistence is flushed in batches of FLUSH_N (256) files, not one
+    /// transaction per file. This run streams > FLUSH_N hashes so the loop crosses
+    /// a mid-run flush boundary AND a final partial flush; every hash must end up
+    /// with a persisted stream-state row (nothing dropped between flushes).
+    #[tokio::test]
+    async fn tagger_session_stream_batched_persist_covers_all_files() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use naiad_core::LockRecover as _;
+        use tower::ServiceExt;
+
+        let (db_dir, _files, db_path, db, _hash) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64).with_read_db(&db_path);
+        let arc_db = state.db.clone();
+        let app = app(state);
+
+        // 300 distinct valid 64-hex hashes → crosses the 256-file flush boundary
+        // (one full batch of 256 + a final partial batch of 44). None are in the
+        // library and no Hydrus dir is configured, so each looks up as a per-file
+        // error and persists an 'error' cursor row.
+        let hashes: Vec<String> = (0..300u32).map(|i| format!("{i:064x}")).collect();
+        let create_body = serde_json::json!({
+            "file_hashes": hashes,
+            "plugin_ids": ["hydrus"],
+        })
+        .to_string();
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION)
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::OK);
+        let create_bytes = axum::body::to_bytes(create_res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let create_resp: naiad_api::TagSessionCreateResp =
+            serde_json::from_slice(&create_bytes).unwrap();
+        let session_id = create_resp.session_id;
+
+        let stream_body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "hashes": hashes,
+            "session_id": session_id,
+        })
+        .to_string();
+        let stream_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_STREAM)
+                    .header("content-type", "application/json")
+                    .body(Body::from(stream_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream_res.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(stream_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+
+        // Every one of the 300 files must have a persisted cursor row — the
+        // mid-loop flush and the final flush together lose nothing.
+        let cursor = arc_db
+            .lock_recover()
+            .stream_pairs_done(session_id, "hydrus")
+            .unwrap();
+        assert_eq!(
+            cursor.len(),
+            300,
+            "all 300 files must persist a stream-state row across the flush boundary, got {}",
+            cursor.len()
+        );
+        drop(db_dir);
+    }
+
+    /// A streaming run with a `session_id` writes proposals and stream-state to
+    /// the DB. A second call with the same `session_id` skips the already-done
+    /// pair and replays it as a `result` event.
+    #[tokio::test]
+    async fn tagger_session_stream_with_session_id_writes_and_resumes() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use naiad_core::LockRecover as _;
+        use tower::ServiceExt;
+
+        let (db_dir, _files, db_path, db, hash) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64).with_read_db(&db_path);
+        let arc_db = state.db.clone(); // save Arc<Mutex<Db>> before state is consumed
+        let app = app(state);
+
+        // Create a durable session.
+        let create_body = serde_json::json!({
+            "file_hashes": [hash],
+            "plugin_ids": ["hydrus"],
+        })
+        .to_string();
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION)
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::OK);
+        let create_bytes = axum::body::to_bytes(create_res.into_body(), 4096)
+            .await
+            .unwrap();
+        let create_resp: naiad_api::TagSessionCreateResp =
+            serde_json::from_slice(&create_bytes).unwrap();
+        let session_id = create_resp.session_id;
+
+        // First streaming run: hash is unknown to Hydrus (no dir configured) →
+        // file_error. The stream-state row should be written as 'error'.
+        let stream_body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "hashes": [hash],
+            "session_id": session_id,
+        })
+        .to_string();
+        let stream_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_STREAM)
+                    .header("content-type", "application/json")
+                    .body(Body::from(stream_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream_res.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(stream_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+
+        // Verify DB state: stream-state row written.
+        let cursor = arc_db
+            .lock_recover()
+            .stream_pairs_done(session_id, "hydrus")
+            .unwrap();
+        assert_eq!(
+            cursor.len(),
+            1,
+            "stream-state row must be written after first run"
+        );
+        // outcome is 'error' (no Hydrus dir) — not 'done'.
+        assert_eq!(
+            cursor[0].2, "error",
+            "hydrus without dir must write error outcome"
+        );
+
+        // Second run with the same session_id: 'error' pairs are NOT skipped.
+        let stream_res2 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_STREAM)
+                    .header("content-type", "application/json")
+                    .body(Body::from(stream_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream_res2.status(), StatusCode::OK);
+        let bytes2 = axum::body::to_bytes(stream_res2.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text2 = String::from_utf8_lossy(&bytes2);
+        // 'error' pairs are re-run, so we should see a file_error or summary event.
+        assert!(
+            text2.contains("event: file_error") || text2.contains("event: summary"),
+            "second run must re-stream error pairs, got: {text2}"
+        );
+        drop(db_dir);
+    }
+
+    /// Streaming with a `session_id`: first run (simulated by directly seeding the DB)
+    /// has a 'done' cursor row; the second streaming call replays it and skips the live run.
+    #[tokio::test]
+    async fn tagger_session_stream_replays_done_pairs_and_skips_live() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use naiad_core::LockRecover as _;
+        use tower::ServiceExt;
+
+        let (db_dir, _files, db_path, db, hash) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64).with_read_db(&db_path);
+        let arc_db = state.db.clone();
+        let app = app(state);
+
+        // Create a session via HTTP.
+        let create_body = serde_json::json!({
+            "file_hashes": [hash, "ab".repeat(32)],
+            "plugin_ids": ["hydrus"],
+        })
+        .to_string();
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION)
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let create_bytes = axum::body::to_bytes(create_res.into_body(), 4096)
+            .await
+            .unwrap();
+        let create_resp: naiad_api::TagSessionCreateResp =
+            serde_json::from_slice(&create_bytes).unwrap();
+        let session_id = create_resp.session_id;
+
+        // Directly write a 'done' cursor row for `hash` with proposals "cat", "dog"
+        // into the DB so we can verify replay without needing a real Hydrus dir.
+        {
+            let guard = arc_db.lock_recover();
+            guard
+                .upsert_proposal(session_id, &hash, "hydrus", "cat")
+                .unwrap();
+            guard
+                .upsert_proposal(session_id, &hash, "hydrus", "dog")
+                .unwrap();
+            guard
+                .mark_stream_pair(session_id, &hash, "hydrus", "done", None)
+                .unwrap();
+        }
+
+        // Stream with session_id. The done hash should be replayed and skipped;
+        // the other hash ("ab" repeated) goes live and errors (not in library).
+        let stream_body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "hashes": [hash, "ab".repeat(32)],
+            "session_id": session_id,
+        })
+        .to_string();
+        let stream_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_STREAM)
+                    .header("content-type", "application/json")
+                    .body(Body::from(stream_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream_res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(stream_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+
+        // One `result` event for the replayed hash (tags = ["cat", "dog"]).
+        assert!(
+            text.contains("\"cat\"") && text.contains("\"dog\""),
+            "replay must include the stored tags: {text}"
+        );
+        // Exactly one result event (the replay); the other hash goes live as file_error.
+        assert_eq!(
+            text.matches("event: result").count(),
+            1,
+            "exactly one result event (the replay): {text}"
+        );
+        drop(db_dir);
+    }
+
+    /// A durable-session stream request may OMIT `hashes` entirely: the daemon
+    /// loads the file list from the persisted session row (§9.8), so the client
+    /// need not re-upload the (up to ~6MB) hash array on run start / reconnect.
+    /// Here a 'done' pair is pre-seeded, and a stream request carrying only
+    /// {plugin_id, session_id} must still replay it — proving the work set was
+    /// recovered from the session, not the (absent) request body.
+    #[tokio::test]
+    async fn tagger_session_stream_loads_hashes_from_session_when_omitted() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use naiad_core::LockRecover as _;
+        use tower::ServiceExt;
+
+        let (db_dir, _files, db_path, db, hash) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64).with_read_db(&db_path);
+        let arc_db = state.db.clone();
+        let app = app(state);
+
+        // Create a session whose persisted file list includes `hash`.
+        let create_body = serde_json::json!({
+            "file_hashes": [hash, "cd".repeat(32)],
+            "plugin_ids": ["hydrus"],
+        })
+        .to_string();
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION)
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let create_bytes = axum::body::to_bytes(create_res.into_body(), 4096)
+            .await
+            .unwrap();
+        let create_resp: naiad_api::TagSessionCreateResp =
+            serde_json::from_slice(&create_bytes).unwrap();
+        let session_id = create_resp.session_id;
+
+        // Pre-seed a 'done' pair for `hash` so replay is deterministic without a
+        // live Hydrus dir.
+        {
+            let guard = arc_db.lock_recover();
+            guard
+                .upsert_proposal(session_id, &hash, "hydrus", "cat")
+                .unwrap();
+            guard
+                .mark_stream_pair(session_id, &hash, "hydrus", "done", None)
+                .unwrap();
+        }
+
+        // Stream request WITHOUT a `hashes` field — only plugin_id + session_id.
+        let stream_body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "session_id": session_id,
+        })
+        .to_string();
+        let stream_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_STREAM)
+                    .header("content-type", "application/json")
+                    .body(Body::from(stream_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream_res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(stream_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+
+        // The pre-seeded pair replays only if the daemon recovered `hash` from the
+        // session — the request body carried no hashes at all.
+        assert!(
+            text.contains("\"cat\""),
+            "omitted-hashes stream must load the file list from the session and replay: {text}"
+        );
+        assert_eq!(
+            text.matches("event: result").count(),
+            1,
+            "exactly one replayed result from the session's file list: {text}"
+        );
+        drop(db_dir);
+    }
+
+    /// Backpressure regression: a reconnect that replays far MORE done pairs than
+    /// the bounded SSE channel's capacity (SESSION_CHAN_CAP) must still deliver
+    /// every `result` event — the blocking producer parks in `blocking_send` when
+    /// the channel is full and resumes as the consumer drains, so nothing is lost
+    /// and nothing deadlocks. Under the old unbounded channel this burst buffered
+    /// the whole ~replay in RAM up front; the bounded channel paces it instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tagger_session_replay_backpressure_delivers_all_over_capacity() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use naiad_core::LockRecover as _;
+        use tower::ServiceExt;
+
+        let (db_dir, _files, db_path, db, _hash) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64).with_read_db(&db_path);
+        let arc_db = state.db.clone();
+        let app = app(state);
+
+        // More done pairs than the channel can hold at once, so the producer must
+        // park and resume at least once during replay.
+        const N: usize = 1500;
+        let hashes: Vec<String> = (0..N).map(|i| format!("{i:064x}")).collect();
+
+        let create_body = serde_json::json!({
+            "file_hashes": hashes,
+            "plugin_ids": ["hydrus"],
+        })
+        .to_string();
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION)
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let create_bytes = axum::body::to_bytes(create_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let create_resp: naiad_api::TagSessionCreateResp =
+            serde_json::from_slice(&create_bytes).unwrap();
+        let session_id = create_resp.session_id;
+
+        // Seed every hash as a 'done' pair with one proposal so all N replay.
+        {
+            let guard = arc_db.lock_recover();
+            for h in &hashes {
+                guard
+                    .upsert_proposal(session_id, h, "hydrus", "cat")
+                    .unwrap();
+                guard
+                    .mark_stream_pair(session_id, h, "hydrus", "done", None)
+                    .unwrap();
+            }
+        }
+
+        let stream_body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "hashes": hashes,
+            "session_id": session_id,
+        })
+        .to_string();
+        let stream_res = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_STREAM)
+                    .header("content-type", "application/json")
+                    .body(Body::from(stream_body))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("stream must not deadlock under backpressure")
+        .unwrap();
+        assert_eq!(stream_res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(stream_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+
+        // All N replayed result events arrive (none dropped by the bounded channel).
+        assert_eq!(
+            text.matches("event: result").count(),
+            N,
+            "every replayed pair must be delivered over the bounded channel"
+        );
+        drop(db_dir);
+    }
+
+    /// A `file_error` outcome writes an 'error' stream-state row. On a second run
+    /// with the same session_id, the errored pair is NOT skipped — it is re-run live.
+    #[tokio::test]
+    async fn tagger_session_stream_file_error_not_skipped_on_rerun() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use naiad_core::LockRecover as _;
+        use tower::ServiceExt;
+
+        let (db_dir, _files, db_path, db, _hash) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64).with_read_db(&db_path);
+        let arc_db = state.db.clone();
+        let app = app(state);
+
+        // Create a session with one hash.
+        let hash_a = "a".repeat(64);
+        let create_body = serde_json::json!({
+            "file_hashes": [hash_a],
+            "plugin_ids": ["hydrus"],
+        })
+        .to_string();
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION)
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let create_bytes = axum::body::to_bytes(create_res.into_body(), 4096)
+            .await
+            .unwrap();
+        let create_resp: naiad_api::TagSessionCreateResp =
+            serde_json::from_slice(&create_bytes).unwrap();
+        let session_id = create_resp.session_id;
+
+        // Directly write an 'error' cursor row (simulating a prior failed run).
+        {
+            let guard = arc_db.lock_recover();
+            guard
+                .mark_stream_pair(session_id, &hash_a, "hydrus", "error", Some("prior error"))
+                .unwrap();
+        }
+
+        // Stream with the same session_id. 'error' pairs are NOT skipped → re-run live.
+        let stream_body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "hashes": [hash_a],
+            "session_id": session_id,
+        })
+        .to_string();
+        let stream_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_STREAM)
+                    .header("content-type", "application/json")
+                    .body(Body::from(stream_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(stream_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+
+        // The hash is re-run live → we get a file_error (hash_a is not in library)
+        // or a result. Either way, the summary should show files=1 (re-run, not skipped).
+        let summary_data = text
+            .lines()
+            .skip_while(|l| !l.starts_with("event: summary"))
+            .nth(1)
+            .and_then(|l| l.strip_prefix("data: "))
+            .expect("summary event missing");
+        let v: serde_json::Value = serde_json::from_str(summary_data).unwrap();
+        // files = 1 means the pair was re-run (not skipped).
+        assert_eq!(
+            v["files"], 1,
+            "error pair must be re-run (files=1), got: {v}"
+        );
+
+        drop(db_dir);
+    }
+
+    /// Simulates a mid-loop drop (disconnect): after drop, the cursor is consistent —
+    /// only the files processed before the disconnect have stream-state rows.
+    #[tokio::test]
+    async fn tagger_session_stream_consistent_cursor_after_mid_loop_drop() {
+        use naiad_core::LockRecover as _;
+
+        let (db_dir, _files, db_path, db, hash) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64).with_read_db(&db_path);
+        let arc_db = state.db.clone();
+        drop(state); // not needed further — we just need arc_db
+
+        // Create a session with two hashes.
+        let hash_done = hash.clone();
+        let hash_not_done = "b".repeat(64);
+
+        let session_id = {
+            let guard = arc_db.lock_recover();
+            guard
+                .create_session(
+                    &[hash_done.clone(), hash_not_done.clone()],
+                    &["hydrus".to_string()],
+                    None,
+                )
+                .unwrap()
+        };
+
+        // Directly write the first hash as 'done' (pre-cursor, already processed).
+        {
+            let guard = arc_db.lock_recover();
+            guard
+                .upsert_proposal(session_id, &hash_done, "hydrus", "cat")
+                .unwrap();
+            guard
+                .mark_stream_pair(session_id, &hash_done, "hydrus", "done", None)
+                .unwrap();
+            // hash_not_done has no stream-state row (simulates mid-loop disconnect).
+        }
+
+        // Verify: cursor is consistent — only hash_done is in state.
+        let cursor = arc_db
+            .lock_recover()
+            .stream_pairs_done(session_id, "hydrus")
+            .unwrap();
+        assert_eq!(cursor.len(), 1, "only one pair should be in the cursor");
+        assert_eq!(cursor[0].0, hash_done, "the done hash must be in cursor");
+
+        drop(db_dir);
+    }
+
+    // ── M4: durable apply/unapply tests ──────────────────────────────────────
+
+    /// Apply with `session_id` reads accepted proposals from the DB (not `files`),
+    /// writes tags, and flips `applied=1` on the inserted rows.
+    #[tokio::test]
+    async fn tagger_session_apply_with_session_id_reads_db_and_flips_applied() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use naiad_core::LockRecover as _;
+        use tower::ServiceExt;
+
+        let (db_dir, _files, db_path, db, hash) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64).with_read_db(&db_path);
+        let arc_db = state.db.clone();
+        let app = app(state);
+
+        // Create a session and seed proposals directly in the DB.
+        let session_id: i64 = {
+            let guard = arc_db.lock_recover();
+            let sid = guard
+                .create_session(std::slice::from_ref(&hash), &["hydrus".to_string()], None)
+                .unwrap();
+            guard
+                .upsert_proposal(sid, &hash, "hydrus", "character:alice")
+                .unwrap();
+            guard.upsert_proposal(sid, &hash, "hydrus", "maid").unwrap();
+            guard
+                .mark_stream_pair(sid, &hash, "hydrus", "done", None)
+                .unwrap();
+            sid
+        };
+
+        // Apply with session_id (no files in body — daemon reads from DB).
+        let apply_body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "files": [],
+            "session_id": session_id,
+        })
+        .to_string();
+        let apply_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_APPLY)
+                    .header("content-type", "application/json")
+                    .body(Body::from(apply_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(apply_res.status(), StatusCode::OK);
+        let apply_bytes = axum::body::to_bytes(apply_res.into_body(), 4096)
+            .await
+            .unwrap();
+        let summary: naiad_api::TagSessionApplySummary =
+            serde_json::from_slice(&apply_bytes).unwrap();
+        assert_eq!(summary.files, 1, "one file applied from DB proposals");
+        assert_eq!(summary.mappings_applied, 2, "two tags inserted");
+
+        // Verify applied flags in DB.
+        {
+            let guard = arc_db.lock_recover();
+            let applied = guard
+                .applied_proposals_for_plugin(session_id, "hydrus")
+                .unwrap();
+            assert_eq!(applied.len(), 1, "one file with applied proposals");
+            assert_eq!(applied[0].1.len(), 2, "both tags marked applied");
+        }
+
+        drop(db_dir);
+    }
+
+    /// Unapply with `session_id` reads `applied=1` rows from the DB (not `files`),
+    /// removes those tags, and clears the applied flags. Session reverts to 'active'.
+    #[tokio::test]
+    async fn tagger_session_unapply_with_session_id_reads_db_and_clears_applied() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use naiad_core::LockRecover as _;
+        use tower::ServiceExt;
+
+        let (db_dir, _files, db_path, db, hash) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64).with_read_db(&db_path);
+        let arc_db = state.db.clone();
+        let app = app(state);
+
+        // Create session and seed proposals.
+        let session_id: i64 = {
+            let guard = arc_db.lock_recover();
+            let sid = guard
+                .create_session(std::slice::from_ref(&hash), &["hydrus".to_string()], None)
+                .unwrap();
+            guard.upsert_proposal(sid, &hash, "hydrus", "maid").unwrap();
+            guard
+                .mark_stream_pair(sid, &hash, "hydrus", "done", None)
+                .unwrap();
+            sid
+        };
+
+        // Apply with session_id.
+        let apply_body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "files": [],
+            "session_id": session_id,
+        })
+        .to_string();
+        let apply_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_APPLY)
+                    .header("content-type", "application/json")
+                    .body(Body::from(apply_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(apply_res.status(), StatusCode::OK);
+
+        // Session should now be 'applied' (no pending proposals).
+        {
+            let guard = arc_db.lock_recover();
+            let row = guard.get_session(session_id).unwrap().unwrap();
+            assert_eq!(row.status, "applied");
+        }
+
+        // Unapply with session_id (no files in body — daemon reads applied=1 rows).
+        let unapply_body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "files": [],
+            "session_id": session_id,
+        })
+        .to_string();
+        let unapply_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tagger/session/unapply")
+                    .header("content-type", "application/json")
+                    .body(Body::from(unapply_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unapply_res.status(), StatusCode::OK);
+        let unapply_bytes = axum::body::to_bytes(unapply_res.into_body(), 4096)
+            .await
+            .unwrap();
+        let unapply_summary: naiad_api::TagSessionUnapplySummary =
+            serde_json::from_slice(&unapply_bytes).unwrap();
+        assert_eq!(unapply_summary.files, 1);
+        assert_eq!(unapply_summary.mappings_removed, 1);
+
+        // applied=1 flags cleared; session back to 'active'.
+        {
+            let guard = arc_db.lock_recover();
+            let applied = guard
+                .applied_proposals_for_plugin(session_id, "hydrus")
+                .unwrap();
+            assert!(
+                applied.is_empty(),
+                "applied flags must be cleared after unapply"
+            );
+            let row = guard.get_session(session_id).unwrap().unwrap();
+            assert_eq!(
+                row.status, "active",
+                "session must revert to active after unapply"
+            );
+        }
+
+        drop(db_dir);
+    }
+
+    /// Partial apply: one plugin applied, another not yet → session stays 'active'.
+    #[tokio::test]
+    async fn tagger_session_partial_apply_leaves_session_active() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use naiad_core::LockRecover as _;
+        use tower::ServiceExt;
+
+        let (db_dir, _files, db_path, db, hash) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64).with_read_db(&db_path);
+        let arc_db = state.db.clone();
+        let app = app(state);
+
+        // Create session with two plugins; both have proposals.
+        let session_id: i64 = {
+            let guard = arc_db.lock_recover();
+            let sid = guard
+                .create_session(
+                    std::slice::from_ref(&hash),
+                    &["hydrus".to_string(), "repo".to_string()],
+                    None,
+                )
+                .unwrap();
+            guard.upsert_proposal(sid, &hash, "hydrus", "maid").unwrap();
+            guard
+                .mark_stream_pair(sid, &hash, "hydrus", "done", None)
+                .unwrap();
+            // repo plugin: also has a proposal (simulates pending apply).
+            guard
+                .upsert_proposal(sid, &hash, "repo", "creator:test")
+                .unwrap();
+            guard
+                .mark_stream_pair(sid, &hash, "repo", "done", None)
+                .unwrap();
+            sid
+        };
+
+        // Apply only the hydrus plugin.
+        let apply_body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "files": [],
+            "session_id": session_id,
+        })
+        .to_string();
+        let apply_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_APPLY)
+                    .header("content-type", "application/json")
+                    .body(Body::from(apply_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(apply_res.status(), StatusCode::OK);
+
+        // Session must still be 'active' — repo proposals are not yet applied.
+        {
+            let guard = arc_db.lock_recover();
+            let row = guard.get_session(session_id).unwrap().unwrap();
+            assert_eq!(
+                row.status, "active",
+                "session must stay active when one plugin's proposals are still pending"
+            );
+        }
+
+        drop(db_dir);
+    }
+
+    /// Regression (Fix 1a): streaming with `session_id` must persist the plugin
+    /// id into the session row so `get_session` returns it in `plugin_ids`.
+    #[tokio::test]
+    async fn tagger_session_stream_persists_plugin_id_into_session() {
+        let (db_dir, _files, db_path, db, hash) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64).with_read_db(&db_path);
+        let arc_db = state.db.clone();
+        let app = app(state);
+
+        // Create session with empty plugin_ids (mirrors what the UI does).
+        let create_body = serde_json::json!({
+            "file_hashes": [hash],
+            "plugin_ids": [],
+            "label": "plugin-persist-test"
+        })
+        .to_string();
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION)
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::OK);
+        let create_bytes = axum::body::to_bytes(create_res.into_body(), 4096)
+            .await
+            .unwrap();
+        let create_resp: naiad_api::TagSessionCreateResp =
+            serde_json::from_slice(&create_bytes).unwrap();
+        let session_id = create_resp.session_id;
+
+        // Verify plugin_ids starts empty.
+        {
+            let guard = arc_db.lock_recover();
+            let row = guard.get_session(session_id).unwrap().unwrap();
+            let pi: Vec<String> = serde_json::from_str(&row.plugin_ids_json).unwrap();
+            assert!(pi.is_empty(), "plugin_ids must start empty");
+        }
+
+        // First streaming run with plugin_id="hydrus".
+        let stream_body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "hashes": [hash],
+            "session_id": session_id,
+        })
+        .to_string();
+        let stream_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_STREAM)
+                    .header("content-type", "application/json")
+                    .body(Body::from(stream_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream_res.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(stream_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+
+        // plugin_ids must now contain "hydrus".
+        {
+            let guard = arc_db.lock_recover();
+            let row = guard.get_session(session_id).unwrap().unwrap();
+            let pi: Vec<String> = serde_json::from_str(&row.plugin_ids_json).unwrap();
+            assert!(
+                pi.contains(&"hydrus".to_string()),
+                "hydrus must be persisted after stream; got {pi:?}"
+            );
+        }
+
+        // GET the session via HTTP and verify plugin_ids are reflected.
+        let get_res = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/tagger/session/{session_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        let get_bytes = axum::body::to_bytes(get_res.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let get: naiad_api::TagSessionGetResp = serde_json::from_slice(&get_bytes).unwrap();
+        assert!(
+            get.plugin_ids.contains(&"hydrus".to_string()),
+            "GET must return hydrus in plugin_ids; got {:?}",
+            get.plugin_ids
+        );
+
         drop(db_dir);
     }
 }
@@ -4691,6 +7694,361 @@ mod query_bits_tests {
         );
 
         drop(db_dir);
+    }
+}
+
+/// Handler-level tests for `plugin_config_get_handler` and
+/// `plugin_config_set_handler` (#255: plaintext secrets + int min/max).
+#[cfg(test)]
+mod plugin_config_tests {
+    use super::{plugin_config_get_handler, plugin_config_set_handler};
+    use axum::Json;
+    use axum::extract::Path as PathParam;
+    use axum::extract::State;
+    use naiad_api::SetPluginConfigReq;
+    use std::sync::Arc;
+
+    fn test_store(dir: &tempfile::TempDir) -> crate::thumb_store::ThumbStore {
+        crate::thumb_store::ThumbStore::open(&dir.path().join("thumbs.db")).unwrap()
+    }
+
+    /// Write a minimal `plugin.toml` into `<plugins_dir>/<plugin_id>/plugin.toml`.
+    /// Schema: one secret string `api_key`, one int `rate` with min=1 max=600.
+    fn write_test_manifest(plugins_dir: &std::path::Path, plugin_id: &str) {
+        let dir = plugins_dir.join(plugin_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml = format!(
+            r#"[plugin]
+id          = "{id}"
+name        = "Test Config Plugin"
+version     = "1.0.0"
+description = "Integration test fixture for plugin config GET."
+protocol    = 1
+origin      = "test-cfg"
+
+[entry]
+exec = ["echo", "placeholder"]
+
+[capabilities]
+tagger    = false
+processor = false
+source    = false
+
+[[settings]]
+key         = "api_key"
+type        = "string"
+secret      = true
+required    = false
+description = "API key."
+
+[[settings]]
+key         = "rate"
+type        = "int"
+default     = 60
+min         = 1
+max         = 600
+description = "Rate limit."
+"#,
+            id = plugin_id
+        );
+        std::fs::write(dir.join("plugin.toml"), toml).unwrap();
+    }
+
+    /// Write a minimal external-plugin manifest that DECLARES the tagger
+    /// capability, for the `is_tagger` external-discovery regression.
+    fn write_tagger_manifest(plugins_dir: &std::path::Path, plugin_id: &str) {
+        let dir = plugins_dir.join(plugin_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml = format!(
+            r#"[plugin]
+id          = "{id}"
+name        = "Test Tagger Plugin"
+version     = "1.0.0"
+description = "Fixture: external tagger."
+protocol    = 1
+origin      = "test-tag"
+
+[entry]
+exec = ["echo", "placeholder"]
+
+[capabilities]
+tagger    = true
+processor = false
+source    = false
+"#,
+            id = plugin_id
+        );
+        std::fs::write(dir.join("plugin.toml"), toml).unwrap();
+    }
+
+    /// Regression: `is_tagger` must recognise an EXTERNAL plugin that declares
+    /// the tagger capability. It previously consulted the hardcoded builtin
+    /// list only, so external taggers like rule34 were rejected with
+    /// "has no tagger capability" despite their manifest.
+    #[tokio::test]
+    async fn is_tagger_recognises_external_tagger() {
+        let plugins_dir = tempfile::tempdir().unwrap();
+        write_tagger_manifest(plugins_dir.path(), "ext-tagger");
+        write_test_manifest(plugins_dir.path(), "ext-non-tagger"); // tagger = false
+        let secret_store: Arc<dyn naiad_plugin_host::secrets::SecretStore> =
+            Arc::new(naiad_plugin_host::secrets::InMemorySecretStore::new());
+        let (state, _thumbs) = make_state(plugins_dir.path(), secret_store);
+
+        assert!(
+            super::is_tagger(&state, "ext-tagger"),
+            "external plugin declaring tagger=true must pass the gate"
+        );
+        assert!(
+            !super::is_tagger(&state, "ext-non-tagger"),
+            "external plugin with tagger=false must not pass"
+        );
+        assert!(
+            !super::is_tagger(&state, "does-not-exist"),
+            "unknown plugin id must not pass"
+        );
+    }
+
+    /// Build an `AppState` backed by in-memory storage and the given plugins dir
+    /// and secret store.  The thumbs tempdir is leaked (lives for the test).
+    fn make_state(
+        plugins_dir: &std::path::Path,
+        secret_store: Arc<dyn naiad_plugin_host::secrets::SecretStore>,
+    ) -> (crate::AppState, tempfile::TempDir) {
+        let registry_db = Arc::new(std::sync::Mutex::new(
+            naiad_db::Db::open_in_memory().unwrap(),
+        ));
+        let registry_secret = Arc::clone(&secret_store);
+        let registry =
+            crate::plugins::DaemonRegistry::load(plugins_dir, registry_db, registry_secret);
+        let registry_handle = crate::plugins::RegistryHandle::new(registry);
+
+        let thumbs = tempfile::tempdir().unwrap();
+        let state_db = naiad_db::Db::open_in_memory().unwrap();
+        let state = crate::AppState::new(state_db, test_store(&thumbs), 64)
+            .with_plugin_registry(registry_handle, plugins_dir.to_path_buf())
+            .with_plugin_secret_store(secret_store);
+        (state, thumbs)
+    }
+
+    /// Regression: the per-file session-preview dispatch must route an
+    /// external tagger id to the plugin registry, not to the Hydrus-only
+    /// backend — which rejected rule34/booru with "unknown tagger plugin"
+    /// even after the capability gate learned about externals.
+    #[tokio::test]
+    async fn session_preview_dispatch_reaches_external_plugin() {
+        let plugins_dir = tempfile::tempdir().unwrap();
+        // A tagger manifest whose entry point cannot spawn: the dispatch must
+        // still reach the registry (and fail there), never be rejected as an
+        // unknown tagger by the Hydrus-only backend.
+        let dir = plugins_dir.path().join("ext-tagger");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.toml"),
+            r#"[plugin]
+id          = "ext-tagger"
+name        = "Test Tagger Plugin"
+version     = "1.0.0"
+description = "Fixture: external tagger."
+protocol    = 1
+origin      = "test-tag"
+
+[entry]
+exec = ["definitely-not-a-real-binary-1b2c3"]
+
+[capabilities]
+tagger    = true
+processor = false
+source    = false
+"#,
+        )
+        .unwrap();
+        let secret_store: Arc<dyn naiad_plugin_host::secrets::SecretStore> =
+            Arc::new(naiad_plugin_host::secrets::InMemorySecretStore::new());
+        let (state, _thumbs) = make_state(plugins_dir.path(), secret_store);
+        let cfg = super::hydrus_config(&state);
+        let hash = "ab".repeat(32);
+
+        // The child can't spawn, so the registry call errs — but it must NOT
+        // be the Hydrus backend's "unknown tagger plugin" rejection.
+        let err = super::session_preview_local(
+            &state.db,
+            &state.plugin_registry,
+            &cfg,
+            &mut None,
+            "ext-tagger",
+            &hash,
+        )
+        .unwrap_err();
+        assert!(
+            !err.contains("unknown tagger plugin"),
+            "external tagger must dispatch to the registry, got: {err}"
+        );
+
+        // A genuinely unknown id still fails loud.
+        let err = super::session_preview_local(
+            &state.db,
+            &state.plugin_registry,
+            &cfg,
+            &mut None,
+            "no-such-plugin",
+            &hash,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("not found or not a tagger"),
+            "unknown id must be rejected, got: {err}"
+        );
+    }
+
+    /// The per-run Hydrus reader cache must record an open failure on the
+    /// first hydrus file and replay the identical error for every later file
+    /// without retrying the open — the whole point of the shared-reader
+    /// change is at most one Hydrus DB open per run, success or failure.
+    #[test]
+    fn session_preview_local_caches_hydrus_open_failure() {
+        let db = std::sync::Mutex::new(naiad_db::Db::open_in_memory().unwrap());
+        let registry = crate::plugins::RegistryHandle::default();
+        let cfg = crate::plugins::HydrusConfig {
+            dir: Some(std::path::PathBuf::from("/no/such/hydrus-db-dir")),
+            tag_services: vec![],
+        };
+        let mut cache = None;
+        let hash = "ab".repeat(32);
+        let first = super::session_preview_local(&db, &registry, &cfg, &mut cache, "hydrus", &hash)
+            .unwrap_err();
+        assert!(
+            matches!(cache, Some(Err(_))),
+            "open failure must land in the per-run cache"
+        );
+        let second =
+            super::session_preview_local(&db, &registry, &cfg, &mut cache, "hydrus", &hash)
+                .unwrap_err();
+        assert_eq!(first, second, "cached failure must replay unchanged");
+    }
+
+    /// GET config for a plugin whose secret is NOT configured: value must be
+    /// `None` (not `"****"`).
+    #[tokio::test]
+    async fn secret_unset_returns_null_not_stars() {
+        let plugins_dir = tempfile::tempdir().unwrap();
+        write_test_manifest(plugins_dir.path(), "test-cfg-plugin");
+        let secret_store: Arc<dyn naiad_plugin_host::secrets::SecretStore> =
+            Arc::new(naiad_plugin_host::secrets::InMemorySecretStore::new());
+        let (state, _thumbs) = make_state(plugins_dir.path(), secret_store);
+
+        let Json(config) =
+            plugin_config_get_handler(State(state), PathParam("test-cfg-plugin".to_string()))
+                .await
+                .map_err(|e| e.1)
+                .expect("GET must succeed");
+
+        let api_key = config
+            .settings
+            .iter()
+            .find(|s| s.key == "api_key")
+            .expect("api_key must be in schema");
+        assert_eq!(api_key.value, None, "unset secret must be None, not '****'");
+        assert!(api_key.secret, "api_key must be marked secret");
+    }
+
+    /// SET a secret then GET: the plaintext value must round-trip (not masked).
+    #[tokio::test]
+    async fn secret_round_trips_in_plaintext() {
+        let plugins_dir = tempfile::tempdir().unwrap();
+        write_test_manifest(plugins_dir.path(), "test-cfg-plugin");
+        let secret_store: Arc<dyn naiad_plugin_host::secrets::SecretStore> =
+            Arc::new(naiad_plugin_host::secrets::InMemorySecretStore::new());
+        let (state, _thumbs) = make_state(plugins_dir.path(), Arc::clone(&secret_store));
+
+        // Set the secret via the write handler.
+        let set_res = plugin_config_set_handler(
+            State(state.clone()),
+            PathParam("test-cfg-plugin".to_string()),
+            Json(SetPluginConfigReq {
+                key: "api_key".to_string(),
+                value: "my-plaintext-secret".to_string(),
+            }),
+        )
+        .await;
+        assert!(
+            set_res.is_ok(),
+            "SET secret must succeed: {}",
+            set_res.err().map(|e| e.1).unwrap_or_default()
+        );
+
+        // GET and verify plaintext is returned, not "****".
+        let Json(config) =
+            plugin_config_get_handler(State(state), PathParam("test-cfg-plugin".to_string()))
+                .await
+                .map_err(|e| e.1)
+                .expect("GET must succeed after SET");
+
+        let api_key = config
+            .settings
+            .iter()
+            .find(|s| s.key == "api_key")
+            .expect("api_key must be in schema");
+        assert_eq!(
+            api_key.value.as_deref(),
+            Some("my-plaintext-secret"),
+            "configured secret must round-trip in plaintext, not as '****'"
+        );
+        assert_ne!(
+            api_key.value.as_deref(),
+            Some("****"),
+            "value must NOT be the redaction mask"
+        );
+    }
+
+    /// GET for an int setting: min and max from the manifest must be present on
+    /// the DTO.
+    #[tokio::test]
+    async fn int_setting_carries_min_max() {
+        let plugins_dir = tempfile::tempdir().unwrap();
+        write_test_manifest(plugins_dir.path(), "test-cfg-plugin");
+        let secret_store: Arc<dyn naiad_plugin_host::secrets::SecretStore> =
+            Arc::new(naiad_plugin_host::secrets::InMemorySecretStore::new());
+        let (state, _thumbs) = make_state(plugins_dir.path(), secret_store);
+
+        let Json(config) =
+            plugin_config_get_handler(State(state), PathParam("test-cfg-plugin".to_string()))
+                .await
+                .map_err(|e| e.1)
+                .expect("GET must succeed");
+
+        let rate = config
+            .settings
+            .iter()
+            .find(|s| s.key == "rate")
+            .expect("rate must be in schema");
+        assert_eq!(rate.ty, "int", "rate must be typed int");
+        assert_eq!(rate.min, Some(1), "int min must come from manifest");
+        assert_eq!(rate.max, Some(600), "int max must come from manifest");
+    }
+
+    /// GET for a non-int setting: min and max must be absent (`None`).
+    #[tokio::test]
+    async fn non_int_setting_has_no_min_max() {
+        let plugins_dir = tempfile::tempdir().unwrap();
+        write_test_manifest(plugins_dir.path(), "test-cfg-plugin");
+        let secret_store: Arc<dyn naiad_plugin_host::secrets::SecretStore> =
+            Arc::new(naiad_plugin_host::secrets::InMemorySecretStore::new());
+        let (state, _thumbs) = make_state(plugins_dir.path(), secret_store);
+
+        let Json(config) =
+            plugin_config_get_handler(State(state), PathParam("test-cfg-plugin".to_string()))
+                .await
+                .map_err(|e| e.1)
+                .expect("GET must succeed");
+
+        let api_key = config
+            .settings
+            .iter()
+            .find(|s| s.key == "api_key")
+            .expect("api_key must be in schema");
+        assert_eq!(api_key.ty, "string");
+        assert_eq!(api_key.min, None, "string setting must have no min");
+        assert_eq!(api_key.max, None, "string setting must have no max");
     }
 }
 

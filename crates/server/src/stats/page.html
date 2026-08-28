@@ -40,14 +40,36 @@ h1 { font-size: 14px; font-weight: 600; letter-spacing: .02em; margin: 0 0 4px; 
 .rangebar button:last-child { border-right: 0; }
 .rangebar button.active { background: var(--accent); color: var(--ink-900); font-weight: 600; }
 .rangebar button:hover:not(.active) { color: var(--ink-fg); }
-.chart-host { position: relative; height: 110px; margin: 6px 0 4px; }
+.chart-host { position: relative; height: 128px; margin: 6px 0 4px; }
 svg.chart { width: 100%; height: 100%; display: block; overflow: visible; }
-.axis-label {
+.ytick {
   position: absolute; left: 0; font-size: 10px; font-weight: 500; line-height: 1;
-  color: var(--ink-dim); pointer-events: none;
+  color: var(--ink-dim); pointer-events: none; transform: translateY(-110%);
 }
-.axis-label.top { top: 0; }
-.axis-label.bottom { bottom: 0; }
+.xtick {
+  position: absolute; bottom: 0; font-size: 10px; font-weight: 500; line-height: 1;
+  color: var(--ink-dim); pointer-events: none; white-space: nowrap;
+}
+.xhair {
+  position: absolute; top: 0; width: 1px; background: var(--ink-dim);
+  opacity: .55; display: none; pointer-events: none;
+}
+.tip {
+  position: fixed; z-index: 10; display: none; pointer-events: none;
+  background: var(--ink-850); border: 1px solid var(--line); border-radius: 5px;
+  padding: 5px 9px; font-size: 11px; line-height: 1.5;
+  box-shadow: 0 4px 12px rgba(0,0,0,.45); white-space: nowrap;
+}
+.tip b { color: var(--ink-fg); font-weight: 600; }
+.tip span { color: var(--ink-dim); }
+.bar-slot { position: absolute; bottom: 14px; top: 14px; }
+.bar {
+  position: absolute; bottom: 0; left: 50%; transform: translateX(-50%);
+  width: min(calc(100% - 2px), 24px); min-height: 2px;
+  background: var(--accent); border-radius: 4px 4px 0 0;
+}
+.bar.partial { opacity: .45; }
+.bar-slot:hover .bar { filter: brightness(1.15); }
 .nodata { color: var(--ink-dim); font-style: italic; font-size: 11px; padding: 6px 0; }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16px; }
@@ -184,6 +206,7 @@ svg.chart { width: 100%; height: 100%; display: block; overflow: visible; }
         <div class="chart-host" id="chart-users-day"></div>
       </div>
     </div>
+    <div id="users-meta" style="margin-top:10px;font-size:11px;color:var(--ink-dim);"></div>
   </div>
 
   <div class="marker">PTR Freshness</div>
@@ -250,7 +273,64 @@ function fmtDuration(s) {
   return out.join(" ");
 }
 
-/* ── SVG chart ───────────────────────────────────────────────────────────── */
+/* ── axis helpers ────────────────────────────────────────────────────────── */
+function niceStep(raw) {
+  var mag = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10));
+  var n = raw / mag;
+  return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * mag;
+}
+// Clean-number ticks enclosing [y0, y1]; also returns the widened bounds.
+function niceTicks(y0, y1, want) {
+  if (!isFinite(y0) || !isFinite(y1) || y1 === y0) return null;
+  var step = niceStep((y1 - y0) / want);
+  var lo = Math.floor(y0 / step) * step;
+  if (y0 >= 0 && lo < 0) lo = 0;
+  var hi = Math.ceil(y1 / step) * step;
+  var ticks = [];
+  for (var v = lo; v <= hi + step * 1e-9; v += step) ticks.push(v);
+  return { lo: lo, hi: hi, ticks: ticks };
+}
+var MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+function pad2(n) { return (n < 10 ? "0" : "") + n; }
+// Range-aware time label: clock time inside 24h, date beyond.
+function fmtX(ts) {
+  var d = new Date(ts * 1000);
+  if (RANGE === "24h") return pad2(d.getUTCHours()) + ":" + pad2(d.getUTCMinutes());
+  return MONTHS[d.getUTCMonth()] + " " + d.getUTCDate();
+}
+function fmtXFull(ts) {
+  var d = new Date(ts * 1000);
+  return MONTHS[d.getUTCMonth()] + " " + d.getUTCDate() + " " +
+         pad2(d.getUTCHours()) + ":" + pad2(d.getUTCMinutes()) + " UTC";
+}
+
+/* ── shared tooltip (one element, every chart) ───────────────────────────── */
+var tip = document.createElement("div");
+tip.className = "tip";
+document.body.appendChild(tip);
+function showTip(px, py, valueText, subText) {
+  tip.innerHTML = "";
+  var b = document.createElement("b"); b.textContent = valueText;
+  var s = document.createElement("span"); s.textContent = " · " + subText;
+  tip.appendChild(b); tip.appendChild(s);
+  tip.style.display = "block";
+  var left = Math.min(px + 12, window.innerWidth - tip.offsetWidth - 8);
+  tip.style.left = Math.max(4, left) + "px";
+  tip.style.top = Math.max(4, py - 34) + "px";
+}
+function hideTip() { tip.style.display = "none"; }
+
+// Bottom-edge x labels (start / end of the plotted window).
+function addXLabels(host, x0, x1) {
+  var l = document.createElement("div");
+  l.className = "xtick"; l.style.left = "0"; l.textContent = fmtX(x0);
+  var r = document.createElement("div");
+  r.className = "xtick"; r.style.right = "0"; r.textContent = fmtX(x1);
+  host.appendChild(l);
+  if (x1 !== x0) host.appendChild(r);
+}
+
+/* ── SVG line chart ──────────────────────────────────────────────────────── */
 // gapOnDecrease: opt-in flag for monotonic cumulative series (e.g. sync
 // cursor) where a value decrease signals a counter reset that should render
 // as a gap rather than a line. Oscillating series (cpu%, rss, etc.) must
@@ -267,11 +347,15 @@ function drawLineChart(host, points, stroke, filled, fmtY, gapOnDecrease) {
   }
 
   // pT/pB reserve room (in stretched units) for the overlaid axis labels.
-  var W = 1000, H = 100, pL = 4, pR = 4, pT = 14, pB = 12;
+  var W = 1000, H = 100, pL = 4, pR = 4, pT = 14, pB = 14;
   var xs = pts.map(function(p){return p[0];}),
       ys = pts.map(function(p){return p[1];});
   var x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs);
   var y0 = Math.min.apply(null, ys), y1 = Math.max.apply(null, ys);
+  // Widen the y-domain to clean-number bounds so gridlines land on round
+  // values; falls back to raw min/max for constant series.
+  var tk = niceTicks(y0, y1, 3);
+  if (tk) { y0 = tk.lo; y1 = tk.hi; }
   function sx(v) { return x1===x0 ? W/2 : pL + (v-x0)/(x1-x0)*(W-pL-pR); }
   function sy(v) { return y1===y0 ? H/2 : pT + (1-(v-y0)/(y1-y0))*(H-pT-pB); }
 
@@ -283,6 +367,19 @@ function drawLineChart(host, points, stroke, filled, fmtY, gapOnDecrease) {
   svg.setAttribute("viewBox", "0 0 " + W + " " + H);
   svg.setAttribute("preserveAspectRatio", "none");
   svg.setAttribute("class", "chart");
+
+  // Recessive hairline gridlines at the clean ticks (drawn first = behind).
+  if (tk) {
+    tk.ticks.forEach(function(v) {
+      var gl = document.createElementNS(NS, "line");
+      gl.setAttribute("x1", pL); gl.setAttribute("x2", W - pR);
+      gl.setAttribute("y1", sy(v).toFixed(1)); gl.setAttribute("y2", sy(v).toFixed(1));
+      gl.setAttribute("stroke", "var(--line)");
+      gl.setAttribute("stroke-width", "1");
+      gl.setAttribute("vector-effect", "non-scaling-stroke");
+      svg.appendChild(gl);
+    });
+  }
 
   // Build path, optionally gapping on counter resets.
   var d = "";
@@ -328,18 +425,135 @@ function drawLineChart(host, points, stroke, filled, fmtY, gapOnDecrease) {
 
   host.appendChild(svg);
 
-  // Y-axis labels: top (max) and bottom (min), as HTML overlays at the
-  // design system's 10px micro size — unaffected by the SVG scaling.
-  if (fmtY && pts.length > 0) {
-    function addLabel(cls, text) {
+  // Y-tick labels sit just above each gridline, as HTML overlays at the
+  // design system's 10px micro size — unaffected by the SVG scaling. The
+  // bottom tick label is skipped when it would collide with the x labels.
+  if (fmtY) {
+    if (tk) {
+      tk.ticks.forEach(function(v, i) {
+        if (i === 0 && tk.ticks.length > 1) return;
+        var t = document.createElement("div");
+        t.className = "ytick";
+        t.style.top = (sy(v) / H * 100) + "%";
+        t.textContent = fmtY(v);
+        host.appendChild(t);
+      });
+    } else {
       var t = document.createElement("div");
-      t.className = "axis-label " + cls;
-      t.textContent = text;
+      t.className = "ytick"; t.style.top = "50%";
+      t.textContent = fmtY(pts[0][1]);
       host.appendChild(t);
     }
-    addLabel("top", fmtY(y1));
-    if (y1 !== y0) addLabel("bottom", fmtY(y0));
   }
+
+  // X-axis time labels (window start / end).
+  addXLabels(host, x0, x1);
+
+  // Hover: crosshair snapped to the nearest sample + a value tooltip. Hover
+  // state lives on the host and the listeners are bound once, so re-renders
+  // (auto-refresh, range switches) never stack stale closures.
+  var xhair = document.createElement("div");
+  xhair.className = "xhair";
+  xhair.style.bottom = (pB / H * 100) + "%";
+  host.appendChild(xhair);
+  host._hover = { pts: pts, x0: x0, x1: x1, sx: sx, fmtY: fmtY, xhair: xhair };
+  if (host._hoverBound) return;
+  host._hoverBound = true;
+  host.addEventListener("pointermove", function(ev) {
+    var hv = host._hover;
+    if (!hv) return;
+    var rect = host.getBoundingClientRect();
+    if (rect.width === 0) return;
+    var t = hv.x0 + (ev.clientX - rect.left) / rect.width * (hv.x1 - hv.x0);
+    var pts = hv.pts, best = pts[0], bd = Infinity;
+    for (var i = 0; i < pts.length; i++) {
+      var dd = Math.abs(pts[i][0] - t);
+      if (dd < bd) { bd = dd; best = pts[i]; }
+    }
+    hv.xhair.style.display = "block";
+    hv.xhair.style.left = (hv.sx(best[0]) / W * rect.width).toFixed(1) + "px";
+    showTip(ev.clientX, ev.clientY,
+            hv.fmtY ? hv.fmtY(best[1]) : String(best[1]), fmtXFull(best[0]));
+  });
+  host.addEventListener("pointerleave", function() {
+    if (host._hover) host._hover.xhair.style.display = "none";
+    hideTip();
+  });
+}
+
+/* ── column chart (discrete windows: unique users per hour / day) ────────── */
+// points: [[window_start_ts, count], …] sorted; windowSecs: 3600 or 86400.
+// partialLast: the final point is the in-progress window (rendered dimmed,
+// tooltip says "so far").
+function drawBarChart(host, points, fmtY, windowSecs, partialLast) {
+  host.innerHTML = "";
+  var pts = (points || []).filter(function(p) {
+    return p && p[1] != null && isFinite(p[1]);
+  });
+  if (pts.length === 0) {
+    var nd = document.createElement("div");
+    nd.className = "nodata"; nd.textContent = "no data yet";
+    host.appendChild(nd); return;
+  }
+  // Bars occupy [t, t+window); snap the partial point onto its window start
+  // so it lines up with the completed bars.
+  pts = pts.map(function(p, i) {
+    var start = (partialLast && i === pts.length - 1)
+      ? Math.floor(p[0] / windowSecs) * windowSecs : p[0];
+    return [start, p[1]];
+  });
+  // Right at a window boundary the completed row and the snapped live point
+  // can land on the same window start — keep only the later (live) one.
+  var dedup = [];
+  pts.forEach(function(p) {
+    if (dedup.length && dedup[dedup.length - 1][0] === p[0]) dedup.pop();
+    dedup.push(p);
+  });
+  pts = dedup;
+  var x0 = pts[0][0], x1 = pts[pts.length - 1][0] + windowSecs;
+  var ymax = Math.max.apply(null, pts.map(function(p){ return p[1]; }));
+  var tk = niceTicks(0, Math.max(ymax, 1), 3);
+  var top = tk ? tk.hi : Math.max(ymax, 1);
+  var pTpc = 14 / 128 * 100, pBpc = 14 / 128 * 100; // label reserves, in %
+
+  // Gridlines + y-tick labels (plain divs; bars are HTML, not SVG).
+  if (tk) {
+    tk.ticks.forEach(function(v, i) {
+      var ypc = pTpc + (1 - v / top) * (100 - pTpc - pBpc);
+      if (v > 0) {
+        var gl = document.createElement("div");
+        gl.style.cssText = "position:absolute;left:0;right:0;height:1px;" +
+                           "background:var(--line);top:" + ypc + "%;";
+        host.appendChild(gl);
+      }
+      if (i === 0) return;
+      var t = document.createElement("div");
+      t.className = "ytick"; t.style.top = ypc + "%";
+      t.textContent = fmtY(v);
+      host.appendChild(t);
+    });
+  }
+
+  var span = x1 - x0;
+  pts.forEach(function(p, i) {
+    var slot = document.createElement("div");
+    slot.className = "bar-slot";
+    slot.style.left = ((p[0] - x0) / span * 100) + "%";
+    slot.style.width = (windowSecs / span * 100) + "%";
+    var bar = document.createElement("div");
+    var isPartial = partialLast && i === pts.length - 1;
+    bar.className = "bar" + (isPartial ? " partial" : "");
+    bar.style.height = (top > 0 ? p[1] / top * 100 : 0) + "%";
+    slot.appendChild(bar);
+    slot.addEventListener("pointermove", function(ev) {
+      showTip(ev.clientX, ev.clientY, fmtY(p[1]),
+              fmtX(p[0]) + (isPartial ? " (so far)" : ""));
+    });
+    slot.addEventListener("pointerleave", hideTip);
+    host.appendChild(slot);
+  });
+
+  addXLabels(host, x0, x1);
 }
 
 /* ── net rate derivation ─────────────────────────────────────────────────── */
@@ -456,8 +670,16 @@ function render(j) {
   drawLineChart(document.getElementById("chart-bridge-tags"),      s.bridge_tags_stored,     acc, true, function(v){ return fmtNum(Math.round(v)); });
   drawLineChart(document.getElementById("chart-bridge-mappings"), s.bridge_mappings_stored,  acc, true, function(v){ return fmtNum(Math.round(v))+" ~"; });
 
-  drawLineChart(document.getElementById("chart-users-hour"), s.users_hour, acc, true, function(v){ return fmtNum(Math.round(v)); });
-  drawLineChart(document.getElementById("chart-users-day"),  s.users_day,  acc, true, function(v){ return fmtNum(Math.round(v)); });
+  // Unique users: discrete hour/day windows → columns, not a line. The live
+  // in-progress window (users_now, appended server-side) renders dimmed.
+  var un = j.users_now;
+  var fmtUsers = function(v){ return fmtNum(Math.round(v)); };
+  drawBarChart(document.getElementById("chart-users-hour"), s.users_hour, fmtUsers, 3600,  !!un);
+  drawBarChart(document.getElementById("chart-users-day"),  s.users_day,  fmtUsers, 86400, !!un);
+  document.getElementById("users-meta").textContent = un
+    ? "this hour so far: " + fmtNum(un.hour) + " · today so far: " + fmtNum(un.day) +
+      " — dimmed bar = in-progress window; completed windows are written at UTC boundaries"
+    : "";
 
   // PTR freshness — sync cursor is monotonic; use gapOnDecrease for it only.
   drawLineChart(document.getElementById("chart-sync-cursor"), s.sync_last_applied_update, acc, false,
