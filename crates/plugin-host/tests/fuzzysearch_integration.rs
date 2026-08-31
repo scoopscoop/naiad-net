@@ -597,3 +597,132 @@ fn non_json_body_maps_to_parse_failed() {
         "api_key value must not appear in error message, got: {msg}"
     );
 }
+
+// ── M3: URL extraction tests ──────────────────────────────────────────────────
+
+/// M3: a resolved single submission id yields the derived FA view URL.
+#[test]
+fn fuzzysearch_emits_fa_view_url_from_submission_id() {
+    if !python3_available() {
+        eprintln!("skip: python3 not available");
+        return;
+    }
+
+    let (port, _requests) = start_stub(200, FS_MATCH, 4);
+    let host = make_fuzzysearch_host(base_settings(&format!("http://127.0.0.1:{port}")));
+
+    let val = host
+        .call(
+            "tags_for",
+            serde_json::json!({
+                "file": {"blake3": "aa", "filenames": ["1466103868.artistname_original.jpg"]},
+                "runtime": {}
+            }),
+        )
+        .expect("tags_for failed");
+
+    let urls = val["urls"].as_array().expect("urls must be an array");
+    assert_eq!(urls.len(), 1, "expected 1 url, got: {urls:?}");
+
+    let url_str = urls[0].as_str().expect("url must be a bare string");
+    // FS_MATCH has id = 12345678.
+    assert_eq!(
+        url_str, "https://www.furaffinity.net/view/12345678/",
+        "fa view url must be derived from the submission id"
+    );
+}
+
+/// M3: ambiguous multi-match (two distinct ids) must yield no urls.
+#[test]
+fn fuzzysearch_ambiguous_match_emits_no_urls() {
+    if !python3_available() {
+        eprintln!("skip: python3 not available");
+        return;
+    }
+
+    let (port, _requests) = start_stub(200, FS_AMBIG, 4);
+    let host = make_fuzzysearch_host(base_settings(&format!("http://127.0.0.1:{port}")));
+
+    // FS_AMBIG has two different ids — pick_entries returns None, so we get empty tags and no urls.
+    // We need a filename that matches both ambiguous entries' filenames or none — since
+    // FS_AMBIG filenames ("other_a.jpg", "other_b.jpg") won't match an FA CDN pattern,
+    // pick_entries won't be reached. Use an FA-patterned filename that doesn't match exactly,
+    // so pick_entries falls through to the ambiguous-ids check.
+    let val = host
+        .call(
+            "tags_for",
+            serde_json::json!({
+                "file": {"blake3": "bb", "filenames": ["1466103868.someartist_pic.jpg"]},
+                "runtime": {}
+            }),
+        )
+        .expect("tags_for should not error on ambiguous match");
+
+    // No urls key expected (ambiguous → pool is None → empty result).
+    let urls = &val["urls"];
+    let is_absent_or_empty = urls.is_null() || urls.as_array().is_some_and(|a| a.is_empty());
+    assert!(
+        is_absent_or_empty,
+        "ambiguous match must yield no urls, got: {urls:?}"
+    );
+}
+
+/// M3: empty API response (no match) must yield no urls.
+#[test]
+fn fuzzysearch_empty_response_emits_no_urls() {
+    if !python3_available() {
+        eprintln!("skip: python3 not available");
+        return;
+    }
+
+    let (port, _requests) = start_stub(200, FS_EMPTY, 4);
+    let host = make_fuzzysearch_host(base_settings(&format!("http://127.0.0.1:{port}")));
+
+    let val = host
+        .call(
+            "tags_for",
+            serde_json::json!({
+                "file": {"blake3": "cc", "filenames": ["1466103868.someartist_pic.jpg"]},
+                "runtime": {}
+            }),
+        )
+        .expect("tags_for must not error for empty response");
+
+    let urls = &val["urls"];
+    let is_absent_or_empty = urls.is_null() || urls.as_array().is_some_and(|a| a.is_empty());
+    assert!(
+        is_absent_or_empty,
+        "empty response must yield no urls, got: {urls:?}"
+    );
+}
+
+/// M3: a non-FA filename returns immediately without a network request
+/// and also emits no urls.
+#[test]
+fn fuzzysearch_non_fa_filename_emits_no_urls() {
+    if !python3_available() {
+        eprintln!("skip: python3 not available");
+        return;
+    }
+
+    // Stub won't be reached since the plugin short-circuits on non-FA filenames.
+    let (port, _requests) = start_stub(200, FS_MATCH, 2);
+    let host = make_fuzzysearch_host(base_settings(&format!("http://127.0.0.1:{port}")));
+
+    let val = host
+        .call(
+            "tags_for",
+            serde_json::json!({
+                "file": {"blake3": "dd", "filenames": ["vacation_photo.jpg"]},
+                "runtime": {}
+            }),
+        )
+        .expect("tags_for must not error for non-FA filename");
+
+    let urls = &val["urls"];
+    let is_absent_or_empty = urls.is_null() || urls.as_array().is_some_and(|a| a.is_empty());
+    assert!(
+        is_absent_or_empty,
+        "non-FA filename must yield no urls, got: {urls:?}"
+    );
+}

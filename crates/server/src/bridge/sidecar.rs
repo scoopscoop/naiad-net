@@ -24,6 +24,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, anyhow, bail};
 use naiad_core::{BudgetExceeded, Hash, approx_row_cost, bucket_key, bucket_upper};
@@ -48,6 +49,24 @@ pub const INGEST_CKPT_KEY: &str = "ingest_ckpt";
 /// them repopulate. Correctness never depends on the cache — `intern_tag`'s
 /// `ON CONFLICT(tag)` get-or-create against `defs_tags` is authoritative.
 pub const TAG_CACHE_CAP: usize = 1 << 20;
+
+/// `sync_state` key selecting an attribution sidecar's blob encoding (#273).
+/// Absent = legacy interned semantics (every PTR sidecar and any v1 attribution
+/// file); `attr-v2` = inline length-prefixed tag text. Read once at open and
+/// cached on `Sidecar.format`.
+pub const SIDECAR_FORMAT_KEY: &str = "sidecar_format";
+/// The only non-default `sidecar_format` value this binary understands (#273).
+pub const SIDECAR_FORMAT_ATTR_V2: &str = "attr-v2";
+
+/// On-disk blob encoding of a sidecar's `bucket_map.tag_ids` column (#273),
+/// resolved once at open from [`SIDECAR_FORMAT_KEY`] and cached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarFormat {
+    /// Delta-LEB128 `service_tag_id`s resolved against `defs_tags` (PTR + v1).
+    Interned,
+    /// Length-prefixed inline UTF-8 tag text; `defs_tags` unused (attr-v2).
+    AttrV2,
+}
 
 /// Chunk size for `IN (...)` defs lookups, safe under the legacy 999-var limit.
 const DEFS_LOOKUP_CHUNK: usize = 900;
@@ -85,6 +104,34 @@ pub struct WalCheckpoint {
     pub log_frames: i64,
     /// Frames successfully copied back into the main database file.
     pub checkpointed_frames: i64,
+}
+
+/// Per-process counter for dangling tag-id warnings (throttled across all
+/// bucket-serve calls). Relaxed ordering is sufficient: the count is advisory
+/// only (governs log verbosity, not correctness).
+static DANGLING_DEF_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Emit a throttled [`tracing::warn!`] for a `bucket_map` tag id that has no
+/// `defs_tags` row. Warns on the first 10 occurrences and then every
+/// 10 000th; the message carries the running total so operators can gauge
+/// the scope of the def-drop without their log being flooded under sweep
+/// traffic on a poisoned bucket.
+///
+/// Call this immediately before `continue`-ing past the missing entry. The
+/// caller must NOT propagate an error — one missing tag must not abort the
+/// entire bucket serve.
+fn warn_dangling_def(id: u64, context: &str) {
+    let prev = DANGLING_DEF_COUNT.fetch_add(1, Ordering::Relaxed);
+    let total = prev + 1;
+    if prev < 10 || total % 10_000 == 0 {
+        tracing::warn!(
+            target: "bridge",
+            id,
+            total_skipped = total,
+            context,
+            "sidecar serving: skipping dangling tag id (no defs_tags row)"
+        );
+    }
 }
 
 /// Append the unsigned LEB128 encoding of `v` to `out`.
@@ -172,12 +219,64 @@ pub(crate) fn unpack_tag_ids(buf: &[u8]) -> anyhow::Result<Vec<u64>> {
     Ok(out)
 }
 
+/// Pack a set of tag strings as sorted, deduped, length-prefixed UTF-8 (attr-v2).
+///
+/// Each record is `uvarint(len(tag_bytes)) || tag_bytes`, reusing the existing
+/// LEB128 codec (`write_uvarint`). Deterministic: the output depends only on the
+/// *set*, never on input order, so two hashes with the same tag set produce
+/// byte-identical blobs — required by the parity digest and re-ingest idempotency
+/// (mirrors `pack_tag_ids`).
+pub(crate) fn pack_tag_texts(tags: &[String]) -> Vec<u8> {
+    let mut sorted: Vec<&str> = tags.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut out = Vec::new();
+    for tag in sorted {
+        let bytes = tag.as_bytes();
+        write_uvarint(&mut out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
+/// Unpack a `pack_tag_texts` blob back into its ascending tag list.
+///
+/// # Errors
+/// Returns an error on a truncated length prefix, a length that runs past the
+/// buffer, or an invalid-UTF-8 tag body. Callers should wrap errors with the
+/// owning hash — the byte offset alone won't localize corruption in a multi-GB
+/// store (same discipline as `unpack_tag_ids`).
+pub(crate) fn unpack_tag_texts(buf: &[u8]) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let len = read_uvarint(buf, &mut pos)? as usize;
+        let end = pos
+            .checked_add(len)
+            .ok_or_else(|| anyhow!("tag length overflow at offset {pos}"))?;
+        let bytes = buf.get(pos..end).ok_or_else(|| {
+            anyhow!(
+                "tag text truncated: need {len} bytes at offset {pos}, buffer has {}",
+                buf.len()
+            )
+        })?;
+        let tag = std::str::from_utf8(bytes)
+            .map_err(|e| anyhow!("invalid UTF-8 in tag text at offset {pos}: {e}"))?;
+        out.push(tag.to_string());
+        pos = end;
+    }
+    Ok(out)
+}
+
 /// The PTR sidecar: a self-contained SQLite index (superset of bridge-state.db).
 ///
 /// See the module-level doc for transaction-ownership conventions.
 #[derive(Debug)]
 pub struct Sidecar {
     conn: Connection,
+    /// Blob encoding, resolved once at open (spec §1). The serve/count/audit
+    /// hot paths dispatch on this without re-reading `sync_state`.
+    format: SidecarFormat,
 }
 
 const DDL: &str = "
@@ -209,7 +308,10 @@ impl Sidecar {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::apply_writer_pragmas(&conn)?;
         conn.execute_batch(DDL).context("creating sidecar schema")?;
-        let me = Self { conn };
+        let mut me = Self {
+            conn,
+            format: SidecarFormat::Interned,
+        };
         // Stamp only if absent (INSERT OR IGNORE semantics via set-if-missing).
         if me.get_flag("schema_version")?.is_none() {
             me.set_flag("schema_version", &SIDECAR_SCHEMA_VERSION.to_string())?;
@@ -218,6 +320,7 @@ impl Sidecar {
             me.set_flag("hash_key_width", &HASH_KEY_WIDTH_FULL.to_string())?;
         }
         me.validate(path)?;
+        me.format = me.resolve_format(path)?;
         Ok(me)
     }
 
@@ -230,8 +333,12 @@ impl Sidecar {
         conn.set_prepared_statement_cache_capacity(32);
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::apply_writer_pragmas(&conn)?;
-        let me = Self { conn };
+        let mut me = Self {
+            conn,
+            format: SidecarFormat::Interned,
+        };
         me.validate(path)?;
+        me.format = me.resolve_format(path)?;
         Ok(me)
     }
 
@@ -272,8 +379,12 @@ impl Sidecar {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .with_context(|| format!("opening sidecar read-only {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        let me = Self { conn };
+        let mut me = Self {
+            conn,
+            format: SidecarFormat::Interned,
+        };
         me.validate(path)?;
+        me.format = me.resolve_format(path)?;
         Ok(me)
     }
 
@@ -332,6 +443,31 @@ impl Sidecar {
             );
         }
         Ok(())
+    }
+
+    /// Resolve the on-disk blob encoding from the `sidecar_format` marker.
+    ///
+    /// Absent → [`SidecarFormat::Interned`] (PTR + legacy v1 attribution);
+    /// `attr-v2` → [`SidecarFormat::AttrV2`]. Any other value is a hard error —
+    /// the forward-compat fail-fast so a future attr-v3 file stops cleanly here
+    /// instead of misreading blobs. Called by every constructor after `validate`.
+    fn resolve_format(&self, path: &Path) -> anyhow::Result<SidecarFormat> {
+        match self.get_flag(SIDECAR_FORMAT_KEY)? {
+            None => Ok(SidecarFormat::Interned),
+            Some(v) if v == SIDECAR_FORMAT_ATTR_V2 => Ok(SidecarFormat::AttrV2),
+            Some(other) => bail!(
+                "sidecar {} has unknown sidecar_format {other:?}; this binary understands \
+                 {:?} (or an absent marker = legacy interned). Upgrade the binary.",
+                path.display(),
+                SIDECAR_FORMAT_ATTR_V2
+            ),
+        }
+    }
+
+    /// The cached on-disk blob encoding (spec §1). Cheap; no `sync_state` read.
+    #[must_use]
+    pub fn format(&self) -> SidecarFormat {
+        self.format
     }
 
     /// Borrow the raw connection.
@@ -500,6 +636,24 @@ impl Sidecar {
         }
     }
 
+    /// Read a hash's current inline tag set (empty when the row is absent).
+    /// The attr-v2 analog of [`Self::read_tag_set`].
+    ///
+    /// # Errors
+    /// Returns an error if the row's blob fails to decode as attr-v2 text.
+    pub fn read_tag_set_texts(&self, hash: &[u8; 32]) -> anyhow::Result<Vec<String>> {
+        let blob: Option<Vec<u8>> = self
+            .conn
+            .prepare_cached("SELECT tag_ids FROM bucket_map WHERE hash = ?1")?
+            .query_row([&hash[..]], |r| r.get(0))
+            .optional()?;
+        match blob {
+            None => Ok(Vec::new()),
+            Some(b) => unpack_tag_texts(&b)
+                .with_context(|| format!("unpacking attr-v2 bucket_map for {}", hex::encode(hash))),
+        }
+    }
+
     /// Write a hash's tag-id set, packing it; an EMPTY set deletes the row (reap).
     pub fn write_tag_set(&self, hash: &[u8; 32], ids: &[u64]) -> anyhow::Result<()> {
         // First 12 hex chars (6 bytes) identify the hash in error messages.
@@ -625,19 +779,29 @@ impl Sidecar {
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
                 let blob: Vec<u8> = r.get(0)?;
-                let n = unpack_tag_ids(&blob)
-                    .context("unpacking tag_ids blob in recompute_bridge_counts")?
-                    .len() as u64;
+                let n = match self.format {
+                    SidecarFormat::Interned => unpack_tag_ids(&blob)
+                        .context("unpacking tag_ids blob in recompute_bridge_counts")?
+                        .len() as u64,
+                    SidecarFormat::AttrV2 => unpack_tag_texts(&blob)
+                        .context("unpacking inline tag_ids blob in recompute_bridge_counts")?
+                        .len() as u64,
+                };
                 hash_count += 1;
                 mapping_count += n;
             }
         } // stmt dropped; read scan complete
 
         // defs_tags is much smaller; a plain COUNT(*) is fast even at scale.
-        let tag_count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM defs_tags", [], |r| r.get(0))
-            .context("counting defs_tags in recompute_bridge_counts")?;
+        // attr-v2 has no interned tag dictionary — write 0 so cached_bridge_counts
+        // returns Some (keeps the caps fold and stats gauges alive).
+        let tag_count: i64 = match self.format {
+            SidecarFormat::Interned => self
+                .conn
+                .query_row("SELECT COUNT(*) FROM defs_tags", [], |r| r.get(0))
+                .context("counting defs_tags in recompute_bridge_counts")?,
+            SidecarFormat::AttrV2 => 0,
+        };
 
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -678,6 +842,12 @@ impl Sidecar {
     /// A proxy for tags-in-use rather than distinct tags actually mapped; used
     /// by the `bridge_tags_stored` gauge. Cheap and good enough.
     pub fn tag_def_count(&self) -> anyhow::Result<u64> {
+        // attr-v2 has no interned tag dictionary — 0 by design (spec §5). The
+        // `bridge_tags_stored` gauge reading 0 on a 34M-hash sidecar means
+        // "no defs table", not "broken ingest".
+        if self.format == SidecarFormat::AttrV2 {
+            return Ok(0);
+        }
         let n: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM defs_tags", [], |r| r.get(0))
@@ -727,9 +897,14 @@ impl Sidecar {
         let mut sampled: u64 = 0;
         for blob_res in blobs {
             let blob = blob_res?;
-            let n = unpack_tag_ids(&blob)
-                .context("unpacking sample blob in approx_mapping_count")?
-                .len() as u64;
+            let n = match self.format {
+                SidecarFormat::Interned => unpack_tag_ids(&blob)
+                    .context("unpacking sample blob in approx_mapping_count")?
+                    .len() as u64,
+                SidecarFormat::AttrV2 => unpack_tag_texts(&blob)
+                    .context("unpacking inline sample blob in approx_mapping_count")?
+                    .len() as u64,
+            };
             total_tags += n;
             sampled += 1;
         }
@@ -753,20 +928,14 @@ impl Sidecar {
     /// order as both reference implementations.
     ///
     /// # Errors
-    /// Returns an error if `lo_hex` is not 64-char hex, a query fails, or a
-    /// `bucket_map` id is missing from `defs_tags` (build-invariant tripwire).
+    /// Returns an error if `lo_hex` is not 64-char hex or a query fails. A
+    /// `bucket_map` id missing from `defs_tags` is logged (throttled warn) and
+    /// skipped — it does not abort the digest.
     pub fn audit_band_digest(
         &self,
         lo_hex: &str,
         prefix_bits: u32,
     ) -> anyhow::Result<(u64, [u8; 32])> {
-        use naiad_core::PairDigest;
-
-        /// Rows per page; keeps peak resident memory O(batch × avg_tags × 8 B).
-        const AUDIT_BATCH_HASHES: i64 = 10_000;
-        /// Emit a progress log line every this many hashes.
-        const PROGRESS_INTERVAL: u64 = 1_000_000;
-
         let lo: Hash = lo_hex
             .parse()
             .map_err(|e| anyhow!("bad band lo-bound {lo_hex:?}: {e}"))?;
@@ -780,6 +949,27 @@ impl Sidecar {
         } else {
             hex::decode(hi_hex)?
         };
+
+        match self.format {
+            SidecarFormat::Interned => self.audit_band_digest_interned(lo_blob, hi_blob),
+            SidecarFormat::AttrV2 => self.audit_band_digest_attr_v2(lo_blob, hi_blob),
+        }
+    }
+
+    /// v1 paged parity digest (interned ids → `defs_tags_for` per page). Body moved
+    /// verbatim from the pre-#273 `audit_band_digest` (the `PairDigest` loop with
+    /// `warn_dangling_def` skips).
+    fn audit_band_digest_interned(
+        &self,
+        lo_blob: Vec<u8>,
+        hi_blob: Vec<u8>,
+    ) -> anyhow::Result<(u64, [u8; 32])> {
+        use naiad_core::PairDigest;
+
+        /// Rows per page; keeps peak resident memory O(batch × avg_tags × 8 B).
+        const AUDIT_BATCH_HASHES: i64 = 10_000;
+        /// Emit a progress log line every this many hashes.
+        const PROGRESS_INTERVAL: u64 = 1_000_000;
 
         let mut digest = PairDigest::new();
         let mut hashes_done: u64 = 0;
@@ -835,9 +1025,10 @@ impl Sidecar {
             for (hash, ids) in &batch {
                 let mut ts: Vec<String> = Vec::with_capacity(ids.len());
                 for id in ids {
-                    let t = tags
-                        .get(id)
-                        .ok_or_else(|| anyhow!("bucket_map id {id} missing from defs_tags"))?;
+                    let Some(t) = tags.get(id) else {
+                        warn_dangling_def(*id, &hex::encode(hash));
+                        continue;
+                    };
                     ts.push(t.clone());
                 }
                 ts.sort_unstable();
@@ -867,18 +1058,92 @@ impl Sidecar {
         Ok(digest.finalize())
     }
 
+    /// attr-v2 paged parity digest: inline text, per-hash `sort_unstable` + `dedup`,
+    /// no `defs_tags_for`, no dangling skip. `PairDigest::update` depends only on the
+    /// byte content of `(hash, tag)`, so a v2 file and a v1 file with the same logical
+    /// content produce a byte-identical digest (spec §3).
+    fn audit_band_digest_attr_v2(
+        &self,
+        lo_blob: Vec<u8>,
+        hi_blob: Vec<u8>,
+    ) -> anyhow::Result<(u64, [u8; 32])> {
+        use naiad_core::PairDigest;
+
+        const AUDIT_BATCH_HASHES: i64 = 10_000;
+        const PROGRESS_INTERVAL: u64 = 1_000_000;
+
+        let mut digest = PairDigest::new();
+        let mut hashes_done: u64 = 0;
+        let mut page_lo: Vec<u8> = lo_blob;
+        let mut inclusive = true;
+
+        loop {
+            let mut batch: Vec<([u8; 32], Vec<String>)> = Vec::new();
+            {
+                let sql = if inclusive {
+                    "SELECT hash, tag_ids FROM bucket_map \
+                     WHERE hash >= ?1 AND hash < ?2 ORDER BY hash LIMIT ?3"
+                } else {
+                    "SELECT hash, tag_ids FROM bucket_map \
+                     WHERE hash > ?1 AND hash < ?2 ORDER BY hash LIMIT ?3"
+                };
+                let mut stmt = self.conn.prepare(sql)?;
+                let mut cur =
+                    stmt.query(rusqlite::params![page_lo, hi_blob, AUDIT_BATCH_HASHES])?;
+                while let Some(r) = cur.next()? {
+                    let hb: Vec<u8> = r.get(0)?;
+                    let blob: Vec<u8> = r.get(1)?;
+                    let mut tags = unpack_tag_texts(&blob).with_context(|| {
+                        format!("unpacking attr-v2 bucket_map row {}", hex::encode(&hb))
+                    })?;
+                    tags.sort_unstable();
+                    tags.dedup();
+                    let hash: [u8; 32] = hb
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| anyhow!("bucket_map hash not 32 bytes"))?;
+                    page_lo = hb;
+                    batch.push((hash, tags));
+                }
+            }
+
+            if batch.is_empty() {
+                break;
+            }
+
+            for (hash, tags) in &batch {
+                for t in tags {
+                    digest.update(hash, t);
+                }
+            }
+
+            let prev_done = hashes_done;
+            hashes_done += batch.len() as u64;
+            if hashes_done / PROGRESS_INTERVAL != prev_done / PROGRESS_INTERVAL {
+                tracing::info!(target: "bridge", hashes_done, "sidecar parity audit (attr-v2): progress");
+            }
+
+            if (batch.len() as i64) < AUDIT_BATCH_HASHES {
+                break;
+            }
+            inclusive = false;
+        }
+
+        Ok(digest.finalize())
+    }
+
     /// Range-scan a k-anon bucket (256 bits = exact) → `sha256_hex → sorted tags`.
     ///
-    /// Memory and work are O(budget), never O(range): a conservative floor charge
-    /// of `approx_row_cost(sha_hex.len(), 1)` per tag is accumulated during the
-    /// SQLite cursor pass (pass 1); if the floor exceeds `budget` the cursor is
-    /// abandoned immediately via `BudgetExceeded`. Pass 2 performs the authoritative
-    /// true-up with exact tag text lengths and may abort earlier than pass 1 for
-    /// rows that happen to have short tags. `RESPONSE_ENVELOPE_OVERHEAD` is NOT
-    /// charged here — that is the HTTP layer's responsibility (Task 6).
+    /// Dispatches on the cached [`SidecarFormat`] (#273): `Interned` takes the
+    /// two-pass body in [`Self::bucket_interned`] (floor charge during the cursor
+    /// pass, `defs_tags` resolution, exact-length true-up, throttled dangling-def
+    /// skip); `AttrV2` takes the single-pass [`Self::bucket_attr_v2`] (inline tag
+    /// text, real lengths in hand, no `defs_tags` participation).
     ///
-    /// A `bucket_map` id absent from `defs_tags` is a hard error (build-invariant
-    /// tripwire, spec §Error handling).
+    /// Both branches honour the same contract: memory and work are O(budget),
+    /// never O(range); `spent` accumulates from 0 and a strict `spent > budget`
+    /// aborts with `BudgetExceeded`. `RESPONSE_ENVELOPE_OVERHEAD` is NOT charged
+    /// here — that is the HTTP layer's responsibility.
     pub fn bucket(
         &self,
         lo_hex: &str,
@@ -901,6 +1166,20 @@ impl Sidecar {
             hex::decode(hi_hex)?
         };
 
+        match self.format {
+            SidecarFormat::Interned => self.bucket_interned(&lo_blob, &hi_blob, budget),
+            SidecarFormat::AttrV2 => self.bucket_attr_v2(&lo_blob, &hi_blob, budget),
+        }
+    }
+
+    /// v1 two-pass bucket serve (interned ids → `defs_tags`). Body moved verbatim
+    /// from the pre-#273 `bucket`; see git history for the rationale comments.
+    fn bucket_interned(
+        &self,
+        lo_blob: &[u8],
+        hi_blob: &[u8],
+        budget: usize,
+    ) -> anyhow::Result<(BTreeMap<String, Vec<String>>, usize)> {
         // Pass 1: stream the cursor, collecting rows while gating on a conservative
         // floor charge. Floor = approx_row_cost(sha_hex.len(), 1) per tag — we know
         // the hash length (64 hex chars) but not tag text lengths yet. Bailing here
@@ -944,14 +1223,53 @@ impl Sidecar {
         let mut spent: usize = 0;
         for (sha_hex, ids) in rows {
             for id in ids {
-                let tag = tags
-                    .get(&id)
-                    .ok_or_else(|| anyhow!("bucket_map id {id} missing from defs_tags"))?;
+                let Some(tag) = tags.get(&id) else {
+                    warn_dangling_def(id, &sha_hex);
+                    continue; // dangling id: not served, not charged
+                };
                 spent = spent.saturating_add(approx_row_cost(sha_hex.len(), tag.len()));
                 if spent > budget {
                     return Err(BudgetExceeded { budget }.into());
                 }
                 out.entry(sha_hex.clone()).or_default().push(tag.clone());
+            }
+        }
+        for v in out.values_mut() {
+            v.sort();
+            v.dedup();
+        }
+        Ok((out, spent))
+    }
+
+    /// attr-v2 single-pass bucket serve: one sequential PK range scan, inline tag
+    /// text in hand (real length known immediately — no floor, no true-up, no
+    /// `defs_tags` participation, no dangling-def path). Budget parity with v1:
+    /// `spent` from 0, strict `spent > budget` → `BudgetExceeded`,
+    /// `RESPONSE_ENVELOPE_OVERHEAD` charged by the HTTP layer, not here.
+    fn bucket_attr_v2(
+        &self,
+        lo_blob: &[u8],
+        hi_blob: &[u8],
+        budget: usize,
+    ) -> anyhow::Result<(BTreeMap<String, Vec<String>>, usize)> {
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut spent: usize = 0;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT hash, tag_ids FROM bucket_map WHERE hash >= ?1 AND hash < ?2")?;
+        let mut cur = stmt.query(rusqlite::params![lo_blob, hi_blob])?;
+        while let Some(r) = cur.next()? {
+            let hash: Vec<u8> = r.get(0)?;
+            let blob: Vec<u8> = r.get(1)?;
+            let sha_hex = hex::encode(&hash);
+            let tags = unpack_tag_texts(&blob)
+                .with_context(|| format!("unpacking attr-v2 bucket_map row {sha_hex}"))?;
+            for tag in tags {
+                spent = spent.saturating_add(approx_row_cost(sha_hex.len(), tag.len()));
+                if spent > budget {
+                    return Err(BudgetExceeded { budget }.into());
+                }
+                out.entry(sha_hex.clone()).or_default().push(tag);
             }
         }
         for v in out.values_mut() {
@@ -978,19 +1296,10 @@ impl Sidecar {
         origin: &str,
     ) -> anyhow::Result<Self> {
         let path = path.as_ref();
-        let me = Self::create(path)?;
-        // Additive to THIS file only (never the PTR sidecar): lets the interner
-        // do an O(log n) get-or-create instead of a full defs_tags scan, and
-        // makes a re-run byte-identical (stable ids). Readers ignore indexes;
-        // SIDECAR_SCHEMA_VERSION is unchanged.
-        me.conn
-            .execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS idx_defs_tags_tag ON defs_tags(tag);")
-            .context("creating defs_tags(tag) unique index on attribution sidecar")?;
-        // Guard: refuse silent adoption of a populated origin-less (PTR) sidecar.
-        // An existing file with NO `sidecar_origin` stamp but with `bucket_map`
-        // rows is a populated PTR sidecar — stamping it as an attribution sidecar
-        // would corrupt the datasource contract. An origin-less empty file is the
-        // fresh-create path and keeps current behavior.
+        let mut me = Self::create(path)?;
+
+        // Guard 1 (#265, unchanged, runs first): refuse silent adoption of a
+        // populated origin-less (PTR) sidecar.
         if me.get_flag(SIDECAR_ORIGIN_KEY)?.is_none() {
             let bucket_rows: i64 = me
                 .conn
@@ -1007,6 +1316,19 @@ impl Sidecar {
                 );
             }
         }
+
+        // Guard 2 (#273): a populated attribution file (origin stamped) whose format
+        // is not attr-v2 is a legacy v1 interned file — no in-place migration.
+        if me.get_flag(SIDECAR_ORIGIN_KEY)?.is_some() && me.format != SidecarFormat::AttrV2 {
+            bail!(
+                "attribution sidecar {} is legacy format v1 (interned defs); attr-v2 \
+                 inline-text is required. re-ingest the dump into a fresh --sidecar path \
+                 with --restart; the old file can be deleted. No in-place migration.",
+                path.display()
+            );
+        }
+
+        // Origin stamp: absent → set; equal → reuse; different → hard error.
         match me.get_flag(SIDECAR_ORIGIN_KEY)? {
             None => me.set_flag(SIDECAR_ORIGIN_KEY, origin)?,
             Some(existing) if existing == origin => {}
@@ -1017,6 +1339,14 @@ impl Sidecar {
                 path.display()
             ),
         }
+
+        // Fresh-create ordering caveat (spec §1, load-bearing): `Self::create`'s
+        // `resolve_format` ran before this marker existed and cached `Interned`.
+        // Stamp attr-v2 now and update the cached field, or the ingest flush would
+        // dispatch on stale `Interned` and intern tags into a v2 file. attr-v2 files
+        // never intern, so `idx_defs_tags_tag` is deliberately NOT created.
+        me.set_flag(SIDECAR_FORMAT_KEY, SIDECAR_FORMAT_ATTR_V2)?;
+        me.format = SidecarFormat::AttrV2;
         Ok(me)
     }
 
@@ -1026,6 +1356,31 @@ impl Sidecar {
     /// Returns an error if the `sync_state` read fails.
     pub fn origin(&self) -> anyhow::Result<Option<String>> {
         self.get_flag(SIDECAR_ORIGIN_KEY)
+    }
+
+    /// Guard: hard-error if `self` is an attribution sidecar (#265).
+    ///
+    /// Attribution sidecars carry a `sidecar_origin` stamp and are read-only
+    /// serve inputs via `[bridge] extra_sidecars`. They must never be used as
+    /// a PTR sync or seed target, or an ingest run would overwrite their
+    /// attribution data with raw PTR updates. Call this immediately after
+    /// opening the sidecar on every write path (follow-loop, `bridge sync`,
+    /// `bridge seed`) and bail on `Err`.
+    ///
+    /// # Errors
+    /// Returns an error naming `path` and the origin if `sidecar_origin` is
+    /// set, or on a `sync_state` read failure.
+    pub fn guard_not_attribution(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(origin) = self.origin()? {
+            bail!(
+                "attribution sidecar {} (origin {:?}) cannot be used as a bridge sync or seed \
+                 target — attribution sidecars are read-only serve inputs. \
+                 Configure it under [bridge] extra_sidecars instead.",
+                path.display(),
+                origin
+            );
+        }
+        Ok(())
     }
 
     /// Get-or-create the `service_tag_id` for `tag`, caching hot tags in `cache`.
@@ -1100,6 +1455,45 @@ impl Sidecar {
     pub fn merge_tag_ids(&self, hash: &[u8; 32], tag_ids: &[u64]) -> anyhow::Result<usize> {
         let adds: Vec<(u64, bool)> = tag_ids.iter().map(|&id| (id, false)).collect();
         self.apply_mutations(hash, &adds)
+    }
+
+    /// Merge `tags` into hash `hash`'s current inline `bucket_map` set (adds only) —
+    /// the attr-v2 ingest per-row write, analog of [`Self::merge_tag_ids`]. Reads
+    /// the current set (`read_tag_set_texts`), unions (sort-dedup), writes back via
+    /// `pack_tag_texts`. Re-merging present tags is a no-op.
+    ///
+    /// Returns the number of **newly-added** tags (0 on an idempotent re-merge).
+    ///
+    /// # Transaction contract
+    /// Not atomic standalone: a SELECT then an INSERT. Must run inside the caller's
+    /// chunk transaction under single-writer ingest (same contract as
+    /// [`Self::merge_tag_ids`]).
+    ///
+    /// # Errors
+    /// Returns an error if the read or write fails.
+    pub fn merge_tag_texts(&self, hash: &[u8; 32], tags: &[String]) -> anyhow::Result<usize> {
+        let mut set: Vec<String> = self.read_tag_set_texts(hash)?;
+        set.sort_unstable();
+        set.dedup();
+        let before = set.len();
+        set.extend(tags.iter().cloned());
+        set.sort_unstable();
+        set.dedup();
+        let newly_added = set.len() - before;
+        let hp = hex::encode(&hash[..6]);
+        // An empty merge target with no existing rows leaves nothing to write.
+        if set.is_empty() {
+            return Ok(0);
+        }
+        let packed = pack_tag_texts(&set);
+        self.conn
+            .prepare_cached(
+                "INSERT INTO bucket_map (hash, tag_ids) VALUES (?1, ?2)
+                 ON CONFLICT(hash) DO UPDATE SET tag_ids = excluded.tag_ids",
+            )?
+            .execute(rusqlite::params![&hash[..], packed])
+            .with_context(|| format!("upserting attr-v2 bucket_map row {hp}"))?;
+        Ok(newly_added)
     }
 
     /// Read the ingest checkpoint from `sync_state` (#264). `Ok(None)` when
@@ -1236,6 +1630,73 @@ mod varint {
     }
 
     #[test]
+    fn text_round_trip_empty_single_and_set() {
+        assert_eq!(pack_tag_texts(&[]), Vec::<u8>::new());
+        assert_eq!(
+            unpack_tag_texts(&pack_tag_texts(&[])).unwrap(),
+            Vec::<String>::new()
+        );
+        let one = vec!["artist:eva".to_string()];
+        assert_eq!(unpack_tag_texts(&pack_tag_texts(&one)).unwrap(), one);
+        let many = vec![
+            "artist:eva".to_string(),
+            "furaffinity id:9".to_string(),
+            "posted:2020-01-02".to_string(),
+        ];
+        assert_eq!(unpack_tag_texts(&pack_tag_texts(&many)).unwrap(), many);
+    }
+
+    #[test]
+    fn text_pack_is_order_independent_and_dedups() {
+        let a = pack_tag_texts(&["cde".to_string(), "ab".to_string(), "ab".to_string()]);
+        let b = pack_tag_texts(&["ab".to_string(), "cde".to_string()]);
+        assert_eq!(a, b, "text packing depends only on the set, not order");
+        assert_eq!(
+            unpack_tag_texts(&a).unwrap(),
+            vec!["ab".to_string(), "cde".to_string()]
+        );
+    }
+
+    #[test]
+    fn text_utf8_tags_round_trip() {
+        let tags = vec!["artist:日本".to_string(), "café".to_string()];
+        let mut sorted = tags.clone();
+        sorted.sort();
+        assert_eq!(unpack_tag_texts(&pack_tag_texts(&tags)).unwrap(), sorted);
+    }
+
+    #[test]
+    fn text_golden_bytes_length_prefixed() {
+        // ["ab","cde"] -> uvarint(2)||"ab" || uvarint(3)||"cde".
+        assert_eq!(
+            pack_tag_texts(&["ab".to_string(), "cde".to_string()]),
+            vec![0x02, 0x61, 0x62, 0x03, 0x63, 0x64, 0x65],
+            "on-disk attr-v2 layout must be length-prefixed UTF-8"
+        );
+    }
+
+    #[test]
+    fn text_truncated_length_prefix_errors() {
+        // 0x80 = continuation, buffer ends → varint truncation.
+        let err = unpack_tag_texts(&[0x80]).unwrap_err();
+        assert!(format!("{err:#}").contains("truncated"), "got: {err:#}");
+    }
+
+    #[test]
+    fn text_truncated_body_errors() {
+        // length prefix 5 but only 1 body byte present.
+        let err = unpack_tag_texts(&[0x05, 0x61]).unwrap_err();
+        assert!(format!("{err:#}").contains("truncated"), "got: {err:#}");
+    }
+
+    #[test]
+    fn text_invalid_utf8_errors() {
+        // length 1, body 0xFF is not valid UTF-8.
+        let err = unpack_tag_texts(&[0x01, 0xFF]).unwrap_err();
+        assert!(format!("{err:#}").contains("UTF-8"), "got: {err:#}");
+    }
+
+    #[test]
     fn tenth_byte_overflow_guard() {
         // [0xFF; 9, 0x01] encodes u64::MAX (bit 63 only in 10th byte) — must decode.
         let mut max_buf = vec![0xFFu8; 9];
@@ -1273,6 +1734,48 @@ mod store {
         // Both RW and RO reopen must validate the stamps and succeed.
         Sidecar::open(&path).unwrap();
         Sidecar::open_readonly(&path).unwrap();
+    }
+
+    #[test]
+    fn fresh_create_is_interned_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let s = Sidecar::create(&path).unwrap();
+        assert_eq!(s.format(), SidecarFormat::Interned);
+    }
+
+    #[test]
+    fn attr_v2_marker_resolves_to_attr_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        {
+            let s = Sidecar::create(&path).unwrap();
+            s.set_flag(SIDECAR_FORMAT_KEY, SIDECAR_FORMAT_ATTR_V2)
+                .unwrap();
+        }
+        let re = Sidecar::open(&path).unwrap();
+        assert_eq!(re.format(), SidecarFormat::AttrV2);
+        assert_eq!(
+            Sidecar::open_readonly(&path).unwrap().format(),
+            SidecarFormat::AttrV2
+        );
+    }
+
+    #[test]
+    fn unknown_format_marker_hard_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        {
+            let s = Sidecar::create(&path).unwrap();
+            s.set_flag(SIDECAR_FORMAT_KEY, "attr-v3").unwrap();
+        }
+        let err = Sidecar::open(&path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("attr-v3"), "names the bad value: {msg}");
+        assert!(
+            msg.contains("attr-v2"),
+            "names the understood format: {msg}"
+        );
     }
 
     /// Both writer open paths must set the #231 WAL-hygiene pragmas;
@@ -1459,15 +1962,42 @@ mod store {
         assert!(s.bucket(&lo, 8, usize::MAX).unwrap().0.is_empty());
     }
 
+    /// A dangling `bucket_map` tag id (no `defs_tags` row) must be silently
+    /// skipped in `bucket` — the resolvable tag is still returned, the dangling
+    /// one is omitted, and no error is propagated (#272).
     #[test]
-    fn bucket_defs_miss_is_hard_error() {
+    fn bucket_dangling_def_is_skipped() {
         let dir = tempfile::tempdir().unwrap();
         let s = Sidecar::create(dir.path().join("s.db")).unwrap();
-        // Write a bucket_map row whose id 42 has no defs_tags entry.
-        s.write_tag_set(&h(0x22), &[42]).unwrap();
+        // id 99 has a defs_tags row; id 42 does NOT.
+        let tx = s.conn().unchecked_transaction().unwrap();
+        s.insert_defs_tags(&[(99, "good:tag".to_string())]).unwrap();
+        tx.commit().unwrap();
+        s.write_tag_set(&h(0x22), &[42, 99]).unwrap();
         let lo = format!("22{}", "00".repeat(31));
-        let err = s.bucket(&lo, 8, usize::MAX).unwrap_err();
-        assert!(format!("{err:#}").contains("42"), "names the id: {err:#}");
+        // Must succeed and return only the resolvable tag.
+        let (hits, _spent) = s.bucket(&lo, 8, usize::MAX).unwrap();
+        let tags = hits.get(&hex_of(&h(0x22))).expect("hash must be present");
+        assert_eq!(tags, &["good:tag"], "dangling id 42 must be omitted");
+    }
+
+    /// A dangling `bucket_map` tag id must be silently skipped in
+    /// `audit_band_digest` — only the resolvable tag contributes to the
+    /// digest, and no error is propagated (#272).
+    #[test]
+    fn audit_band_digest_dangling_def_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Sidecar::create(dir.path().join("s.db")).unwrap();
+        // id 77 has a defs_tags row; id 55 does NOT.
+        let tx = s.conn().unchecked_transaction().unwrap();
+        s.insert_defs_tags(&[(77, "artist:eva".to_string())])
+            .unwrap();
+        tx.commit().unwrap();
+        s.write_tag_set(&h(0xAB), &[55, 77]).unwrap();
+        let lo = "00".repeat(32);
+        // Must not error; hash count must be 1.
+        let (count, _digest) = s.audit_band_digest(&lo, 0).unwrap();
+        assert_eq!(count, 1, "one hash present, dangling id must not abort");
     }
 
     #[test]
@@ -1932,9 +2462,21 @@ mod store {
 
     #[test]
     fn intern_tag_is_stable_across_calls_and_cache_clear() {
+        // intern_tag is an Interned-format (v1) function; test it on a plain
+        // Sidecar::create() + the unique index that enables ON CONFLICT(tag).
+        // open_or_create_attribution now yields attr-v2 without that index.
         let dir = tempfile::tempdir().unwrap();
-        let sc =
-            Sidecar::open_or_create_attribution(dir.path().join("a.db"), "fuzzysearch").unwrap();
+        let p = dir.path().join("a.db");
+        let setup_sc = |path: &std::path::Path| {
+            let sc = Sidecar::create(path).unwrap();
+            sc.conn()
+                .execute_batch(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_defs_tags_tag ON defs_tags(tag);",
+                )
+                .unwrap();
+            sc
+        };
+        let sc = setup_sc(&p);
         let mut cache = std::collections::HashMap::new();
         let a1 = sc.intern_tag(&mut cache, "artist:someone").unwrap();
         let a2 = sc.intern_tag(&mut cache, "artist:someone").unwrap(); // cache hit
@@ -1953,11 +2495,9 @@ mod store {
             .query_row("SELECT COUNT(*) FROM defs_tags", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 2);
-        // Restart stability: drop the sidecar, reopen via open_or_create_attribution
-        // on the same path, and re-intern the same tag — id must be unchanged.
+        // Restart stability: reopen (Sidecar::create is idempotent) and re-intern.
         drop(sc);
-        let sc2 =
-            Sidecar::open_or_create_attribution(dir.path().join("a.db"), "fuzzysearch").unwrap();
+        let sc2 = setup_sc(&p);
         let mut cache2 = std::collections::HashMap::new();
         let a4 = sc2.intern_tag(&mut cache2, "artist:someone").unwrap();
         assert_eq!(
@@ -2005,5 +2545,182 @@ mod store {
         sc.clear_ingest_checkpoint().unwrap();
         assert!(sc.read_ingest_checkpoint().unwrap().is_none());
         sc.clear_ingest_checkpoint().unwrap(); // idempotent
+    }
+
+    // ── attr-v2 ingest tests (#273, Task 5) ──────────────────────────────────
+
+    #[test]
+    fn open_or_create_attribution_rejects_v1_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        // Build a v1 attribution file: origin stamped, NO sidecar_format marker.
+        {
+            let s = Sidecar::create(&path).unwrap();
+            s.set_flag(SIDECAR_ORIGIN_KEY, "fuzzysearch").unwrap();
+            s.write_tag_set(&h(0x11), &[1]).unwrap();
+        }
+        let err = Sidecar::open_or_create_attribution(&path, "fuzzysearch").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("legacy.db"), "names the path: {msg}");
+        assert!(msg.contains("re-ingest"), "advises re-ingest: {msg}");
+    }
+
+    #[test]
+    fn open_or_create_attribution_fresh_is_v2_no_defs_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.db");
+        let s = Sidecar::open_or_create_attribution(&path, "fuzzysearch").unwrap();
+        assert_eq!(s.format(), SidecarFormat::AttrV2);
+        assert_eq!(
+            s.get_flag(SIDECAR_FORMAT_KEY).unwrap().as_deref(),
+            Some("attr-v2")
+        );
+        assert_eq!(s.tag_def_count().unwrap(), 0);
+        let has_idx: bool = s
+            .conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_defs_tags_tag')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!has_idx, "v2 files must not create idx_defs_tags_tag");
+    }
+
+    #[test]
+    fn merge_tag_texts_unions_and_reports_newly_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let s =
+            Sidecar::open_or_create_attribution(dir.path().join("m.db"), "fuzzysearch").unwrap();
+        let added = s
+            .merge_tag_texts(&h(0x11), &["artist:a".into(), "id:1".into()])
+            .unwrap();
+        assert_eq!(added, 2);
+        // Overlap collapses; only the genuinely new tag counts.
+        let added2 = s
+            .merge_tag_texts(&h(0x11), &["artist:a".into(), "posted:2020".into()])
+            .unwrap();
+        assert_eq!(added2, 1);
+        assert_eq!(s.read_tag_set_texts(&h(0x11)).unwrap().len(), 3);
+        // Idempotent re-merge: byte-identical blob, 0 newly added.
+        let before = s.read_tag_set_texts(&h(0x11)).unwrap();
+        let added3 = s
+            .merge_tag_texts(&h(0x11), &["artist:a".into(), "posted:2020".into()])
+            .unwrap();
+        assert_eq!(added3, 0);
+        assert_eq!(s.read_tag_set_texts(&h(0x11)).unwrap(), before);
+    }
+
+    // ── attr-v2 serve tests (#273) ────────────────────────────────────────────
+
+    /// Build a v2 attribution file directly: stamp the marker and insert raw
+    /// inline-text rows via pack_tag_texts, then reopen so the constructor
+    /// resolves the cached format. Depends only on Task 1/2 code — deliberately
+    /// NOT on `merge_tag_texts` / `open_or_create_attribution`'s v2 stamping
+    /// (Task 5), so the crate compiles and this fixture is green from Task 3 on.
+    fn v2_with(rows: &[([u8; 32], &[&str])]) -> (tempfile::TempDir, Sidecar) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2.db");
+        {
+            let s = Sidecar::create(&path).unwrap();
+            s.conn()
+                .execute(
+                    "INSERT OR REPLACE INTO sync_state (key, value) VALUES (?1, ?2)",
+                    rusqlite::params![SIDECAR_FORMAT_KEY, SIDECAR_FORMAT_ATTR_V2],
+                )
+                .unwrap();
+            for (hash, tags) in rows {
+                let owned: Vec<String> = tags.iter().map(|t| (*t).to_string()).collect();
+                s.conn()
+                    .execute(
+                        "INSERT OR REPLACE INTO bucket_map (hash, tag_ids) VALUES (?1, ?2)",
+                        rusqlite::params![hash.as_slice(), pack_tag_texts(&owned)],
+                    )
+                    .unwrap();
+            }
+        }
+        let s = Sidecar::open(&path).unwrap(); // resolves format = AttrV2 from the marker
+        (dir, s)
+    }
+
+    #[test]
+    fn v2_bucket_serves_inline_tags_sorted_deduped() {
+        let (_d, s) = v2_with(&[(h(0x55), &["furaffinity id:9", "artist:eva", "artist:eva"])]);
+        let lo = format!("55{}", "00".repeat(31));
+        let (map, _spent) = s.bucket(&lo, 8, usize::MAX).unwrap();
+        assert_eq!(
+            map.get(&hex_of(&h(0x55))).unwrap(),
+            &vec!["artist:eva".to_string(), "furaffinity id:9".to_string()],
+            "inline tags returned sorted + deduped"
+        );
+        // Prefix miss is empty, not an error.
+        let (empty, _) = s.bucket(&"aa".repeat(32), 8, usize::MAX).unwrap();
+        assert!(empty.is_empty());
+        // Exact 256-bit query resolves the one hash.
+        let (one, _) = s.bucket(&hex_of(&h(0x55)), 256, usize::MAX).unwrap();
+        assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn v2_bucket_budget_exact_boundary() {
+        let (_d, s) = v2_with(&[(h(0x44), &["maid"])]);
+        let lo = format!("44{}", "00".repeat(31));
+        let exact = approx_row_cost(64, "maid".len());
+        let (_, spent) = s.bucket(&lo, 8, exact).unwrap();
+        assert_eq!(spent, exact, "spent must equal budget exactly");
+        let err = s.bucket(&lo, 8, exact - 1).unwrap_err();
+        assert!(
+            err.downcast_ref::<BudgetExceeded>().is_some(),
+            "one under trips: {err:#}"
+        );
+    }
+
+    #[test]
+    fn v2_audit_digest_equals_v1_same_content() {
+        // v1: interned defs + ids.
+        let dir = tempfile::tempdir().unwrap();
+        let v1 = Sidecar::create(dir.path().join("v1.db")).unwrap();
+        let tx = v1.conn().unchecked_transaction().unwrap();
+        v1.insert_defs_tags(&[
+            (1, "artist:eva".to_string()),
+            (2, "furaffinity id:9".to_string()),
+        ])
+        .unwrap();
+        tx.commit().unwrap();
+        v1.write_tag_set(&h(0x55), &[1, 2]).unwrap();
+
+        // v2: same (hash, tag) content, inline.
+        let (_d2, v2) = v2_with(&[(h(0x55), &["artist:eva", "furaffinity id:9"])]);
+
+        let lo = "00".repeat(32);
+        assert_eq!(
+            v2.audit_band_digest(&lo, 0).unwrap(),
+            v1.audit_band_digest(&lo, 0).unwrap(),
+            "format-agnostic PairDigest: v2 == v1 for identical content"
+        );
+        // (tag_def_count == 0 for v2 is asserted in Task 4, where that branch lands.)
+
+        // A swapped tag changes the digest at constant pair count.
+        let (_d3, v2b) = v2_with(&[(h(0x55), &["artist:evX", "furaffinity id:9"])]);
+        let (c_a, d_a) = v2.audit_band_digest(&lo, 0).unwrap();
+        let (c_b, d_b) = v2b.audit_band_digest(&lo, 0).unwrap();
+        assert_eq!(c_a, c_b, "same pair count");
+        assert_ne!(d_a, d_b, "swapped tag must change the digest");
+    }
+
+    #[test]
+    fn v2_counts_have_zero_tag_defs_and_inline_mappings() {
+        let (_d, s) = v2_with(&[
+            (h(0x11), &["artist:a", "furaffinity id:1"]),
+            (h(0x22), &["artist:b", "artist:c", "weasyl id:2"]),
+        ]);
+        assert_eq!(s.tag_def_count().unwrap(), 0, "v2 has no defs_tags");
+        s.recompute_bridge_counts().unwrap();
+        let (hashes, tags, mappings) = s.cached_bridge_counts().unwrap().unwrap();
+        assert_eq!(hashes, 2);
+        assert_eq!(tags, 0, "v2 writes STAT_KEY_TAGS = 0 (Some, not None)");
+        assert_eq!(mappings, 5, "2 + 3 inline tags");
+        let approx = s.approx_mapping_count(50).unwrap();
+        assert_eq!(approx, 5, "small file fully sampled → exact");
     }
 }

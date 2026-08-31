@@ -169,6 +169,26 @@ const RULE34_POST: &str = r#"[{
   "score": 100
 }]"#;
 
+/// Post with a non-empty `source` URL.
+const RULE34_POST_WITH_SOURCE: &str = r#"[{
+  "id": 43,
+  "hash": "deadbeef00112233445566778899aabb",
+  "tags": "1girl solo",
+  "rating": "safe",
+  "score": 10,
+  "source": "https://twitter.com/example/status/12345"
+}]"#;
+
+/// Post with an empty `source` string — the most common case.
+const RULE34_POST_EMPTY_SOURCE: &str = r#"[{
+  "id": 44,
+  "hash": "deadbeef00112233445566778899aabb",
+  "tags": "1girl solo",
+  "rating": "safe",
+  "score": 10,
+  "source": ""
+}]"#;
+
 /// Empty result: no matching post.
 const RULE34_EMPTY: &str = r#"[]"#;
 
@@ -523,4 +543,134 @@ fn rule34_scheme_less_base_url_does_not_leak_encoded_api_key() {
         !msg.contains(encoded),
         "percent-encoded api_key must not appear in error message, got: {msg}"
     );
+}
+
+// ── M3: URL extraction tests ──────────────────────────────────────────────────
+
+/// M3: a post with a non-empty `source` URL emits it in `urls`.
+#[test]
+fn rule34_emits_url_from_source() {
+    if !python3_available() {
+        eprintln!("skip: python3 not available");
+        return;
+    }
+
+    let (port, _requests) = start_stub(200, RULE34_POST_WITH_SOURCE, 4);
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    let mut settings = HashMap::new();
+    settings.insert("base_url".into(), serde_json::json!(base_url));
+    settings.insert("api_key".into(), serde_json::json!(TEST_API_KEY));
+    settings.insert("user_id".into(), serde_json::json!(TEST_USER_ID));
+    settings.insert("rate_limit_per_min".into(), serde_json::json!(600));
+    settings.insert("timeout_s".into(), serde_json::json!(10));
+    settings.insert("retry_sleep_s".into(), serde_json::json!(0));
+
+    let host = make_rule34_host(settings);
+
+    let val = host
+        .call(
+            "tags_for",
+            serde_json::json!({
+                "file": {"blake3": "aa", "md5": TEST_MD5},
+                "runtime": {}
+            }),
+        )
+        .expect("tags_for failed");
+
+    let urls = val["urls"].as_array().expect("urls must be an array");
+    assert_eq!(urls.len(), 1, "expected 1 url, got: {urls:?}");
+
+    let url_str = urls[0].as_str().expect("url must be a bare string");
+    assert_eq!(
+        url_str, "https://twitter.com/example/status/12345",
+        "url must match the source field"
+    );
+}
+
+/// M3: a post with an empty `source` field must emit no `urls` key.
+#[test]
+fn rule34_empty_source_emits_no_urls() {
+    if !python3_available() {
+        eprintln!("skip: python3 not available");
+        return;
+    }
+
+    let (port, _requests) = start_stub(200, RULE34_POST_EMPTY_SOURCE, 4);
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    let mut settings = HashMap::new();
+    settings.insert("base_url".into(), serde_json::json!(base_url));
+    settings.insert("api_key".into(), serde_json::json!(TEST_API_KEY));
+    settings.insert("user_id".into(), serde_json::json!(TEST_USER_ID));
+    settings.insert("rate_limit_per_min".into(), serde_json::json!(600));
+    settings.insert("timeout_s".into(), serde_json::json!(10));
+    settings.insert("retry_sleep_s".into(), serde_json::json!(0));
+
+    let host = make_rule34_host(settings);
+
+    let val = host
+        .call(
+            "tags_for",
+            serde_json::json!({
+                "file": {"blake3": "bb", "md5": TEST_MD5},
+                "runtime": {}
+            }),
+        )
+        .expect("tags_for failed");
+
+    // Empty source must produce no urls key (or an empty array).
+    let urls = &val["urls"];
+    let is_absent_or_empty = urls.is_null() || urls.as_array().is_some_and(|a| a.is_empty());
+    assert!(
+        is_absent_or_empty,
+        "empty source must yield no urls, got: {urls:?}"
+    );
+}
+
+/// M3: the plugin never emits its own request URL (which carries the api_key).
+/// Structural: the source URL from the API response (not the request URL) is what's emitted.
+#[test]
+fn rule34_url_is_source_not_request_url() {
+    if !python3_available() {
+        eprintln!("skip: python3 not available");
+        return;
+    }
+
+    let (port, _requests) = start_stub(200, RULE34_POST_WITH_SOURCE, 4);
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    let mut settings = HashMap::new();
+    settings.insert("base_url".into(), serde_json::json!(base_url));
+    settings.insert("api_key".into(), serde_json::json!(TEST_API_KEY));
+    settings.insert("user_id".into(), serde_json::json!(TEST_USER_ID));
+    settings.insert("rate_limit_per_min".into(), serde_json::json!(600));
+    settings.insert("timeout_s".into(), serde_json::json!(10));
+    settings.insert("retry_sleep_s".into(), serde_json::json!(0));
+
+    let host = make_rule34_host(settings);
+
+    let val = host
+        .call(
+            "tags_for",
+            serde_json::json!({
+                "file": {"blake3": "cc", "md5": TEST_MD5},
+                "runtime": {}
+            }),
+        )
+        .expect("tags_for failed");
+
+    let urls = val["urls"].as_array().expect("urls array");
+    for u in urls {
+        let url_str = u.as_str().unwrap_or("");
+        // The emitted URL must NOT be the stub's base URL (the request URL).
+        assert!(
+            !url_str.contains(&format!("127.0.0.1:{port}")),
+            "plugin must not emit its own request URL, got: {url_str}"
+        );
+        assert!(
+            !url_str.contains(TEST_API_KEY),
+            "emitted URL must not contain api_key, got: {url_str}"
+        );
+    }
 }

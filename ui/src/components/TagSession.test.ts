@@ -313,7 +313,7 @@ describe('TagSession apply confirmation (review B3)', () => {
     const undoBtn = screen.getByRole('button', { name: 'Undo' });
     await fireEvent.click(undoBtn);
 
-    expect(unapplyFn).toHaveBeenCalledWith('hydrus', [{ hash: file.hash, tags: ['cat'] }], null);
+    expect(unapplyFn).toHaveBeenCalledWith('hydrus', [expect.objectContaining({ hash: file.hash, tags: ['cat'] })], null, [], []);
     expect(screen.queryByText(/Applied 1 tags across 1 file/)).toBeNull();
     expect(onclose).not.toHaveBeenCalled();
   });

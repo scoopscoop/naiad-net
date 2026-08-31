@@ -634,6 +634,43 @@ pub fn seed(
 mod tests {
     use super::*;
 
+    // --- AC: #265 attribution-sidecar guard ---
+
+    /// `guard_not_attribution` hard-errors when the `bridge seed` path opens an
+    /// attribution sidecar as state_db. The error must name the path, the origin,
+    /// and mention extra_sidecars.
+    #[test]
+    fn seed_guard_refuses_attribution_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let sc_path = dir.path().join("attr.db");
+        // Create an attribution sidecar (as ingest-fuzzysearch would).
+        Sidecar::open_or_create_attribution(&sc_path, "fuzzysearch").unwrap();
+        // Re-open it (as `bridge seed` does via Sidecar::create, which is
+        // idempotent on an existing sidecar).
+        let sc = Sidecar::create(&sc_path).unwrap();
+        let err = sc.guard_not_attribution(&sc_path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("extra_sidecars"),
+            "error must mention extra_sidecars: {msg}"
+        );
+        assert!(
+            msg.contains("fuzzysearch"),
+            "error must name the origin: {msg}"
+        );
+        assert!(msg.contains("attr.db"), "error must name the path: {msg}");
+    }
+
+    /// A plain PTR sidecar (no sidecar_origin stamp) passes the guard.
+    #[test]
+    fn seed_guard_allows_ptr_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let sc_path = dir.path().join("ptr.db");
+        let sc = Sidecar::create(&sc_path).unwrap();
+        sc.guard_not_attribution(&sc_path)
+            .expect("PTR sidecar must pass the attribution guard");
+    }
+
     #[test]
     fn seed_builds_bucket_map_defs_and_watermark() {
         let dir = tempfile::tempdir().unwrap();

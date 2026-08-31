@@ -39,7 +39,7 @@ describe('PullFailureModal', () => {
     expect(dialog).toHaveTextContent('alpha, beta');
   });
 
-  it('kind fatal: body says the pull did not complete; no repo name required', async () => {
+  it('kind fatal: body says the connection was lost; no repo name required', async () => {
     render(PullFailureModal, {
       kind: 'fatal',
       message: 'stream error',
@@ -47,7 +47,9 @@ describe('PullFailureModal', () => {
     });
     await tick();
     const dialog = screen.getByRole('alertdialog');
-    expect(dialog).toHaveTextContent('The pull did not complete');
+    // §7.3 (#274): reworded from "No tags were applied" to avoid over-claiming
+    // when the daemon may still be applying a checkpoint.
+    expect(dialog).toHaveTextContent('The connection was lost before the pull finished');
   });
 
   it('Dismiss button has focus after mount', async () => {
@@ -224,5 +226,83 @@ describe('PullFailureModal', () => {
 
     // Should not throw; detached element guard prevents focusing a removed node.
     expect(() => unmount()).not.toThrow();
+  });
+
+  // §9.5 test 16 — modal partial-outcome copy matrix (§7.3, #270/#274).
+  describe('partial-outcome copy matrix', () => {
+    const partial = {
+      appliedFiles: 5,
+      appliedMappings: 42,
+      windowsDone: 7,
+      windowsTotal: 20,
+      resumable: true,
+    };
+
+    it('repo / no partial: shows "still configured" copy', async () => {
+      render(PullFailureModal, {
+        kind: 'repo',
+        repos: ['ptr'],
+        message: 'err',
+        ondismiss: vi.fn(),
+      });
+      await tick();
+      const dialog = screen.getByRole('alertdialog');
+      expect(dialog).toHaveTextContent('still configured');
+      expect(dialog).not.toHaveTextContent('mappings');
+    });
+
+    it('repo / partial: shows applied counts and window progress', async () => {
+      render(PullFailureModal, {
+        kind: 'repo',
+        repos: ['ptr'],
+        message: 'err',
+        ondismiss: vi.fn(),
+        partial,
+      });
+      await tick();
+      const dialog = screen.getByRole('alertdialog');
+      expect(dialog).toHaveTextContent('ptr');
+      expect(dialog).toHaveTextContent('42');       // appliedMappings
+      expect(dialog).toHaveTextContent('5');        // appliedFiles
+      expect(dialog).toHaveTextContent('7/20');     // windowsDone/windowsTotal
+      expect(dialog).toHaveTextContent('Retry to resume from where it stopped');
+    });
+
+    it('fatal / no partial: says "connection was lost before the pull finished"', async () => {
+      render(PullFailureModal, {
+        kind: 'fatal',
+        message: 'stream error',
+        ondismiss: vi.fn(),
+      });
+      await tick();
+      const dialog = screen.getByRole('alertdialog');
+      expect(dialog).toHaveTextContent('The connection was lost before the pull finished');
+    });
+
+    it('fatal / partial: says "connection was lost after applying N mappings"', async () => {
+      render(PullFailureModal, {
+        kind: 'fatal',
+        message: 'stream error',
+        ondismiss: vi.fn(),
+        partial: { ...partial, resumable: false },
+      });
+      await tick();
+      const dialog = screen.getByRole('alertdialog');
+      expect(dialog).toHaveTextContent('The connection was lost after applying');
+      expect(dialog).toHaveTextContent('42');   // appliedMappings
+      expect(dialog).toHaveTextContent('5');    // appliedFiles
+    });
+
+    it('raw daemon error still shows verbatim in all cases', async () => {
+      render(PullFailureModal, {
+        kind: 'repo',
+        repos: ['ptr'],
+        message: 'connection refused: 192.168.1.1',
+        ondismiss: vi.fn(),
+        partial,
+      });
+      await tick();
+      expect(screen.getByText(/connection refused: 192\.168\.1\.1/)).toBeInTheDocument();
+    });
   });
 });

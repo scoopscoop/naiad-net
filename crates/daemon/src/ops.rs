@@ -9,15 +9,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
+use naiad_api::{PullKeyFingerprint, PullResumeLeg, PullResumeToken};
 use naiad_core::{FileMetadata, FileRecord, Hash, Tag};
 use naiad_db::{
-    BlockKind, BlockRule, Db, DeltaEdgeInput, EdgeKind, Expansion, FileListing, MergeStats,
-    ReadScope, RelationEdgeRow, RelationMergeStats, ServiceRelationStatus, SharedService,
+    BlockKind, BlockRule, Db, DeltaEdgeInput, EdgeKind, Expansion, FileListing, MergeProgress,
+    MergeStats, MergeSub, ReadScope, RelationEdgeRow, RelationMergeStats, ServiceRelationStatus,
+    SharedService,
 };
 use naiad_indexer::{ScanError, extract_metadata, fingerprint, hash_file, walk};
 use naiad_netproto::{
-    Account, AuthoredEdge, Caps, DeltaEdge, DeltaMapping, EdgeStatus, HashDomain, MappingStatus,
-    Op, PullMode, RelKind, RepoClient, Report, bucket_key, bucket_upper,
+    Account, ApplySub, AuthoredEdge, Caps, DeltaEdge, DeltaMapping, EdgeStatus, HashDomain,
+    MappingStatus, Op, PullMode, RelKind, RepoClient, Report, bucket_key, bucket_upper,
     effective_prefix_bits_floored,
 };
 use rayon::iter::{ParallelBridge, ParallelIterator};
@@ -1084,6 +1086,63 @@ pub fn list_rejections_op(db: &Db, file: Option<&str>) -> Result<Vec<naiad_db::R
     Ok(db.list_rejections(file_id)?)
 }
 
+/// List all known URLs for a file, by its blake3 hex hash.
+///
+/// # Errors
+/// Returns an error if the file cannot be resolved or the query fails.
+pub fn list_file_urls_op(db: &Db, reference: &str) -> Result<Vec<(String, Option<String>)>> {
+    let file_id = resolve_file(db, reference)?;
+    Ok(db.list_file_urls(file_id)?)
+}
+
+/// List all notes for a file, by its blake3 hex hash.
+///
+/// Returns `(key, body, origin)` tuples.
+///
+/// # Errors
+/// Returns an error if the file cannot be resolved or the query fails.
+pub fn list_file_notes_op(
+    db: &Db,
+    reference: &str,
+) -> Result<Vec<(String, String, Option<String>)>> {
+    let file_id = resolve_file(db, reference)?;
+    Ok(db.list_file_notes(file_id)?)
+}
+
+/// Upsert a manual (user-authored) note for a file.
+///
+/// Passes `origin_id = None` — manual notes are never stamped with a plugin origin.
+///
+/// # Errors
+/// Returns an error if the file cannot be resolved, the key is invalid, or the
+/// database write fails.
+pub fn upsert_file_note_op(db: &Db, reference: &str, key: &str, body: &str) -> Result<()> {
+    let key = key.trim();
+    anyhow::ensure!(!key.is_empty(), "note key must not be empty");
+    anyhow::ensure!(
+        key.len() <= 128,
+        "note key must be ≤128 bytes, got {}",
+        key.len()
+    );
+    let file_id = resolve_file(db, reference)?;
+    db.upsert_file_note(file_id, key, body, None)?;
+    tracing::info!(target: "db", file = %reference, %key, "manual note upserted");
+    Ok(())
+}
+
+/// Delete a manual note for a file by key. Returns true if a row was deleted.
+///
+/// # Errors
+/// Returns an error if the file cannot be resolved or the database operation fails.
+pub fn delete_file_note_op(db: &Db, reference: &str, key: &str) -> Result<bool> {
+    let file_id = resolve_file(db, reference)?;
+    let deleted = db.delete_file_note(file_id, key)?;
+    if deleted {
+        tracing::info!(target: "db", file = %reference, %key, "manual note deleted");
+    }
+    Ok(deleted)
+}
+
 /// Parse `tokens` into a query (via [`naiad_core::parse_query`]) and run it,
 /// returning matching files.
 ///
@@ -1652,6 +1711,225 @@ pub struct FilePullOutcome {
     /// NULL case is repairable by a library backfill; the others are not.
     /// Always empty for a repo that serves no SHA-256 domain.
     pub missing_sha256: Vec<Hash>,
+    /// Present when the pull failed after applying a partial result (#270 §5.7).
+    /// `None` on full success. The daemon returns `Ok(FilePullOutcome)` even on a
+    /// partial failure — `Err` is reserved for genuine cannot-proceed conditions
+    /// (unknown repo, handshake failure).
+    pub failure: Option<PullFailure>,
+}
+
+/// Partial-failure payload for [`FilePullOutcome`] (#270 §5.7). Present when a
+/// per-file pull gave up mid-fetch but still applied some data and produced a
+/// resume token. The handler records it as a non-fatal `PullRepoOutcome` with
+/// `error: Some(message)` so the UI can surface the partial outcome and offer
+/// resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullFailure {
+    /// Human-readable error (the daemon `{e:#}` string).
+    pub message: String,
+    /// Bucket windows successfully fetched before give-up (summed across legs).
+    pub windows_done: usize,
+    /// Total bucket windows attempted (summed across legs; 0 if unknown).
+    pub windows_total: usize,
+    /// Resume token for the next attempt (#270 §5.6). The handler forwards this
+    /// to `PullRepoOutcome.resume` so the UI can re-post it on retry.
+    pub resume: PullResumeToken,
+}
+
+/// Stable FNV-1a 64-bit fingerprint of a sorted, deduped bucket-key list (#270 §5.6).
+///
+/// Used to validate resume tokens: if the owned-hash set changes between a
+/// failure and a retry, `buckets_done` would map to different bucket keys and
+/// the covered-subset apply would touch the wrong files. The fingerprint makes
+/// that stale-token case detectable and rejectable.
+///
+/// The digest is masked to **53 bits** before being stored in
+/// [`PullKeyFingerprint`]. IEEE-754 double precision (used by JSON numbers in
+/// JavaScript) can represent integers exactly only up to 2^53. Without the
+/// mask, digests above 2^53 would be rounded when the UI round-trips the token
+/// as a JSON number, making every such token look stale on retry.
+fn fnv1a64_keys(keys: &[String]) -> PullKeyFingerprint {
+    const FNV_OFFSET: u64 = 0xcbf29ce495468b47;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    // Concatenate all key strings in order; the sort+dedup is the caller's responsibility.
+    let mut h = FNV_OFFSET;
+    for key in keys {
+        for &b in key.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+    }
+    // Mask to 53 bits so the digest round-trips through JSON (IEEE-754 double) exactly.
+    let digest = h & ((1u64 << 53) - 1);
+    PullKeyFingerprint {
+        count: keys.len(),
+        digest,
+    }
+}
+
+/// Per-leg result of a resumable fetch (#270 §5.4). Returned by
+/// [`fetch_scoped_resumable`] for each hash-domain leg in a per-file pull.
+struct LegFetch {
+    /// Translated entries from the completed buckets (already coalesced by hash).
+    entries: TaggedEntries,
+    /// Number of sorted bucket-keys fully fetched after this attempt.
+    /// Equal to `total` on full success. `resume_from` when nothing was fetched
+    /// this attempt (fatal at the first window).
+    buckets_done: usize,
+    /// Total bucket-key count for this leg. `0` for WholeRepo (no keys list).
+    total: usize,
+    /// Sorted+deduped bucket keys used for this leg (empty for WholeRepo mode).
+    /// Entries cover `keys[resume_from..buckets_done]`; used to derive the
+    /// covered-hash subset for a partial apply (§5.3).
+    keys: Vec<String>,
+    /// Effective prefix_bits used to derive `keys` (0 for WholeRepo).
+    /// Stored so that covered-subset helpers can call `bucket_key(h, prefix_bits)`
+    /// correctly — they cannot infer it from key length because `bucket_key` always
+    /// returns a 64-char hex string regardless of prefix width.
+    prefix_bits: u32,
+    /// First bucket index in `keys` that was fetched this leg (the resume
+    /// cursor from the previous attempt). Entries cover only
+    /// `[resume_from, buckets_done)` — buckets `[0, resume_from)` were already
+    /// applied by a prior pull attempt and must NOT be re-merged (§5.3).
+    resume_from: usize,
+    /// Give-up error, `None` on full success.
+    error: Option<anyhow::Error>,
+}
+
+/// Resumable variant of [`fetch_scoped_snapshot`] (#270 §5.4).
+///
+/// Like `fetch_scoped_snapshot` but uses `fetch_buckets_resumable` so that a
+/// terminal failure still returns the buckets it managed to complete, plus a
+/// cursor (`buckets_done`) so the caller can apply the partial and build a
+/// resume token. Does NOT propagate errors — callers inspect `LegFetch.error`.
+///
+/// `resume_from`: index into the sorted key list to start at (0 = fresh pull).
+/// `keys_from`: the hashes to derive bucket keys from (blake3 hashes for the
+/// blake3 leg; sha256 hashes cast to [`Hash`] for the sha256 leg).
+#[allow(clippy::too_many_arguments)]
+fn fetch_scoped_resumable(
+    client: &RepoClient,
+    caps: &Caps,
+    url: &str,
+    domain: HashDomain,
+    keys_from: &[Hash],
+    max_query_bits: u32,
+    observer: &dyn naiad_netproto::PullObserver,
+    resume_from: usize,
+) -> LegFetch {
+    let wire = caps.wire_domain(domain);
+    match caps.mode {
+        PullMode::WholeRepo => {
+            match client
+                .fetch_snapshot_in(wire, observer)
+                .with_context(|| format!("pulling from {url}"))
+            {
+                Ok(snapshot) => LegFetch {
+                    entries: mapping_snapshot_entries(snapshot),
+                    buckets_done: 1,
+                    total: 1,
+                    keys: vec![],
+                    prefix_bits: 0,
+                    resume_from: 0,
+                    error: None,
+                },
+                Err(e) => LegFetch {
+                    entries: vec![],
+                    buckets_done: 0,
+                    total: 1,
+                    keys: vec![],
+                    prefix_bits: 0,
+                    resume_from: 0,
+                    error: Some(e),
+                },
+            }
+        }
+        PullMode::Bucketed {
+            prefix_bits: advertised,
+        } => {
+            let floor = caps.min_query_bits.filter(|_| domain == HashDomain::Sha256);
+            let prefix_bits = effective_prefix_bits_floored(advertised, max_query_bits, floor);
+            if prefix_bits != advertised {
+                tracing::debug!(
+                    target: "sync",
+                    domain = domain.as_str(),
+                    advertised,
+                    negotiated = prefix_bits,
+                    "scoped pull: clamped to negotiated width"
+                );
+            }
+            let mut keys: Vec<String> = keys_from
+                .iter()
+                .map(|h| bucket_key(h, prefix_bits))
+                .collect();
+            keys.sort();
+            keys.dedup();
+
+            // If resume_from >= keys.len(), every bucket in this leg was already
+            // applied by a prior attempt — skip the network fetch entirely.
+            // (fetch_buckets_resumable_inner's outer `loop` always runs at least
+            // once even when start == total, which would panic on the slice access.)
+            if resume_from >= keys.len() {
+                tracing::debug!(
+                    target: "sync",
+                    domain = domain.as_str(),
+                    buckets = keys.len(),
+                    "scoped pull: leg fully done (resume_from >= total), skipping fetch"
+                );
+                let n = keys.len();
+                return LegFetch {
+                    entries: vec![],
+                    buckets_done: n,
+                    total: n,
+                    keys,
+                    prefix_bits,
+                    resume_from: n,
+                    error: None,
+                };
+            }
+
+            let hint = seed_ms_per_bucket(caps, domain, advertised, prefix_bits);
+            tracing::debug!(
+                target: "sync",
+                domain = domain.as_str(),
+                advertised,
+                requested_bits = prefix_bits,
+                hint_bits = ?caps.serve_hint.get(domain.as_str()).and_then(|h| h.hint_bits),
+                seed_ms = ?hint,
+                "first-window seed"
+            );
+            let r = client.fetch_buckets_resumable(
+                prefix_bits,
+                &keys,
+                wire,
+                hint,
+                observer,
+                caps.streaming,
+                resume_from,
+            );
+            let error = r.error.map(|e| {
+                // Mirror fetch_scoped_snapshot's with_clamp_hint context for snapshot repos.
+                if prefix_bits < advertised && caps.snapshot_inferred() {
+                    e.context(format!(
+                        "pull was clamped to {prefix_bits}-bit buckets (repo supports \
+                         {advertised}); snapshot repos scan slowly at coarse widths — \
+                         consider `max_query_bits = {advertised}` for this repo in [[repos]]"
+                    ))
+                } else {
+                    e
+                }
+            });
+            LegFetch {
+                entries: mapping_snapshot_entries(r.snapshot),
+                buckets_done: r.buckets_done,
+                total: r.total_buckets,
+                keys,
+                prefix_bits,
+                resume_from,
+                error,
+            }
+        }
+    }
 }
 
 /// Fetch one scoped (non-incremental) snapshot for `domain` from `client`.
@@ -1956,6 +2234,29 @@ pub fn repo_session_tags_for(
 /// # Errors
 /// Returns an error if the repo is unknown/detached, the handshake or fetch
 /// fails, or a database operation fails.
+/// Pull tags for specific owned `hashes` from one subscribed repo — the
+/// per-file counterpart of [`pull_repo`]. Bucketed mode masks the requested
+/// hashes to the same privacy-clamped prefix a full pull would use, so a
+/// per-file pull never reveals finer precision than `max_query_bits`.
+/// WholeRepo mode fetches the snapshot and filters. The merge is scoped
+/// (authoritative only for `hashes`) and deliberately does NOT touch the
+/// incremental cursor / pull-state: a one-file pull must never masquerade as
+/// a full sync.
+///
+/// Every domain the repo advertises is queried, and all domains' entries feed
+/// **one** scoped merge — `merge_pulled_mappings_for_files` is authoritative
+/// for the requested files, so two sequential merges would have the second
+/// wipe the first (#143, and the same rule as the dual-domain full pull).
+///
+/// On a partial failure (`resume` token provided), this validates the
+/// fingerprint of the current key set at `token.prefix_bits`. A mismatch
+/// (stale token: the owned-hash set changed) falls back silently to a full
+/// pull from bucket 0.
+///
+/// # Errors
+/// Returns an error if the repo is unknown/detached, the handshake or fetch
+/// fails, or a database operation fails. Partial per-leg failures are returned
+/// inside `FilePullOutcome.failure` — they do not propagate as `Err`.
 pub fn pull_repo_for_hashes(
     db: &Mutex<Db>,
     caps_cache: &CapsCache,
@@ -1963,6 +2264,7 @@ pub fn pull_repo_for_hashes(
     max_query_bits: u32,
     hashes: &[Hash],
     observer: &dyn naiad_netproto::PullObserver,
+    resume: Option<&PullResumeToken>,
 ) -> Result<FilePullOutcome> {
     // Brief lock: resolve the subscribed repo.
     let svc = {
@@ -2007,67 +2309,621 @@ pub fn pull_repo_for_hashes(
         }
     }
 
-    let (blake3_entries, sha256_entries, missing_sha256) = fetch_repo_entries_for_hashes(
-        db,
-        &client,
-        &caps,
-        name,
-        &svc.url,
-        max_query_bits,
-        hashes,
-        observer,
-    )?;
+    // ── Resume token validation (§5.6) ─────────────────────────────────────
+    // Determine per-leg resume-from values using per-leg fingerprints (#270):
+    //   • Blake3 leg fingerprint: validated here against the recomputed blake3
+    //     key list. Any mismatch → whole token stale → (0, 0).
+    //   • SHA-256 leg fingerprint: validated lazily below, after sha_keys is
+    //     built (requires a DB lookup). A mismatch resets sha256_resume_from to 0.
+    //   • A leg with buckets_done == total is fully done; resume_from is set to
+    //     total so fetch_buckets_resumable_inner exits immediately (§5.6 G4).
+    // For WholeRepo mode or a missing token, resume_from is always 0.
+    let mut sha256_resume_from: usize = 0;
+    let blake3_resume_from = if let (Some(token), PullMode::Bucketed { .. }) = (resume, &caps.mode)
+    {
+        // Recompute blake3 keys at the token's prefix_bits.
+        let b3_bits = effective_prefix_bits_floored(token.prefix_bits, max_query_bits, None);
+        let mut b3_keys: Vec<String> = hashes.iter().map(|h| bucket_key(h, b3_bits)).collect();
+        b3_keys.sort();
+        b3_keys.dedup();
+        // Validate per-leg: find the blake3 leg and compare its fingerprint.
+        if let Some(b3_leg) = token.legs.iter().find(|l| l.domain == "blake3") {
+            let got = fnv1a64_keys(&b3_keys);
+            if got == b3_leg.fingerprint {
+                // Blake3 fingerprint valid; tentatively accept sha256 cursor too
+                // (sha256 fingerprint is re-validated below after sha_keys builds).
+                let s2_leg = token.legs.iter().find(|l| l.domain == "sha256");
+                sha256_resume_from = s2_leg.map(|l| l.buckets_done).unwrap_or(0);
+                let b3_from = if b3_leg.total > 0 && b3_leg.buckets_done >= b3_leg.total {
+                    // Blake3 fully done — skip the fetch entirely this attempt.
+                    b3_leg.total
+                } else {
+                    b3_leg.buckets_done
+                };
+                tracing::info!(
+                    target: "sync",
+                    repo = %name,
+                    blake3_from = b3_from,
+                    sha256_from = sha256_resume_from,
+                    total = b3_keys.len(),
+                    "resuming per-file pull from checkpoint"
+                );
+                b3_from
+            } else {
+                tracing::debug!(
+                    target: "sync",
+                    repo = %name,
+                    expected = ?b3_leg.fingerprint,
+                    got = ?got,
+                    "resume token stale (blake3 fingerprint mismatch); pulling from zero"
+                );
+                0
+            }
+        } else {
+            // No blake3 leg in token: either the blake3 leg was not present in the
+            // original pull (SHA-256-only repo) or an old token format.
+            // Accept the sha256 cursor tentatively; sha256 fingerprint checked below.
+            let s2_leg = token.legs.iter().find(|l| l.domain == "sha256");
+            sha256_resume_from = s2_leg.map(|l| l.buckets_done).unwrap_or(0);
+            0
+        }
+    } else {
+        0
+    };
 
-    // Brief lock: scoped, idempotent, domain-scoped merges — authoritative only
-    // for `hashes` within each domain, never touching pull-state / incremental
-    // cursor. Running one per domain is safe because each is confined to its own
-    // provenance bit; before #151 both had to be coalesced into a single call.
+    // ── BLAKE3 leg fetch ────────────────────────────────────────────────────
+    let blake3_leg: Option<LegFetch> = if caps.serves(HashDomain::Blake3) {
+        observer.set_domain(Some("blake3"));
+        let leg = fetch_scoped_resumable(
+            &client,
+            &caps,
+            &svc.url,
+            HashDomain::Blake3,
+            hashes,
+            max_query_bits,
+            observer,
+            blake3_resume_from,
+        );
+        Some(leg)
+    } else {
+        None
+    };
+
+    // Stop if blake3 failed — sha256 would use the same buckets and fail for
+    // the same reason. (§5.3 leg matrix: blake3 partial → sha256 not started.)
+    let blake3_failed = blake3_leg
+        .as_ref()
+        .map(|l| l.error.is_some())
+        .unwrap_or(false);
+
+    // ── SHA-256 leg: interop lookup + fetch ─────────────────────────────────
+    // Build sha_to_blake3 and sha_keys regardless of blake3 failure so we can
+    // still return meaningful missing_sha256 data, but skip the actual fetch.
+    let mut sha_to_blake3: HashMap<String, Hash> = HashMap::new();
+    let mut sha_keys: Vec<Hash> = Vec::new();
+    let mut missing_sha256: Vec<Hash> = Vec::new();
+    let sha256_leg: Option<LegFetch>;
+
+    if caps.serves(HashDomain::Sha256) {
+        let mut unparseable_n: u64 = 0;
+        let mut unparseable_samples: Vec<String> = Vec::new();
+        {
+            let db_guard = db.lock_recover();
+            for h in hashes {
+                match db_guard.sha256_of(h)? {
+                    Some(sha_hex) => {
+                        let sha_hex = sha_hex.to_lowercase();
+                        match sha_hex.parse::<Hash>() {
+                            Ok(sha_as_hash) => {
+                                sha_keys.push(sha_as_hash);
+                                sha_to_blake3.insert(sha_hex, *h);
+                            }
+                            Err(_) => {
+                                unparseable_n += 1;
+                                if unparseable_samples.len() < 3 {
+                                    unparseable_samples.push(truncate_for_log(&sha_hex));
+                                }
+                                missing_sha256.push(*h);
+                            }
+                        }
+                    }
+                    None => missing_sha256.push(*h),
+                }
+            }
+        }
+        if unparseable_n > 0 {
+            tracing::warn!(
+                target: "sync",
+                repo = %name,
+                files = unparseable_n,
+                sample = %unparseable_samples.join(", "),
+                "per-file pull: files have an unparseable sha256 stored in the DB \
+                 (data integrity issue); skipping their sha256-domain query"
+            );
+        }
+        if !missing_sha256.is_empty() {
+            tracing::warn!(
+                target: "sync",
+                repo = %name,
+                files = missing_sha256.len(),
+                "per-file pull: some files could not be resolved to a SHA-256 (NULL, \
+                 unparseable stored value, or not in the library); no sha256-domain query \
+                 was issued for them — the NULL case is repairable by a library backfill, \
+                 others are not"
+            );
+        }
+
+        // Validate sha256 leg fingerprint now that sha_keys is available.
+        // A sha256 backfill between failure and retry could reorder the sha256
+        // key list while the blake3 fingerprint still matched — validate the
+        // sha256 key list independently (#270 §5.6). A mismatch resets only
+        // sha256_resume_from to 0 (per-leg stale, not whole-token stale).
+        if sha256_resume_from > 0 {
+            if let Some(token) = resume {
+                if let Some(s2_leg) = token.legs.iter().find(|l| l.domain == "sha256") {
+                    let s2_bits = effective_prefix_bits_floored(
+                        token.prefix_bits,
+                        max_query_bits,
+                        caps.min_query_bits,
+                    );
+                    let mut s2_key_strs: Vec<String> =
+                        sha_keys.iter().map(|h| bucket_key(h, s2_bits)).collect();
+                    s2_key_strs.sort();
+                    s2_key_strs.dedup();
+                    let got_s2 = fnv1a64_keys(&s2_key_strs);
+                    if got_s2 != s2_leg.fingerprint {
+                        tracing::debug!(
+                            target: "sync",
+                            repo = %name,
+                            expected = ?s2_leg.fingerprint,
+                            got = ?got_s2,
+                            "sha256 leg fingerprint mismatch; resuming sha256 from zero"
+                        );
+                        sha256_resume_from = 0;
+                    } else if s2_leg.total > 0 && s2_leg.buckets_done >= s2_leg.total {
+                        // SHA-256 leg fully done — skip the fetch entirely.
+                        sha256_resume_from = s2_leg.total;
+                    }
+                }
+            }
+        }
+
+        if blake3_failed || sha_keys.is_empty() {
+            // Blake3 failed → skip sha256 per §5.3 leg matrix.
+            // Or nothing to query.
+            sha256_leg = None;
+        } else {
+            observer.set_domain(Some("sha256"));
+            let raw_leg = fetch_scoped_resumable(
+                &client,
+                &caps,
+                &svc.url,
+                HashDomain::Sha256,
+                &sha_keys,
+                max_query_bits,
+                observer,
+                sha256_resume_from,
+            );
+            // Translate sha256-keyed rows back to BLAKE3 identities.
+            let translated_entries = translate_sha256_entries(raw_leg.entries, &sha_to_blake3);
+            // Coalesce entries by hash (bucket responses are not deduplicated — #143).
+            let mut by_hash: HashMap<Hash, Vec<(Tag, Option<String>)>> =
+                HashMap::with_capacity(translated_entries.len());
+            for (hash, tags) in translated_entries {
+                by_hash.entry(hash).or_default().extend(tags);
+            }
+            sha256_leg = Some(LegFetch {
+                entries: by_hash.into_iter().collect(),
+                buckets_done: raw_leg.buckets_done,
+                total: raw_leg.total,
+                keys: raw_leg.keys,
+                prefix_bits: raw_leg.prefix_bits,
+                resume_from: raw_leg.resume_from,
+                error: raw_leg.error,
+            });
+        }
+    } else {
+        sha256_leg = None;
+    }
+
+    // Coalesce blake3 entries by hash (same dedup as sha256 above).
+    let blake3_entries: TaggedEntries = if let Some(ref leg) = blake3_leg {
+        let mut by_hash: HashMap<Hash, Vec<(Tag, Option<String>)>> =
+            HashMap::with_capacity(leg.entries.len());
+        for (hash, tags) in leg.entries.iter() {
+            by_hash.entry(*hash).or_default().extend(tags.clone());
+        }
+        by_hash.into_iter().collect()
+    } else {
+        vec![]
+    };
+    let sha256_entries: TaggedEntries = if let Some(ref leg) = sha256_leg {
+        leg.entries.clone()
+    } else {
+        vec![]
+    };
+
+    // ── Build covered-hash subsets for partial apply (§5.3) ─────────────────
+    // For each leg: entries cover [resume_from, buckets_done) only — prior-
+    // attempt buckets [0, resume_from) must not be re-merged (§5.3).
+    let blake3_covered: Vec<Hash> = covered_hashes_for_leg(hashes, blake3_leg.as_ref());
+    // sha256 covered subset: which blake3 hashes had their sha256 fully fetched?
+    let sha256_covered: Vec<Hash> =
+        covered_blake3_for_sha256_leg(&sha_to_blake3, &sha_keys, sha256_leg.as_ref());
+
+    // Union of both covered sets — computed before the DB lock (pure key math).
+    // HashSet dedup keeps this O(n) instead of O(n²) (#270 fix).
+    let all_covered: Vec<Hash> = {
+        let cap = blake3_covered.len() + sha256_covered.len();
+        let mut seen = std::collections::HashSet::with_capacity(cap);
+        let mut v = Vec::with_capacity(cap);
+        for &h in blake3_covered.iter().chain(sha256_covered.iter()) {
+            if seen.insert(h) {
+                v.push(h);
+            }
+        }
+        v
+    };
+
+    // ── Apply phase (per-leg scoped merges) ─────────────────────────────────
     observer.set_domain(None);
     observer.on_phase(naiad_netproto::PullPhase::Merging);
     let db_guard = db.lock_recover();
+
+    // Cross-leg monotonic counter: blake3_n is the offset for the sha256 closure.
+    let blake3_n = blake3_covered.len();
+    let sha256_n = sha256_covered.len();
+    let combined_total = blake3_n + sha256_n;
+    let apply_started = std::time::Instant::now();
+
     let mut added = 0u64;
-    if caps.serves(HashDomain::Blake3) {
+    if !blake3_covered.is_empty() {
+        let service_id = svc.id;
+        let domain = HashDomain::Blake3.as_str();
+        tracing::debug!(target: "db", service_id, domain, files = blake3_n, sub = "interning", "applying pulled mappings");
+        let mut blake3_cb = {
+            let obs = observer;
+            move |p: MergeProgress| {
+                let done = p.files_done as usize;
+                let total = combined_total;
+                let mappings = p.mappings;
+                let sub = match p.sub {
+                    MergeSub::Interning => "interning",
+                    MergeSub::Writing => "writing",
+                };
+                tracing::debug!(
+                    target: "db",
+                    service_id,
+                    domain,
+                    done,
+                    total,
+                    mappings,
+                    sub,
+                    elapsed_ms = apply_started.elapsed().as_millis() as u64,
+                    "applying pulled mappings"
+                );
+                let apply_sub = match p.sub {
+                    MergeSub::Interning => ApplySub::Interning,
+                    MergeSub::Writing => ApplySub::Writing,
+                };
+                obs.on_phase(naiad_netproto::PullPhase::Applying {
+                    done,
+                    total,
+                    mappings,
+                    sub: apply_sub,
+                });
+            }
+        };
         added += db_guard
-            .merge_pulled_mappings_for_files_in_domain(
+            .merge_pulled_mappings_for_files_in_domain_with_progress(
                 svc.id,
-                hashes,
+                &blake3_covered,
                 HashDomain::Blake3.as_str(),
                 &blake3_entries,
+                Some(&mut blake3_cb),
             )?
             .mappings;
     }
-    if caps.serves(HashDomain::Sha256) {
+    if !sha256_covered.is_empty() {
+        let service_id = svc.id;
+        let domain = HashDomain::Sha256.as_str();
+        tracing::debug!(target: "db", service_id, domain, files = sha256_n, sub = "interning", "applying pulled mappings");
+        let mut sha256_cb = {
+            let obs = observer;
+            move |p: MergeProgress| {
+                // Cross-leg offset: sha256 done starts from blake3_n so the
+                // bar never rewinds between the two domain legs (#270).
+                let done = blake3_n + p.files_done as usize;
+                let total = combined_total;
+                let mappings = p.mappings;
+                let sub = match p.sub {
+                    MergeSub::Interning => "interning",
+                    MergeSub::Writing => "writing",
+                };
+                tracing::debug!(
+                    target: "db",
+                    service_id,
+                    domain,
+                    done,
+                    total,
+                    mappings,
+                    sub,
+                    elapsed_ms = apply_started.elapsed().as_millis() as u64,
+                    "applying pulled mappings"
+                );
+                let apply_sub = match p.sub {
+                    MergeSub::Interning => ApplySub::Interning,
+                    MergeSub::Writing => ApplySub::Writing,
+                };
+                obs.on_phase(naiad_netproto::PullPhase::Applying {
+                    done,
+                    total,
+                    mappings,
+                    sub: apply_sub,
+                });
+            }
+        };
         added += db_guard
-            .merge_pulled_mappings_for_files_in_domain(
+            .merge_pulled_mappings_for_files_in_domain_with_progress(
                 svc.id,
-                hashes,
+                &sha256_covered,
                 HashDomain::Sha256.as_str(),
                 &sha256_entries,
+                Some(&mut sha256_cb),
             )?
             .mappings;
     }
+
     // `mappings` feeds the wire's `mappings_added`, which is additive by
     // contract — so it stays the sum of what the legs actually wrote, and a
     // repeat pull still reports zero. `matched_files` is read back instead of
     // summed, because a file both domains matched would otherwise be counted
     // once per domain (the double-count the pre-#151 coalesce prevented).
+    // For a partial apply, we read against the covered subset (the only files
+    // that were actually touched by this pull). When all_covered is empty (a
+    // total failure — nothing was fetched or applied), skip the stats query:
+    // reporting pre-existing mappings as applied_files would be wrong (#270).
     let stats = MergeStats {
-        matched_files: db_guard.file_mapping_stats(svc.id, hashes)?.matched_files,
+        matched_files: if all_covered.is_empty() {
+            0
+        } else {
+            db_guard
+                .file_mapping_stats(svc.id, &all_covered)?
+                .matched_files
+        },
         mappings: added,
     };
-    tracing::debug!(
-        target: "sync",
-        repo = %name,
-        matched = stats.matched_files,
-        mappings = stats.mappings,
-        missing_sha256 = missing_sha256.len(),
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "per-file pull finished"
+
+    // ── Build failure + resume token if any leg had an error ────────────────
+    let failure = build_failure(
+        name,
+        hashes,
+        max_query_bits,
+        blake3_leg.as_ref(),
+        sha256_leg.as_ref(),
+        &sha_keys,
+        &stats,
+        started.elapsed().as_millis() as u64,
     );
+
+    if let Some(ref f) = failure {
+        tracing::warn!(
+            target: "sync",
+            repo = %name,
+            windows_done = f.windows_done,
+            windows_total = f.windows_total,
+            applied_files = stats.matched_files,
+            applied_mappings = stats.mappings,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "per-file pull failed after partial apply"
+        );
+    } else {
+        tracing::debug!(
+            target: "sync",
+            repo = %name,
+            matched = stats.matched_files,
+            mappings = stats.mappings,
+            missing_sha256 = missing_sha256.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "per-file pull finished"
+        );
+    }
     observer.on_phase(naiad_netproto::PullPhase::Done);
     Ok(FilePullOutcome {
         stats,
         missing_sha256,
+        failure,
+    })
+}
+
+/// Derive the covered blake3-hash subset for a leg (§5.3).
+///
+/// Only hashes whose bucket was fetched THIS attempt are covered — buckets
+/// `[0, resume_from)` were applied by a prior attempt and must NOT be re-merged
+/// (the merge is authoritative for the covered set and would clear them).
+///
+/// - `None` leg → nothing applied → empty vec.
+/// - WholeRepo success (`keys.is_empty()`, no error) → all `hashes`.
+/// - WholeRepo failure → empty vec.
+/// - Bucketed: covered = hashes in `keys[resume_from..buckets_done]`.
+///   When `resume_from == buckets_done` (fatal at the resume point) → empty.
+fn covered_hashes_for_leg(hashes: &[Hash], leg: Option<&LegFetch>) -> Vec<Hash> {
+    let leg = match leg {
+        Some(l) => l,
+        None => return vec![],
+    };
+    if leg.keys.is_empty() {
+        // WholeRepo: resume_from is always 0, fetch covers everything or nothing.
+        return if leg.error.is_none() {
+            hashes.to_vec()
+        } else {
+            vec![]
+        };
+    }
+    // Bucketed: entries cover keys[resume_from..buckets_done] only.
+    if leg.buckets_done <= leg.resume_from {
+        // Nothing was fetched this attempt (fatal at the resume point).
+        return vec![];
+    }
+    // compute bucket_key(h, leg.prefix_bits) for each hash and check it against
+    // the fetched-bucket set keys[resume_from..buckets_done].
+    // We use leg.prefix_bits directly (stored in LegFetch) so that we call
+    // bucket_key with the exact same width that produced leg.keys — note that
+    // bucket_key always returns a 64-char hex string (hash with low bits zeroed),
+    // NOT a short prefix, so we cannot infer the width from key length.
+    let fetched: std::collections::HashSet<String> = leg.keys[leg.resume_from..leg.buckets_done]
+        .iter()
+        .cloned()
+        .collect();
+    hashes
+        .iter()
+        .filter(|h| fetched.contains(&bucket_key(h, leg.prefix_bits)))
+        .copied()
+        .collect()
+}
+
+/// Derive the covered blake3-hash subset for a sha256 leg (§5.3).
+///
+/// sha256 keys are derived from sha256 hashes, not blake3 hashes. We need to
+/// map fetched sha256 bucket keys back to blake3 identities via `sha_to_blake3`.
+/// Like [`covered_hashes_for_leg`], only buckets `[resume_from, buckets_done)`
+/// are covered — prior-attempt buckets `[0, resume_from)` must NOT be re-merged.
+fn covered_blake3_for_sha256_leg(
+    sha_to_blake3: &HashMap<String, Hash>,
+    sha_keys: &[Hash],
+    leg: Option<&LegFetch>,
+) -> Vec<Hash> {
+    let leg = match leg {
+        Some(l) => l,
+        None => return vec![],
+    };
+    if leg.keys.is_empty() {
+        // WholeRepo: resume_from is always 0; covers all sha_keys on success.
+        return if leg.error.is_none() {
+            sha_to_blake3.values().copied().collect()
+        } else {
+            vec![]
+        };
+    }
+    if leg.buckets_done <= leg.resume_from {
+        // Nothing was fetched this attempt.
+        return vec![];
+    }
+    // Bucketed: entries cover keys[resume_from..buckets_done] only.
+    let fetched: std::collections::HashSet<String> = leg.keys[leg.resume_from..leg.buckets_done]
+        .iter()
+        .cloned()
+        .collect();
+    let mut result = Vec::new();
+    for sha_hash in sha_keys {
+        // bucket_key returns a 64-char hex string (hash with low bits zeroed);
+        // use leg.prefix_bits directly, matching how leg.keys was built.
+        let k = bucket_key(sha_hash, leg.prefix_bits);
+        if fetched.contains(&k) {
+            if let Some(&blake3) = sha_to_blake3.get(&sha_hash.to_hex()) {
+                result.push(blake3);
+            }
+        }
+    }
+    result
+}
+
+/// Build a [`PullFailure`] if any leg had an error, or `None` on full success.
+///
+/// `sha_keys`: the sha256 hash keys (needed to compute the sha256 leg fingerprint
+/// when `sha256_leg` is `None` — e.g. blake3 failed before sha256 started).
+#[allow(clippy::too_many_arguments)]
+fn build_failure(
+    name: &str,
+    hashes: &[Hash],
+    max_query_bits: u32,
+    blake3_leg: Option<&LegFetch>,
+    sha256_leg: Option<&LegFetch>,
+    sha_keys: &[Hash],
+    _stats: &MergeStats,
+    _elapsed_ms: u64,
+) -> Option<PullFailure> {
+    // Determine whether any leg had an error.
+    let blake3_err = blake3_leg.and_then(|l| l.error.as_ref());
+    let sha256_err = sha256_leg.and_then(|l| l.error.as_ref());
+    let first_error = blake3_err.or(sha256_err);
+    let first_error = first_error?;
+
+    // Sum windows across legs (buckets_done / total).
+    let blake3_done = blake3_leg.map(|l| l.buckets_done).unwrap_or(0);
+    let blake3_total = blake3_leg.map(|l| l.total).unwrap_or(0);
+    let sha256_done = sha256_leg.map(|l| l.buckets_done).unwrap_or(0);
+    let sha256_total = sha256_leg.map(|l| l.total).unwrap_or(0);
+    let windows_done = blake3_done + sha256_done;
+    let windows_total = blake3_total + sha256_total;
+
+    // Build resume token (§5.6): record ALL legs that participated, including
+    // fully-done ones (buckets_done == total). Done legs are recorded so that
+    // on retry the validator can skip them rather than refetching from zero
+    // (#270 §5.6 G4). Each leg carries its own fingerprint (#270 §5.6) —
+    // the sha256 key list is fingerprinted independently of blake3.
+    let token_prefix_bits = blake3_leg
+        .map(|l| {
+            if l.prefix_bits > 0 {
+                l.prefix_bits
+            } else {
+                max_query_bits
+            }
+        })
+        .unwrap_or(max_query_bits);
+
+    let mut legs: Vec<PullResumeLeg> = Vec::new();
+
+    if let Some(leg) = blake3_leg {
+        let leg_fp = fnv1a64_keys(&leg.keys); // keys is empty for WholeRepo
+        legs.push(PullResumeLeg {
+            domain: "blake3".into(),
+            buckets_done: leg.buckets_done,
+            total: leg.total,
+            fingerprint: leg_fp,
+        });
+    }
+
+    if let Some(leg) = sha256_leg {
+        let leg_fp = fnv1a64_keys(&leg.keys);
+        legs.push(PullResumeLeg {
+            domain: "sha256".into(),
+            buckets_done: leg.buckets_done,
+            total: leg.total,
+            fingerprint: leg_fp,
+        });
+    } else if !sha_keys.is_empty() {
+        // blake3 failed so sha256 was not started, but there would have been
+        // a sha256 leg — record it at 0 with an empty fingerprint so retry
+        // re-derives it. The fingerprint will not match → sha256 resumes from 0.
+        // Use token_prefix_bits to derive sha256 bucket keys for fingerprint.
+        let mut s2_key_strs: Vec<String> = sha_keys
+            .iter()
+            .map(|h| bucket_key(h, token_prefix_bits))
+            .collect();
+        s2_key_strs.sort();
+        s2_key_strs.dedup();
+        legs.push(PullResumeLeg {
+            domain: "sha256".into(),
+            buckets_done: 0,
+            total: 0,
+            fingerprint: fnv1a64_keys(&s2_key_strs),
+        });
+    }
+
+    // For WholeRepo (no keys), recompute fingerprint from hashes for blake3.
+    // For Bucketed, blake3_leg.keys already holds the sorted key list.
+    let _ = hashes; // unused now — fingerprints are per-leg
+
+    Some(PullFailure {
+        message: format!("{first_error:#}"),
+        windows_done,
+        windows_total,
+        resume: PullResumeToken {
+            repo: name.to_string(),
+            prefix_bits: token_prefix_bits,
+            legs,
+        },
     })
 }
 
@@ -2132,8 +2988,34 @@ fn merge_domain_entries(
     domain: HashDomain,
     pull: DomainPull,
 ) -> Result<MergeStats> {
-    let stats =
-        db_guard.merge_pulled_mappings_in_domain(service_id, domain.as_str(), &pull.entries)?;
+    let domain_str = domain.as_str();
+    tracing::debug!(target: "db", service_id, domain = domain_str, files = pull.entries.len(), sub = "writing", "applying pulled mappings");
+    let apply_started = std::time::Instant::now();
+    // Log-only closure (#270): full-repo merges don't have an SSE observer, but
+    // they still emit per-stride progress so `naiad.log` shows the merge alive.
+    let mut log_cb = |p: MergeProgress| {
+        let sub = match p.sub {
+            MergeSub::Writing => "writing",
+            MergeSub::Interning => "interning",
+        };
+        tracing::debug!(
+            target: "db",
+            service_id,
+            domain = domain_str,
+            done = p.files_done,
+            total = p.files_total,
+            mappings = p.mappings,
+            sub,
+            elapsed_ms = apply_started.elapsed().as_millis() as u64,
+            "applying pulled mappings"
+        );
+    };
+    let stats = db_guard.merge_pulled_mappings_in_domain_with_progress(
+        service_id,
+        domain_str,
+        &pull.entries,
+        Some(&mut log_cb),
+    )?;
     record_domain_cursor(db_guard, service_id, domain, pull.cursor, pull.marker)?;
     Ok(stats)
 }
@@ -4347,6 +5229,7 @@ mod tests {
             256,
             &[blake3_hash, null_blake3],
             &naiad_netproto::NoopObserver,
+            None,
         )
         .unwrap();
 
@@ -4465,6 +5348,7 @@ mod tests {
             256,
             &[blake3_hash],
             &naiad_netproto::NoopObserver,
+            None,
         )
         .unwrap();
 
@@ -4655,6 +5539,9 @@ mod tests {
                 // Window shrink-retry (#177): not a distinct stage from the
                 // recorder's perspective; skip it.
                 WindowRetry { .. } => return,
+                // Apply-phase progress (#270): not a distinct named stage from
+                // the recorder's perspective; skip it.
+                Applying { .. } => return,
             };
             self.seen.borrow_mut().push((self.domain.get(), tag));
         }
@@ -4690,7 +5577,16 @@ mod tests {
 
         let cache = CapsCache::new();
         let rec = LegRecorder::default();
-        pull_repo_for_hashes(&db, &cache, "perfile-stages", 256, &[blake3_hash], &rec).unwrap();
+        pull_repo_for_hashes(
+            &db,
+            &cache,
+            "perfile-stages",
+            256,
+            &[blake3_hash],
+            &rec,
+            None,
+        )
+        .unwrap();
         let seen = rec.seen.borrow();
         assert!(
             seen.iter()
@@ -4743,7 +5639,16 @@ mod tests {
 
         let cache = CapsCache::new();
         let rec = LegRecorder::default();
-        pull_repo_for_hashes(&db, &cache, "dual-perfile-legs", 256, &[blake3_hash], &rec).unwrap();
+        pull_repo_for_hashes(
+            &db,
+            &cache,
+            "dual-perfile-legs",
+            256,
+            &[blake3_hash],
+            &rec,
+            None,
+        )
+        .unwrap();
         let seen = rec.seen.borrow();
         let domains: Vec<&'static str> = seen
             .iter()

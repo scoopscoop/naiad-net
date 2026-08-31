@@ -15,6 +15,10 @@ match your library.
 - **Fast to browse.** Search-as-you-type, thumbnails, a keyboard-first gallery.
 - **Tag it your way.** Your own tags live in a private scope; community tags stay clearly
   separated and never mix into what you wrote.
+- **Known URLs and file notes.** Tagger plugins capture source URLs (booru post pages,
+  artist links) and can attach text notes (OCR, descriptions) to files. Both are stored
+  alongside tags in a separate store that never pollutes tag autocomplete or counts.
+  Search note text with `text:word` in the search bar.
 - **Community tags without the bulk.** Subscribe to a tag server and fetch just what your
   library needs — no giant database download to get started.
 - **Private by design.** Servers never learn which files you have: requests are blurred
@@ -62,6 +66,7 @@ the `:` groups and colour-codes them.
 | `character:"zero mission"` | quote a tag that contains spaces |
 | `=character:samus_aran` | **literal** — don't expand aliases/implications for this term |
 | `system:size>2mb` | filter on the file itself, not its tags |
+| `text:solvent` | files whose **notes** match this word (`text:comm*` for prefix) |
 
 **`system:` predicates** filter intrinsic metadata:
 `system:width>=1920`, `system:height>=1080`, `system:duration>30s`,

@@ -187,6 +187,49 @@ const E621_POST: &str = r#"{
   }]
 }"#;
 
+/// e621 post with a `sources` array that includes empty strings (e621 pads with them)
+/// and duplicate entries — the plugin must filter empties and dedup.
+const E621_POST_WITH_SOURCES: &str = r#"{
+  "posts": [{
+    "id": 12346,
+    "file": {"md5": "deadbeef00112233445566778899aabb", "ext": "png"},
+    "tags": {"general": ["solo"], "artist": ["some_artist"]},
+    "rating": "s",
+    "score": {"total": 50},
+    "sources": [
+      "",
+      "https://e621.net/posts/12346",
+      "https://twitter.com/some_artist/status/999",
+      "https://twitter.com/some_artist/status/999",
+      ""
+    ]
+  }]
+}"#;
+
+/// e621 post with an empty `sources` array — must emit no urls.
+const E621_POST_EMPTY_SOURCES: &str = r#"{
+  "posts": [{
+    "id": 12347,
+    "file": {"md5": "deadbeef00112233445566778899aabb", "ext": "png"},
+    "tags": {"general": ["solo"]},
+    "rating": "s",
+    "score": {"total": 10},
+    "sources": []
+  }]
+}"#;
+
+/// e621 post with all-empty-string sources — must emit no urls.
+const E621_POST_ALL_EMPTY_SOURCES: &str = r#"{
+  "posts": [{
+    "id": 12348,
+    "file": {"md5": "deadbeef00112233445566778899aabb", "ext": "png"},
+    "tags": {"general": ["solo"]},
+    "rating": "s",
+    "score": {"total": 10},
+    "sources": ["", "", ""]
+  }]
+}"#;
+
 /// No matching post: an object with an empty `posts` array.
 const E621_EMPTY: &str = r#"{"posts": []}"#;
 
@@ -456,5 +499,99 @@ fn e621_scheme_less_base_url_does_not_leak_api_key() {
     assert!(
         !msg.contains(encoded),
         "percent-encoded api_key must not appear in error message, got: {msg}"
+    );
+}
+
+// ── M3: URL extraction tests ──────────────────────────────────────────────────
+
+/// M3: a `sources` array with empty strings and duplicates yields only the
+/// deduplicated non-empty entries.
+#[test]
+fn e621_sources_array_filtered_and_deduped() {
+    if !python3_available() {
+        eprintln!("skip: python3 not available");
+        return;
+    }
+
+    let (port, _requests) = start_stub(200, E621_POST_WITH_SOURCES, 4);
+    let host = make_e621_host(base_settings(&format!("http://127.0.0.1:{port}")));
+
+    let val = host
+        .call(
+            "tags_for",
+            serde_json::json!({"file": {"blake3": "aa", "md5": TEST_MD5}, "runtime": {}}),
+        )
+        .expect("tags_for failed");
+
+    let urls = val["urls"].as_array().expect("urls must be an array");
+    // 2 distinct non-empty entries after dedup (empty strings and duplicates removed).
+    assert_eq!(urls.len(), 2, "expected 2 deduped urls, got: {urls:?}");
+
+    let url_strs: Vec<&str> = urls
+        .iter()
+        .map(|u| {
+            // e621 emits bare strings (single-origin plugin).
+            u.as_str().unwrap_or("")
+        })
+        .collect();
+    assert!(
+        url_strs.contains(&"https://e621.net/posts/12346"),
+        "first source url expected, got: {url_strs:?}"
+    );
+    assert!(
+        url_strs.contains(&"https://twitter.com/some_artist/status/999"),
+        "second source url expected, got: {url_strs:?}"
+    );
+}
+
+/// M3: an empty `sources` array must produce no `urls` key.
+#[test]
+fn e621_empty_sources_array_emits_no_urls() {
+    if !python3_available() {
+        eprintln!("skip: python3 not available");
+        return;
+    }
+
+    let (port, _requests) = start_stub(200, E621_POST_EMPTY_SOURCES, 4);
+    let host = make_e621_host(base_settings(&format!("http://127.0.0.1:{port}")));
+
+    let val = host
+        .call(
+            "tags_for",
+            serde_json::json!({"file": {"blake3": "bb", "md5": TEST_MD5}, "runtime": {}}),
+        )
+        .expect("tags_for failed");
+
+    let urls = &val["urls"];
+    let is_absent_or_empty = urls.is_null() || urls.as_array().is_some_and(|a| a.is_empty());
+    assert!(
+        is_absent_or_empty,
+        "empty sources array must yield no urls, got: {urls:?}"
+    );
+}
+
+/// M3: a `sources` array containing only empty strings must produce no `urls`.
+#[test]
+fn e621_all_empty_strings_in_sources_emits_no_urls() {
+    if !python3_available() {
+        eprintln!("skip: python3 not available");
+        return;
+    }
+
+    let (port, _requests) = start_stub(200, E621_POST_ALL_EMPTY_SOURCES, 4);
+    let host = make_e621_host(base_settings(&format!("http://127.0.0.1:{port}")));
+
+    let val = host
+        .call(
+            "tags_for",
+            serde_json::json!({"file": {"blake3": "cc", "md5": TEST_MD5}, "runtime": {}}),
+        )
+        .expect("tags_for failed");
+
+    let urls = &val["urls"];
+    let is_absent_or_empty = urls.is_null() || urls.as_array().is_some_and(|a| a.is_empty());
+    assert!(
+        is_absent_or_empty,
+        "all-empty sources must yield no urls, got: {urls:?}"
     );
 }

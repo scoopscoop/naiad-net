@@ -1,0 +1,78 @@
+# rule34.xxx MD5 hash-lookup tagger.
+# Ships as reference source in the repo; copy to <db_dir>/plugins/rule34/ to use.
+
+# ── Identity ──────────────────────────────────────────────────────────────
+[plugin]
+id          = "rule34"
+name        = "rule34.xxx tagger"
+version     = "1.1.0"
+description = "Look up tags by MD5 hash on rule34.xxx via its authenticated dapi."
+protocol    = 1
+origin      = "rule34"
+
+# Declare that this plugin needs the daemon to supply the file's MD5 hash.
+# The daemon will compute it (by streaming the file) before each tags_for call.
+needs = ["md5"]
+
+# ── Entry ─────────────────────────────────────────────────────────────────
+[entry]
+runtime = "python"
+script  = "entry.py"
+env  = { PYTHONUNBUFFERED = "1" }
+
+# ── Capabilities ─────────────────────────────────────────────────────────
+[capabilities]
+tagger    = true
+processor = false
+source    = false
+
+# ── Settings schema ───────────────────────────────────────────────────────
+
+[[settings]]
+key         = "api_key"
+type        = "string"
+required    = true
+description = "rule34.xxx API key. Find it at rule34.xxx → Account → Options → API. Required since August 2025. Stored in plaintext like any other setting."
+
+[[settings]]
+key         = "user_id"
+type        = "string"
+required    = true
+description = "rule34.xxx user ID (numeric). Find it at rule34.xxx → Account → Options → API alongside the API key."
+
+[[settings]]
+key         = "rate_limit_per_min"
+type        = "int"
+default     = 55
+min         = 1
+max         = 60
+runtime     = true
+description = "Maximum HTTP requests per minute. The rule34.xxx API enforces ~60/60s; default 55 gives headroom."
+
+[[settings]]
+key         = "timeout_s"
+type        = "int"
+default     = 30
+min         = 1
+max         = 300
+description = "HTTP request timeout in seconds."
+
+# ── Dev/test overrides ────────────────────────────────────────────────────
+# base_url overrides the API endpoint (used in hermetic tests).
+# Leave unset in production; set to e.g. "http://127.0.0.1:PORT" in tests.
+[[settings]]
+key         = "base_url"
+type        = "string"
+required    = false
+description = "Override the rule34.xxx base URL (dev/test only). Leave empty in production."
+
+# retry_sleep_s controls the back-off sleep on HTTP 429 (dev/test only).
+# Default 5.0; set to a small value (e.g. 0.1) in hermetic tests to avoid
+# wall-clock delays. Leave unset in production.
+[[settings]]
+key         = "retry_sleep_s"
+type        = "int"
+default     = 5
+min         = 0
+max         = 60
+description = "Seconds to sleep before retrying on HTTP 429 (dev/test only; default 5)."

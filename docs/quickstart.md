@@ -168,8 +168,9 @@ or, after `cargo build`, the shorter `./target/debug/naiad`.
 > **The binary documents itself.** Running `naiad` with no arguments prints the
 > command list plus worked examples, and every subcommand carries its own set —
 > `naiad help search` is the full query-syntax cheat sheet (wildcards, `system:`
-> predicates, quoting), `naiad help repo` covers the repo sync flow. Keep those
-> `after_help` blocks in `crates/cli/src/main.rs` in step with this doc.
+> predicates, `text:` full-text note search, quoting), `naiad help repo` covers
+> the repo sync flow. Keep those `after_help` blocks in `crates/cli/src/main.rs`
+> in step with this doc.
 
 ```powershell
 # List everything: <hash>  <size>  <path>
@@ -189,6 +190,11 @@ naiad search character:samus -meta:wip
 # for that one term, while the rest of the query still expands.
 naiad search =character:samus_aran series:metroid   # 1st literal, 2nd expands
 naiad search -=meta:wip                              # exclude only the literal tag
+
+# Full-text search over file notes (text: predicate; separate from tag search)
+naiad search "text:solvent"                          # files whose notes mention "solvent"
+naiad search "text:comm*"                            # prefix match
+naiad search 'character:samus text:commission'       # AND: tagged + note matches
 ```
 
 ### Siblings (aliases) — collapse a bad tag to its ideal form

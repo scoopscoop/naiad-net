@@ -276,6 +276,12 @@ pub enum Predicate {
     System(SystemPredicate),
     /// A file must NOT match this system (metadata) predicate.
     NotSystem(SystemPredicate),
+    /// A file must have some note body matching this full-text query.
+    /// Evaluated via FTS5 against `file_notes_fts`; never participates in
+    /// relation expansion and never touches the tag machinery.
+    Text(String),
+    /// A file must NOT have any note body matching this full-text query.
+    NotText(String),
 }
 
 /// A search query: `predicates` are implicitly AND'd together.
@@ -291,6 +297,19 @@ pub struct Query {
 /// non-char-boundary slice.
 fn strip_system_prefix(tok: &str) -> Option<&str> {
     const PREFIX: &str = "system:";
+    let head = tok.get(..PREFIX.len())?;
+    if head.eq_ignore_ascii_case(PREFIX) {
+        Some(&tok[PREFIX.len()..])
+    } else {
+        None
+    }
+}
+
+/// If `tok` begins with a case-insensitive `text:` prefix, return the body that
+/// follows it. Uses `str::get` so a multibyte token whose byte length straddles
+/// `PREFIX.len()` returns `None` instead of panicking on a non-char-boundary slice.
+fn strip_text_prefix(tok: &str) -> Option<&str> {
+    const PREFIX: &str = "text:";
     let head = tok.get(..PREFIX.len())?;
     if head.eq_ignore_ascii_case(PREFIX) {
         Some(&tok[PREFIX.len()..])
@@ -374,6 +393,13 @@ pub fn parse_query(tokens: &[String]) -> Result<Query, Error> {
                     ));
                 }
                 predicates.push(Predicate::NotSystem(SystemPredicate::parse(sys)?));
+            } else if let Some(txt) = strip_text_prefix(body) {
+                if mode == MatchMode::Exact {
+                    return Err(Error::BadQuery(
+                        "text predicates cannot be marked exact".into(),
+                    ));
+                }
+                predicates.push(Predicate::NotText(txt.to_string()));
             } else if is_wild(body) {
                 predicates.push(Predicate::NotWild(TagPattern::parse(body)?, mode));
             } else {
@@ -407,6 +433,23 @@ pub fn parse_query(tokens: &[String]) -> Result<Query, Error> {
             i += 1;
             continue;
         }
+        // A positive text predicate is standalone — it may not join an OR-group and
+        // may not be marked exact (there is no "literal vs expanded" axis for FTS).
+        if let Some(txt) = strip_text_prefix(body) {
+            if i + 1 < tokens.len() && is_or(tokens[i + 1].as_str()) {
+                return Err(Error::BadQuery(
+                    "text predicates cannot appear in an 'or' group".into(),
+                ));
+            }
+            if mode == MatchMode::Exact {
+                return Err(Error::BadQuery(
+                    "text predicates cannot be marked exact".into(),
+                ));
+            }
+            predicates.push(Predicate::Text(txt.to_string()));
+            i += 1;
+            continue;
+        }
         // A positive wildcard is standalone — it may not start or join an OR-group.
         if is_wild(body) {
             if i + 1 < tokens.len() && is_or(tokens[i + 1].as_str()) {
@@ -436,6 +479,11 @@ pub fn parse_query(tokens: &[String]) -> Result<Query, Error> {
             if strip_system_prefix(nbody).is_some() {
                 return Err(Error::BadQuery(
                     "system predicates cannot appear in an 'or' group".into(),
+                ));
+            }
+            if strip_text_prefix(nbody).is_some() {
+                return Err(Error::BadQuery(
+                    "text predicates cannot appear in an 'or' group".into(),
                 ));
             }
             if is_wild(nbody) {
@@ -1210,5 +1258,86 @@ mod tests {
     fn rejects_origin_with_exact_marker() {
         assert!(parse_query(&toks("=system:origin=x")).is_err());
         assert!(parse_query(&toks("-=system:origin=x")).is_err());
+    }
+
+    // --- text: predicate (#267, M5) ----------------------------------------
+
+    #[test]
+    fn parses_text_predicate() {
+        let q = parse_query(&toks("text:solvent")).unwrap();
+        assert_eq!(q.predicates, vec![Predicate::Text("solvent".into())]);
+    }
+
+    #[test]
+    fn parses_negated_text_predicate() {
+        let q = parse_query(&toks("-text:foo")).unwrap();
+        assert_eq!(q.predicates, vec![Predicate::NotText("foo".into())]);
+    }
+
+    #[test]
+    fn text_prefix_case_insensitive() {
+        let q = parse_query(&toks("TEXT:solvent")).unwrap();
+        assert_eq!(q.predicates, vec![Predicate::Text("solvent".into())]);
+        let q2 = parse_query(&toks("Text:solvent")).unwrap();
+        assert_eq!(q2.predicates, vec![Predicate::Text("solvent".into())]);
+    }
+
+    #[test]
+    fn text_body_preserved_verbatim() {
+        // The body after text: is passed through as-is; sanitization is the DB layer's job.
+        let q = parse_query(&toks("text:two words")).unwrap();
+        // "text:two" and "words" are separate tokens; "words" is a plain tag.
+        assert_eq!(q.predicates.len(), 2);
+        assert_eq!(q.predicates[0], Predicate::Text("two".into()));
+
+        // Quoted phrase arrives as one token: "text:commission piece" → Text("commission piece").
+        let q2 = parse_query(&tokenize("text:\"commission piece\"")).unwrap();
+        assert_eq!(
+            q2.predicates,
+            vec![Predicate::Text("commission piece".into())]
+        );
+    }
+
+    #[test]
+    fn text_empty_body_is_allowed() {
+        // text: with no body (empty string after prefix) produces Text("").
+        // The DB layer's search_notes sanitization handles empty queries.
+        let q = parse_query(&toks("text:")).unwrap();
+        assert_eq!(q.predicates, vec![Predicate::Text("".into())]);
+    }
+
+    #[test]
+    fn text_in_or_group_is_error() {
+        assert!(parse_query(&toks("a or text:foo")).is_err());
+        assert!(parse_query(&toks("text:foo or a")).is_err());
+    }
+
+    #[test]
+    fn text_with_exact_marker_is_error() {
+        assert!(parse_query(&toks("=text:foo")).is_err());
+        assert!(parse_query(&toks("-=text:foo")).is_err());
+    }
+
+    #[test]
+    fn text_combines_with_tag_and_system() {
+        // text: composes with tag and system predicates via AND.
+        let q = parse_query(&toks("character:samus text:solvent system:size>1mb")).unwrap();
+        assert_eq!(q.predicates.len(), 3);
+        assert!(matches!(q.predicates[0], Predicate::Tag(_, _)));
+        assert!(matches!(q.predicates[1], Predicate::Text(_)));
+        assert!(matches!(q.predicates[2], Predicate::System(_)));
+    }
+
+    #[test]
+    fn plain_tag_query_unchanged_by_text_addition() {
+        // Existing tag query still works byte-for-byte when no text: term is present.
+        let q = parse_query(&toks("character:samus -meta:wip")).unwrap();
+        assert_eq!(
+            q.predicates,
+            vec![
+                Predicate::Tag(Tag::parse("character:samus").unwrap(), MatchMode::Expanded),
+                Predicate::Not(Tag::parse("meta:wip").unwrap(), MatchMode::Expanded),
+            ]
+        );
     }
 }

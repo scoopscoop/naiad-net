@@ -49,7 +49,7 @@ serde_json.workspace = true
 # permits dev-dependency cycles.
 naiad-test-support.workspace = true
 naiad-server.workspace = true
-naiad-db.workspace = true
+naiad-db = { workspace = true, features = ["test-support"] }
 # Test-only writer for synthetic Hydrus snapshots; the `[dependencies]` entry
 # above stays featureless so normal builds keep the read-only crate read-only.
 naiad-plugin-hydrus = { workspace = true, features = ["fixture"] }

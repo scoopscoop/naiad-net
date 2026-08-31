@@ -1,6 +1,6 @@
 ---
 source: crates/api/tests/wire_snapshots.rs
-expression: "PullSummary\n{\n    results:\n    vec![PullRepoOutcome\n    {\n        repo: \"ptr\".into(), matched_files: 3, mappings: 7, missing_sha256: 2,\n        error: None,\n    }], matched_files: 3, mappings: 7,\n}"
+expression: "PullSummary\n{\n    results:\n    vec![PullRepoOutcome\n    {\n        repo: \"ptr\".into(), matched_files: 3, mappings: 7, missing_sha256: 2,\n        error: None, notice: None, applied_files: 0, applied_mappings: 0,\n        windows_done: 0, windows_total: 0, resume: None,\n    }], matched_files: 3, mappings: 7,\n}"
 ---
 {
   "results": [
@@ -8,7 +8,11 @@ expression: "PullSummary\n{\n    results:\n    vec![PullRepoOutcome\n    {\n    
       "repo": "ptr",
       "matched_files": 3,
       "mappings": 7,
-      "missing_sha256": 2
+      "missing_sha256": 2,
+      "applied_files": 0,
+      "applied_mappings": 0,
+      "windows_done": 0,
+      "windows_total": 0
     }
   ],
   "matched_files": 3,

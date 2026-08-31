@@ -106,6 +106,8 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
         )),
         M::up(include_str!("../migrations/0038_plugin_settings.sql")),
         M::up(include_str!("../migrations/0039_tag_sessions.sql")),
+        M::up(include_str!("../migrations/0040_known_urls.sql")),
+        M::up(include_str!("../migrations/0041_file_notes.sql")),
     ])
 });
 
@@ -454,6 +456,40 @@ pub struct MergeStats {
     /// Mapping rows present in the service after the (authoritative) merge.
     pub mappings: u64,
 }
+
+/// Sub-phase within a file-scoped merge: pass-1 interning vs pass-2 writing.
+/// Passed to the optional [`MergeProgress`] callback so the label can say which
+/// phase is running (interning is typically short; writing is the dominant cost).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeSub {
+    /// Pass 1 — resolving file ids and interning tag ids.
+    Interning,
+    /// Pass 2 — diffing current vs new and applying inserts/deletes.
+    Writing,
+}
+
+/// Progress snapshot delivered to the optional callback on
+/// [`Db::merge_pulled_mappings_for_files_in_domain_with_progress`] and related
+/// calls. Emitted every [`APPLY_PROGRESS_STRIDE`] files and once unconditionally
+/// at the end of each pass. Cheap to construct; all fields are `Copy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergeProgress {
+    /// Files processed so far in the current pass.
+    pub files_done: u64,
+    /// Total files in this leg (`hashes.len()`).
+    pub files_total: u64,
+    /// Running mapping count (`stats.mappings`) as of this tick.
+    pub mappings: u64,
+    /// Which pass is reporting.
+    pub sub: MergeSub,
+}
+
+/// Progress callback stride — emit one progress tick every this many files plus
+/// one unconditional final tick. Tuned at 4.5 M tags / 71 k files ≈ 118 files/s
+/// → a tick roughly every 4 s; 139 ticks total for the incident workload.
+/// Not load-bearing: change freely, test with a smaller override via the
+/// `_stride` seam.
+pub const APPLY_PROGRESS_STRIDE: usize = 512;
 
 /// Outcome of merging a pulled relation graph into a shared service.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -946,6 +982,16 @@ impl Db {
     #[cfg(test)]
     pub(crate) fn raw_conn_for_test(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Execute arbitrary SQL in tests — schema sabotage for rollback proofs.
+    /// Not available in production builds.
+    ///
+    /// # Errors
+    /// Returns a database error if the SQL fails to execute.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn execute_batch_for_test(&self, sql: &str) -> crate::Result<()> {
+        self.conn.execute_batch(sql).map_err(Into::into)
     }
 
     /// Open an existing database file **read-only**, for the daemon's read path.
@@ -1840,6 +1886,211 @@ impl Db {
         let id: i64 = select.query_row(params![name], |r| r.get(0))?;
         cache.insert(name.to_string(), id);
         Ok(id)
+    }
+
+    // ── Known-URLs store (#266, M2) ───────────────────────────────────────────
+
+    /// Intern a normalized URL string into the `urls` table, returning its id.
+    /// Idempotent: the same normalized URL always maps to one row.
+    ///
+    /// # Errors
+    /// Returns an error if a statement fails.
+    pub fn intern_url(&self, normalized: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO urls (url) VALUES (?1) ON CONFLICT(url) DO NOTHING",
+            params![normalized],
+        )?;
+        let id: i64 = self.conn.query_row(
+            "SELECT id FROM urls WHERE url = ?1",
+            params![normalized],
+            |r| r.get(0),
+        )?;
+        Ok(id)
+    }
+
+    /// Associate a file with a URL (INSERT-only; a re-capture of the same URL
+    /// on the same file is a no-op that preserves the first origin).
+    ///
+    /// Returns `true` if a new row was inserted, `false` if it already existed.
+    ///
+    /// # Errors
+    /// Returns an error if the statement fails.
+    pub fn add_file_url_with_origin(
+        &self,
+        file_id: i64,
+        url_id: i64,
+        origin_id: Option<i64>,
+    ) -> Result<bool> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let rows = self.conn.execute(
+            "INSERT INTO file_urls (file_id, url_id, origin_id, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(file_id, url_id) DO NOTHING",
+            params![file_id, url_id, origin_id, now],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// List the URLs associated with a file, returning `(url_text, origin_name)`.
+    /// `origin_name` is `None` when `origin_id` is NULL.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn list_file_urls(&self, file_id: i64) -> Result<Vec<(String, Option<String>)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT u.url, o.name
+               FROM file_urls fu
+               JOIN urls u ON u.id = fu.url_id
+               LEFT JOIN origins o ON o.id = fu.origin_id
+              WHERE fu.file_id = ?1
+              ORDER BY fu.created_at, u.url",
+        )?;
+        let rows = stmt.query_map(params![file_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Delete one file↔URL association. Returns rows removed (0 or 1). The interned
+    /// `urls` row is left in place (shared across files).
+    ///
+    /// # Errors
+    /// Returns an error if the statement fails.
+    pub fn remove_file_url(&self, file_id: i64, url_id: i64) -> Result<u64> {
+        let rows = self.conn.execute(
+            "DELETE FROM file_urls WHERE file_id = ?1 AND url_id = ?2",
+            params![file_id, url_id],
+        )?;
+        Ok(rows as u64)
+    }
+
+    // ── File-notes store (#267, M4) ───────────────────────────────────────────
+
+    /// Insert or replace a note for `(file_id, key)`.
+    ///
+    /// On conflict the body, origin_id, and updated_at are replaced with the new
+    /// values (replace-on-rewrite).  The `AFTER UPDATE OF body` trigger on
+    /// `file_notes` keeps the FTS5 external-content index in sync when the body
+    /// changes; an origin-only change does not churn the FTS index.
+    ///
+    /// # Errors
+    /// Returns an error if a DB statement fails.
+    pub fn upsert_file_note(
+        &self,
+        file_id: i64,
+        key: &str,
+        body: &str,
+        origin_id: Option<i64>,
+    ) -> Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.conn.execute(
+            "INSERT INTO file_notes (file_id, key, body, origin_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(file_id, key) DO UPDATE SET
+               body       = excluded.body,
+               origin_id  = excluded.origin_id,
+               updated_at = excluded.updated_at",
+            params![file_id, key, body, origin_id, now],
+        )?;
+        Ok(())
+    }
+
+    /// Delete the note for `(file_id, key)`.
+    ///
+    /// Returns `true` when a row was deleted, `false` when none existed.
+    ///
+    /// # Errors
+    /// Returns an error if the statement fails.
+    pub fn delete_file_note(&self, file_id: i64, key: &str) -> Result<bool> {
+        let rows = self.conn.execute(
+            "DELETE FROM file_notes WHERE file_id = ?1 AND key = ?2",
+            params![file_id, key],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// List all notes for a file, returning `(key, body, origin_name)`.
+    /// `origin_name` is `None` when `origin_id` is NULL (manual note).
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn list_file_notes(&self, file_id: i64) -> Result<Vec<(String, String, Option<String>)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT fn.key, fn.body, o.name
+               FROM file_notes fn
+               LEFT JOIN origins o ON o.id = fn.origin_id
+              WHERE fn.file_id = ?1
+              ORDER BY fn.key",
+        )?;
+        let rows = stmt.query_map(params![file_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Read one note's raw body and origin *name* for `(file_id, key)`, or `None`.
+    /// Used by the session apply/undo bookkeeping to snapshot prior state before a
+    /// replace-on-rewrite (unlike `list_file_notes`, this is a targeted lookup).
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn file_note_raw(
+        &self,
+        file_id: i64,
+        key: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT fn.body, o.name
+               FROM file_notes fn
+               LEFT JOIN origins o ON o.id = fn.origin_id
+              WHERE fn.file_id = ?1 AND fn.key = ?2",
+        )?;
+        let row = stmt.query_row(params![file_id, key], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        });
+        match row {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Full-text search over note bodies via the FTS5 index.
+    ///
+    /// User input is sanitized into a safe FTS5 query before execution: each
+    /// whitespace-separated token is double-quoted so that FTS5 operators and
+    /// punctuation in user text cannot inject syntax or cause a parse error.  A
+    /// trailing `*` on a raw token is honored as a prefix query; all other
+    /// characters are treated literally inside the double-quoted form.
+    ///
+    /// Returns the set of `file_id`s whose notes match.
+    ///
+    /// # Errors
+    /// Returns an error if the FTS5 query itself fails (should not happen after
+    /// sanitization, but DB errors are still propagated).
+    pub fn search_notes(&self, user_query: &str) -> Result<HashSet<i64>> {
+        let fts_query = sanitize_fts_query(user_query);
+        if fts_query.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT fn.file_id
+               FROM file_notes_fts fts
+               JOIN file_notes fn ON fn.id = fts.rowid
+              WHERE file_notes_fts MATCH ?1",
+        )?;
+        let ids = stmt.query_map(params![fts_query], |r| r.get::<_, i64>(0))?;
+        Ok(ids.collect::<rusqlite::Result<HashSet<_>>>()?)
     }
 
     /// The asserted generation origin name (ADR 0026) stored in
@@ -2830,6 +3081,116 @@ impl Db {
         Ok(stats)
     }
 
+    /// Like [`Db::merge_pulled_mappings_in_domain`] but with an optional
+    /// progress callback (#270). `progress` fires every [`APPLY_PROGRESS_STRIDE`]
+    /// entries and once unconditionally at the end; `None` is byte-identical to
+    /// the non-progress variant. Used by the full-repo pull path for a log-only
+    /// closure (no SSE).
+    ///
+    /// # Errors
+    /// Returns an error if a statement fails.
+    pub fn merge_pulled_mappings_in_domain_with_progress(
+        &self,
+        service_id: i64,
+        domain: &str,
+        entries: TaggedEntries<'_>,
+        progress: Option<&mut dyn FnMut(MergeProgress)>,
+    ) -> Result<MergeStats> {
+        self.merge_pulled_mappings_in_domain_stride(
+            service_id,
+            domain,
+            entries,
+            progress,
+            APPLY_PROGRESS_STRIDE,
+        )
+    }
+
+    /// Stride-parameterised core for full-repo domain merge with progress (#270).
+    fn merge_pulled_mappings_in_domain_stride(
+        &self,
+        service_id: i64,
+        domain: &str,
+        entries: TaggedEntries<'_>,
+        mut progress: Option<&mut dyn FnMut(MergeProgress)>,
+        stride: usize,
+    ) -> Result<MergeStats> {
+        let bit = domain_bit(domain);
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM mappings WHERE service_id = ?1 AND domains = ?2",
+            params![service_id, bit],
+        )?;
+        tx.execute(
+            "UPDATE mappings SET domains = domains & ~?2
+              WHERE service_id = ?1 AND domains & ?2 <> 0",
+            params![service_id, bit],
+        )?;
+        let mut stats = MergeStats::default();
+        let local_cache = TagCache::new();
+        let mut pending = TagCache::new();
+        let mut origin_cache: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        let total = entries.len() as u64;
+        let stride = stride.max(1);
+        let mut done: u64 = 0;
+        for (hash, tags) in entries {
+            let Some(file_id) = self.file_id_by_hash(hash)? else {
+                done += 1;
+                if done % stride as u64 == 0 {
+                    if let Some(ref mut p) = progress {
+                        p(MergeProgress {
+                            files_done: done,
+                            files_total: total,
+                            mappings: stats.mappings,
+                            sub: MergeSub::Writing,
+                        });
+                    }
+                }
+                continue;
+            };
+            stats.matched_files += 1;
+            for (tag, origin) in tags {
+                let tag_id = self.intern_tag_cached(tag, &local_cache, &mut pending)?;
+                let origin_id: Option<i64> = match origin {
+                    Some(name) => Some(self.intern_origin_cached(name, &mut origin_cache)?),
+                    None => None,
+                };
+                tx.execute(
+                    "INSERT INTO mappings
+                         (file_id, tag_id, service_id, status, created_at, domains, origin_id)
+                     VALUES (?1, ?2, ?3, 'current', ?4, ?5, ?6)
+                     ON CONFLICT(file_id, tag_id, service_id) DO UPDATE SET
+                         domains = domains | ?5",
+                    params![file_id, tag_id, service_id, unix_now(), bit, origin_id],
+                )?;
+                stats.mappings += 1;
+            }
+            done += 1;
+            if done % stride as u64 == 0 {
+                if let Some(ref mut p) = progress {
+                    p(MergeProgress {
+                        files_done: done,
+                        files_total: total,
+                        mappings: stats.mappings,
+                        sub: MergeSub::Writing,
+                    });
+                }
+            }
+        }
+        // Unconditional final tick (#270).
+        if let Some(ref mut p) = progress {
+            p(MergeProgress {
+                files_done: done,
+                files_total: total,
+                mappings: stats.mappings,
+                sub: MergeSub::Writing,
+            });
+        }
+        tx.commit()?;
+        tracing::debug!(target: "db", service_id, domain, matched = stats.matched_files, mappings = stats.mappings, "merged pulled mappings (domain-scoped snapshot)");
+        Ok(stats)
+    }
+
     /// File-scoped variant of [`Db::merge_pulled_mappings`]: authoritative only
     /// for `hashes`. Rows for other files on this service are untouched, so a
     /// per-file pull can never wipe the rest of a repo service. Entries whose
@@ -2848,7 +3209,7 @@ impl Db {
         hashes: &[Hash],
         entries: TaggedEntries<'_>,
     ) -> Result<MergeStats> {
-        self.merge_for_files_masked(service_id, hashes, entries, None)
+        self.merge_for_files_masked(service_id, hashes, entries, None, None)
     }
 
     /// Domain-scoped variant of [`Db::merge_pulled_mappings_for_files`]:
@@ -2869,7 +3230,31 @@ impl Db {
         domain: &str,
         entries: TaggedEntries<'_>,
     ) -> Result<MergeStats> {
-        self.merge_for_files_masked(service_id, hashes, entries, Some(domain_bit(domain)))
+        self.merge_for_files_masked(service_id, hashes, entries, Some(domain_bit(domain)), None)
+    }
+
+    /// Like [`Db::merge_pulled_mappings_for_files_in_domain`] but with an
+    /// optional progress callback (#270). `progress` is invoked every
+    /// [`APPLY_PROGRESS_STRIDE`] files and once unconditionally at the end of
+    /// each pass; `None` is byte-identical to the non-progress variant.
+    ///
+    /// # Errors
+    /// Returns an error if a statement fails.
+    pub fn merge_pulled_mappings_for_files_in_domain_with_progress(
+        &self,
+        service_id: i64,
+        hashes: &[Hash],
+        domain: &str,
+        entries: TaggedEntries<'_>,
+        progress: Option<&mut dyn FnMut(MergeProgress)>,
+    ) -> Result<MergeStats> {
+        self.merge_for_files_masked(
+            service_id,
+            hashes,
+            entries,
+            Some(domain_bit(domain)),
+            progress,
+        )
     }
 
     /// Shared implementation of the two file-scoped merges.
@@ -2879,12 +3264,38 @@ impl Db {
     /// only for that domain's rows. In the `Some` case a removal clears the bit
     /// rather than deleting the row outright, and rows are reaped only once no
     /// domain supplies them.
+    ///
+    /// `progress` is an optional per-stride callback; `None` is byte-identical
+    /// to the pre-#270 behaviour (#270).
     fn merge_for_files_masked(
         &self,
         service_id: i64,
         hashes: &[Hash],
         entries: TaggedEntries<'_>,
         bit: Option<i64>,
+        progress: Option<&mut dyn FnMut(MergeProgress)>,
+    ) -> Result<MergeStats> {
+        self.merge_for_files_masked_stride(
+            service_id,
+            hashes,
+            entries,
+            bit,
+            progress,
+            APPLY_PROGRESS_STRIDE,
+        )
+    }
+
+    /// Stride-parameterised core of [`merge_for_files_masked`]. The `stride`
+    /// parameter overrides [`APPLY_PROGRESS_STRIDE`]; used in tests to drive a
+    /// small number of files through more callback ticks without a huge fixture.
+    fn merge_for_files_masked_stride(
+        &self,
+        service_id: i64,
+        hashes: &[Hash],
+        entries: TaggedEntries<'_>,
+        bit: Option<i64>,
+        mut progress: Option<&mut dyn FnMut(MergeProgress)>,
+        stride: usize,
     ) -> Result<MergeStats> {
         // `None` writes the native bit and treats every row as in scope, which
         // reproduces the pre-#151 behaviour exactly.
@@ -2902,18 +3313,37 @@ impl Db {
         let mut origin_cache: std::collections::HashMap<String, i64> =
             std::collections::HashMap::new();
 
-        // First pass: resolve file ids and intern tag ids for every entry in
+        let total = hashes.len() as u64;
+        // stride > 0 is guaranteed by APPLY_PROGRESS_STRIDE; tests may pass a
+        // small override via merge_for_files_masked_stride.
+        let stride = stride.max(1);
+
+        // Pass 1: resolve file ids and intern tag ids for every entry in
         // `requested`. Doing this once avoids a second `file_id_by_hash` lookup
         // in the diff loop below. Origin is recorded per (file_id, tag_id) so it
         // can be carried into the net-new INSERT without a second pass over entries.
         let mut resolved: HashMap<&Hash, i64> = HashMap::new();
         let mut new_tags_by_file: HashMap<i64, HashSet<i64>> = HashMap::new();
         let mut new_origin_by_file_tag: HashMap<(i64, i64), Option<i64>> = HashMap::new();
+        let mut interning_done: u64 = 0;
         for (hash, tags) in entries {
             if !requested.contains(hash) {
                 continue;
             }
             let Some(file_id) = self.file_id_by_hash(hash)? else {
+                // Count even entries absent from the library so stride ticks stay
+                // proportional to entries processed (not files found).
+                interning_done += 1;
+                if interning_done % stride as u64 == 0 {
+                    if let Some(ref mut p) = progress {
+                        p(MergeProgress {
+                            files_done: interning_done,
+                            files_total: total,
+                            mappings: stats.mappings,
+                            sub: MergeSub::Interning,
+                        });
+                    }
+                }
                 continue;
             };
             resolved.insert(hash, file_id);
@@ -2929,17 +3359,54 @@ impl Db {
                 tag_ids.insert(tag_id);
             }
             new_tags_by_file.insert(file_id, tag_ids);
+            interning_done += 1;
+            if interning_done % stride as u64 == 0 {
+                if let Some(ref mut p) = progress {
+                    p(MergeProgress {
+                        files_done: interning_done,
+                        files_total: total,
+                        mappings: stats.mappings,
+                        sub: MergeSub::Interning,
+                    });
+                }
+            }
+        }
+        // Unconditional final tick for pass 1 — always fires, even if interning_done
+        // is an exact stride multiple (then the last mid-loop tick already fired
+        // and this final call is a duplicate; callers must be idempotent at the
+        // boundary, but the spec requires the final call be unconditional).
+        if let Some(ref mut p) = progress {
+            p(MergeProgress {
+                files_done: interning_done,
+                files_total: total,
+                mappings: stats.mappings,
+                sub: MergeSub::Interning,
+            });
         }
 
-        // Second pass: for each requested hash, diff current vs new and apply.
+        // Pass 2: for each requested hash, diff current vs new and apply.
         // Re-use the resolved file id from the first pass; fall back to a DB
         // lookup only for hashes that appeared in `hashes` but not in `entries`.
+        let mut writing_done: u64 = 0;
         for hash in hashes {
             let file_id = match resolved.get(hash) {
                 Some(&fid) => fid,
                 None => match self.file_id_by_hash(hash)? {
                     Some(fid) => fid,
-                    None => continue,
+                    None => {
+                        writing_done += 1;
+                        if writing_done % stride as u64 == 0 {
+                            if let Some(ref mut p) = progress {
+                                p(MergeProgress {
+                                    files_done: writing_done,
+                                    files_total: total,
+                                    mappings: stats.mappings,
+                                    sub: MergeSub::Writing,
+                                });
+                            }
+                        }
+                        continue;
+                    }
                 },
             };
             let new_tag_ids = new_tags_by_file.get(&file_id).cloned().unwrap_or_default();
@@ -3032,6 +3499,27 @@ impl Db {
                     params![service_id, file_id],
                 )?;
             }
+
+            writing_done += 1;
+            if writing_done % stride as u64 == 0 {
+                if let Some(ref mut p) = progress {
+                    p(MergeProgress {
+                        files_done: writing_done,
+                        files_total: total,
+                        mappings: stats.mappings,
+                        sub: MergeSub::Writing,
+                    });
+                }
+            }
+        }
+        // Unconditional final tick for pass 2 (#270).
+        if let Some(ref mut p) = progress {
+            p(MergeProgress {
+                files_done: writing_done,
+                files_total: total,
+                mappings: stats.mappings,
+                sub: MergeSub::Writing,
+            });
         }
 
         tx.commit()?;
@@ -4574,7 +5062,11 @@ impl Db {
                     }
                     _ => self.system_files_matching(p)?,
                 },
-                Predicate::Not(..) | Predicate::NotWild(..) | Predicate::NotSystem(_) => continue,
+                Predicate::Text(q) => self.search_notes(q)?,
+                Predicate::Not(..)
+                | Predicate::NotWild(..)
+                | Predicate::NotSystem(_)
+                | Predicate::NotText(_) => continue,
             };
             matched = Some(match matched {
                 Some(acc) => &acc & &set,
@@ -4614,6 +5106,11 @@ impl Db {
                         _ => self.system_files_matching(p)?,
                     };
                     for id in ids {
+                        result.remove(&id);
+                    }
+                }
+                Predicate::NotText(q) => {
+                    for id in self.search_notes(q)? {
                         result.remove(&id);
                     }
                 }
@@ -7054,6 +7551,42 @@ fn fragment_matches(name: &Tag, ns: Option<&str>, sub: &str, mode: CompletionMod
         CompletionMode::Prefix => name.subtag.starts_with(sub),
         CompletionMode::Substring => name.subtag.contains(sub),
     }
+}
+
+/// Sanitize user-supplied text into a safe FTS5 MATCH query string.
+///
+/// Each whitespace-separated token is wrapped in double-quotes so that FTS5
+/// operators (`AND`, `OR`, `NEAR`, `*`, `"`) and unbalanced parentheses cannot
+/// inject syntax or cause a parse error.  A trailing `*` on the raw token is
+/// honored as a prefix query (placed *outside* the quotes per FTS5 syntax);
+/// everything else is treated literally inside the quoted form.
+///
+/// An empty or all-whitespace input returns an empty string; callers must skip
+/// a query if the result is empty.
+fn sanitize_fts_query(user_query: &str) -> String {
+    let tokens: Vec<&str> = user_query.split_whitespace().collect();
+    if tokens.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = tokens
+        .into_iter()
+        .map(|tok| {
+            let (prefix_query, literal) = if let Some(stripped) = tok.strip_suffix('*') {
+                (true, stripped)
+            } else {
+                (false, tok)
+            };
+            // Escape any double-quotes inside the literal by doubling them
+            // (FTS5 quoted-string rule).
+            let escaped = literal.replace('"', "\"\"");
+            if prefix_query {
+                format!("\"{}\"*", escaped)
+            } else {
+                format!("\"{}\"", escaped)
+            }
+        })
+        .collect();
+    parts.join(" ")
 }
 
 /// Current time as Unix seconds.
@@ -12509,6 +13042,238 @@ mod tests {
         );
     }
 
+    // ── apply-progress callback (#270) ──────────────────────────────────────
+
+    /// Shorthand for the `(hash, tag-list)` entry type used in merge helpers
+    /// throughout the progress/subset tests below.
+    type HashTagEntries = Vec<(Hash, Vec<(naiad_core::Tag, Option<String>)>)>;
+
+    /// Helper: an in-memory db with `n` files inserted into service `svc`.
+    fn progress_fixture(n: usize) -> (Db, i64, Vec<Hash>) {
+        use naiad_core::{FileRecord, hash_bytes};
+        let db = Db::open_in_memory().unwrap();
+        let svc = db.add_shared_service("ptr", "http://x", None).unwrap();
+        let marker = db.next_scan_marker().unwrap();
+        let hashes: Vec<Hash> = (0..n)
+            .map(|i| hash_bytes(format!("progress-file-{i}").as_bytes()))
+            .collect();
+        for (i, h) in hashes.iter().enumerate() {
+            db.insert_file(
+                &FileRecord::new(*h, format!("/lib/{i}").into(), 1, Some(1)),
+                marker,
+            )
+            .unwrap();
+        }
+        (db, svc, hashes)
+    }
+
+    /// Test 1 (#270): progress callback fires at the right cadence.
+    /// With `stride = 4` and `4*4 + 3 = 19` files:
+    /// - Pass 1 (Interning): ticks at 4, 8, 12, 16 + final at 19 → 5 calls.
+    /// - Pass 2 (Writing):   ticks at 4, 8, 12, 16 + final at 19 → 5 calls.
+    ///
+    /// Total = 10 calls. `done` is monotonic and the final `done == total`.
+    #[test]
+    fn progress_callback_fires_at_stride_cadence() {
+        use naiad_core::Tag;
+        const STRIDE: usize = 4;
+        let n = 4 * STRIDE + 3; // 19 files
+        let (db, svc, hashes) = progress_fixture(n);
+        // All files have one tag each.
+        let entries: HashTagEntries = hashes
+            .iter()
+            .map(|h| (*h, vec![(Tag::parse("t:x").unwrap(), None)]))
+            .collect();
+
+        let mut calls: Vec<MergeProgress> = Vec::new();
+        let stats = db
+            .merge_for_files_masked_stride(
+                svc,
+                &hashes,
+                &entries,
+                Some(domain_bit("blake3")),
+                Some(&mut |p: MergeProgress| calls.push(p)),
+                STRIDE,
+            )
+            .unwrap();
+
+        let interning: Vec<_> = calls
+            .iter()
+            .filter(|p| p.sub == MergeSub::Interning)
+            .collect();
+        let writing: Vec<_> = calls
+            .iter()
+            .filter(|p| p.sub == MergeSub::Writing)
+            .collect();
+
+        // 4 mid-loop + 1 final per pass.
+        assert_eq!(interning.len(), 5, "interning: 4 mid + 1 final");
+        assert_eq!(writing.len(), 5, "writing: 4 mid + 1 final");
+
+        // done is monotonic.
+        for w in interning.windows(2) {
+            assert!(w[0].files_done <= w[1].files_done, "interning monotonic");
+        }
+        for w in writing.windows(2) {
+            assert!(w[0].files_done <= w[1].files_done, "writing monotonic");
+        }
+
+        // Final tick carries the true total.
+        let last_i = interning.last().unwrap();
+        let last_w = writing.last().unwrap();
+        assert_eq!(last_i.files_total, n as u64);
+        assert_eq!(last_w.files_total, n as u64);
+        assert_eq!(last_w.files_done, n as u64, "writing final done == total");
+
+        // Final writing tick carries the correct mapping count.
+        assert_eq!(
+            last_w.mappings, stats.mappings,
+            "final mappings match stats"
+        );
+    }
+
+    /// Test 2 (#270): `progress = None` is byte-identical to the pre-#270
+    /// behaviour. Run the same merge with and without a callback; the returned
+    /// `MergeStats` must be equal, and the load-bearing SQL is unchanged.
+    #[test]
+    fn progress_none_behavior_unchanged() {
+        use naiad_core::Tag;
+        let n = 10;
+        let (db1, svc1, hashes) = progress_fixture(n);
+        let (db2, svc2, _) = {
+            // Insert the same files into a second db for the baseline.
+            use naiad_core::FileRecord;
+            let db = Db::open_in_memory().unwrap();
+            let svc = db.add_shared_service("ptr", "http://x", None).unwrap();
+            let marker = db.next_scan_marker().unwrap();
+            for (i, h) in hashes.iter().enumerate() {
+                db.insert_file(
+                    &FileRecord::new(*h, format!("/lib/{i}").into(), 1, Some(1)),
+                    marker,
+                )
+                .unwrap();
+            }
+            (db, svc, ())
+        };
+        let entries: HashTagEntries = hashes
+            .iter()
+            .map(|h| (*h, vec![(Tag::parse("t:y").unwrap(), None)]))
+            .collect();
+
+        // With callback (progress = Some).
+        let mut recorded = Vec::new();
+        let with_progress = db1
+            .merge_pulled_mappings_for_files_in_domain_with_progress(
+                svc1,
+                &hashes,
+                "blake3",
+                &entries,
+                Some(&mut |p: MergeProgress| recorded.push(p)),
+            )
+            .unwrap();
+
+        // Without callback (progress = None), same merge.
+        let without = db2
+            .merge_pulled_mappings_for_files_in_domain(svc2, &hashes, "blake3", &entries)
+            .unwrap();
+
+        assert_eq!(
+            with_progress, without,
+            "stats identical with and without callback"
+        );
+        assert!(!recorded.is_empty(), "callback was called at least once");
+    }
+
+    /// Test 3 (#270): covered-subset apply is correct and idempotent (#270 §5.3).
+    /// Merging a subset of hashes, then the complement, yields the same result
+    /// as a single full merge. Files in the un-fetched subset are NOT retracted
+    /// when only a partial subset is applied. Re-applying an overlap is a no-op.
+    #[test]
+    fn covered_subset_apply_correct_and_idempotent() {
+        use naiad_core::Tag;
+
+        // Two files: a and b. We'll apply a subset containing only `a`, then `b`.
+        let (db, svc, hashes) = progress_fixture(2);
+        let a = hashes[0];
+        let b = hashes[1];
+
+        let tag_a = Tag::parse("t:only-a").unwrap();
+        let tag_b = Tag::parse("t:only-b").unwrap();
+        let entries_a: HashTagEntries = vec![(a, vec![(tag_a.clone(), None)])];
+        let entries_b: HashTagEntries = vec![(b, vec![(tag_b.clone(), None)])];
+        let entries_all: HashTagEntries = vec![
+            (a, vec![(tag_a.clone(), None)]),
+            (b, vec![(tag_b.clone(), None)]),
+        ];
+
+        // Step 1: merge only file `a`'s subset. File `b` is not in `hashes`, so
+        // it must be untouched — authoritative only for the requested subset.
+        db.merge_pulled_mappings_for_files_in_domain(svc, &[a], "blake3", &entries_a)
+            .unwrap();
+        let fid_b = db.file_id_by_hash(&b).unwrap().unwrap();
+        assert_eq!(
+            db.tags_of(fid_b).unwrap().len(),
+            0,
+            "b is untouched after a-only merge"
+        );
+
+        // Step 2: merge only file `b`'s subset.
+        db.merge_pulled_mappings_for_files_in_domain(svc, &[b], "blake3", &entries_b)
+            .unwrap();
+
+        // Both files should now have their respective tags.
+        let fid_a = db.file_id_by_hash(&a).unwrap().unwrap();
+        let a_tags: Vec<String> = db
+            .tags_of(fid_a)
+            .unwrap()
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        let b_tags: Vec<String> = db
+            .tags_of(fid_b)
+            .unwrap()
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        assert_eq!(
+            a_tags,
+            vec!["t:only-a"],
+            "a has its tag after subset merges"
+        );
+        assert_eq!(
+            b_tags,
+            vec!["t:only-b"],
+            "b has its tag after subset merges"
+        );
+
+        // Step 3: compare with a reference db that did a single full merge.
+        let (db2, svc2, hashes2) = progress_fixture(2);
+        db2.merge_pulled_mappings_for_files_in_domain(svc2, &hashes2, "blake3", &entries_all)
+            .unwrap();
+        let fid_a2 = db2.file_id_by_hash(&hashes2[0]).unwrap().unwrap();
+        let fid_b2 = db2.file_id_by_hash(&hashes2[1]).unwrap().unwrap();
+        let a_tags2: Vec<String> = db2
+            .tags_of(fid_a2)
+            .unwrap()
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        let b_tags2: Vec<String> = db2
+            .tags_of(fid_b2)
+            .unwrap()
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        assert_eq!(a_tags, a_tags2, "subset union == full merge for a");
+        assert_eq!(b_tags, b_tags2, "subset union == full merge for b");
+
+        // Step 4: re-apply overlap is idempotent (zero net change).
+        let again = db
+            .merge_pulled_mappings_for_files_in_domain(svc, &[a], "blake3", &entries_a)
+            .unwrap();
+        assert_eq!(again.mappings, 0, "re-apply of same subset is a no-op");
+    }
+
     #[test]
     fn relation_completion_merges_alias_counts() {
         let db = Db::open_in_memory().unwrap();
@@ -13964,7 +14729,596 @@ mod tests {
             staged_has_origin, 0,
             "staged_mappings must not gain origin_id"
         );
+        // urls table exists.
+        let urls_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'urls'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(urls_exists, 1, "urls table must exist (migration 0040)");
+        // file_urls table exists.
+        let file_urls_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'file_urls'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            file_urls_exists, 1,
+            "file_urls table must exist (migration 0040)"
+        );
+        // file_urls.origin_id column exists.
+        let file_urls_has_origin: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('file_urls') WHERE name = 'origin_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            file_urls_has_origin, 1,
+            "file_urls must have an origin_id column"
+        );
+        // file_notes table exists.
+        let file_notes_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'file_notes'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            file_notes_exists, 1,
+            "file_notes table must exist (migration 0041)"
+        );
+        // file_notes_fts virtual table exists.
+        let fts_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'file_notes_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            fts_exists, 1,
+            "file_notes_fts virtual table must exist (migration 0041)"
+        );
+        // file_notes.origin_id column exists.
+        let file_notes_has_origin: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('file_notes') WHERE name = 'origin_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            file_notes_has_origin, 1,
+            "file_notes must have an origin_id column"
+        );
+        // The global "no index names origin_id" assertion still holds (idx tested above).
         assert!(MIGRATIONS.validate().is_ok());
+    }
+
+    // ── Known-URLs store tests (#266, M2) ─────────────────────────────────────
+
+    #[test]
+    fn intern_url_is_idempotent() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.intern_url("https://example.com/posts/1").unwrap();
+        let b = db.intern_url("https://example.com/posts/1").unwrap();
+        assert_eq!(a, b, "same URL must intern to the same id");
+        let count: i64 = db
+            .raw_conn_for_test()
+            .query_row("SELECT COUNT(*) FROM urls", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            count, 1,
+            "exactly one urls row after two interns of the same URL"
+        );
+    }
+
+    #[test]
+    fn add_file_url_insert_only_conflict_behavior() {
+        let db = Db::open_in_memory().unwrap();
+        // Insert a file.
+        let (blake, _) = naiad_core::hash_reader_dual(&b"urltest"[..]).unwrap();
+        let rec =
+            naiad_core::FileRecord::new(blake, std::path::PathBuf::from("urltest.jpg"), 1, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        let origin_a = db.intern_origin("origin-a").unwrap();
+        let origin_b = db.intern_origin("origin-b").unwrap();
+        let url_id = db.intern_url("https://example.com/posts/42").unwrap();
+
+        // First insert: should succeed.
+        let inserted = db
+            .add_file_url_with_origin(file_id, url_id, Some(origin_a))
+            .unwrap();
+        assert!(inserted, "first insert must return true");
+
+        // Second insert with a different origin: no-op, first origin preserved.
+        let inserted2 = db
+            .add_file_url_with_origin(file_id, url_id, Some(origin_b))
+            .unwrap();
+        assert!(!inserted2, "re-insert must return false (no-op)");
+
+        // Confirm first origin is still there.
+        let origin_id: i64 = db
+            .raw_conn_for_test()
+            .query_row(
+                "SELECT origin_id FROM file_urls WHERE file_id = ?1 AND url_id = ?2",
+                rusqlite::params![file_id, url_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            origin_id, origin_a,
+            "first-writer-wins: origin must not change on conflict"
+        );
+    }
+
+    #[test]
+    fn list_file_urls_round_trip() {
+        let db = Db::open_in_memory().unwrap();
+        let (blake, _) = naiad_core::hash_reader_dual(&b"listurltest"[..]).unwrap();
+        let rec = naiad_core::FileRecord::new(blake, std::path::PathBuf::from("list.jpg"), 1, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+        let origin_id = db.intern_origin("e621").unwrap();
+
+        let url1 = "https://e621.net/posts/1";
+        let url2 = "https://twitter.com/artist/status/2";
+        let uid1 = db.intern_url(url1).unwrap();
+        let uid2 = db.intern_url(url2).unwrap();
+        db.add_file_url_with_origin(file_id, uid1, Some(origin_id))
+            .unwrap();
+        db.add_file_url_with_origin(file_id, uid2, None).unwrap();
+
+        let rows = db.list_file_urls(file_id).unwrap();
+        assert_eq!(rows.len(), 2, "must return both URLs");
+        // Find each by url text.
+        let found1 = rows.iter().find(|(u, _)| u == url1).unwrap();
+        let found2 = rows.iter().find(|(u, _)| u == url2).unwrap();
+        assert_eq!(
+            found1.1.as_deref(),
+            Some("e621"),
+            "url1 must carry the origin"
+        );
+        assert_eq!(found2.1, None, "url2 with null origin_id must give None");
+    }
+
+    // ── URL undo helpers (#268, M1) ──────────────────────────────────────────
+
+    #[test]
+    fn remove_file_url_deletes_only_the_row() {
+        let db = Db::open_in_memory().unwrap();
+        let fid = note_test_file(&db, b"remove-url-aa");
+        let uid = db.intern_url("https://e621.net/posts/1").unwrap();
+        assert!(db.add_file_url_with_origin(fid, uid, None).unwrap());
+        // Absent pair → 0.
+        assert_eq!(db.remove_file_url(fid, uid + 999).unwrap(), 0);
+        // Present pair → 1, association gone, intern row survives.
+        assert_eq!(db.remove_file_url(fid, uid).unwrap(), 1);
+        assert!(db.list_file_urls(fid).unwrap().is_empty());
+        assert_eq!(db.intern_url("https://e621.net/posts/1").unwrap(), uid);
+    }
+
+    // ── File-notes store tests (#267, M4) ────────────────────────────────────
+
+    fn note_test_file(db: &Db, seed: &[u8]) -> i64 {
+        let (blake, _) = naiad_core::hash_reader_dual(seed).unwrap();
+        let rec =
+            naiad_core::FileRecord::new(blake, std::path::PathBuf::from("note_test.jpg"), 1, None);
+        db.insert_file(&rec, 1).unwrap();
+        db.file_id_by_hash(&blake).unwrap().unwrap()
+    }
+
+    #[test]
+    fn upsert_file_note_replace_on_rewrite() {
+        let db = Db::open_in_memory().unwrap();
+        let file_id = note_test_file(&db, b"note-upsert");
+
+        db.upsert_file_note(file_id, "description", "original body", None)
+            .unwrap();
+        // Rewrite with new body — must replace.
+        db.upsert_file_note(file_id, "description", "updated body", None)
+            .unwrap();
+
+        let rows = db.list_file_notes(file_id).unwrap();
+        assert_eq!(rows.len(), 1, "must have exactly one note after rewrite");
+        assert_eq!(rows[0].0, "description");
+        assert_eq!(rows[0].1, "updated body", "body must be replaced");
+    }
+
+    // ── Note raw-read undo helper (#268, M1) ─────────────────────────────────
+
+    #[test]
+    fn file_note_raw_returns_body_and_origin_name() {
+        let db = Db::open_in_memory().unwrap();
+        let fid = note_test_file(&db, b"file-note-raw-bb");
+        let oid = db.intern_origin("e621").unwrap();
+        db.upsert_file_note(fid, "ocr", "hello", Some(oid)).unwrap();
+        assert_eq!(
+            db.file_note_raw(fid, "ocr").unwrap(),
+            Some(("hello".to_string(), Some("e621".to_string()))),
+        );
+        assert_eq!(db.file_note_raw(fid, "absent").unwrap(), None);
+        // Manual note → NULL origin → None name.
+        db.upsert_file_note(fid, "manual", "x", None).unwrap();
+        assert_eq!(
+            db.file_note_raw(fid, "manual").unwrap(),
+            Some(("x".to_string(), None))
+        );
+    }
+
+    #[test]
+    fn delete_file_note_removes_row() {
+        let db = Db::open_in_memory().unwrap();
+        let file_id = note_test_file(&db, b"note-delete");
+
+        db.upsert_file_note(file_id, "ocr", "some text", None)
+            .unwrap();
+        let deleted = db.delete_file_note(file_id, "ocr").unwrap();
+        assert!(deleted, "delete must return true when a row existed");
+
+        let rows = db.list_file_notes(file_id).unwrap();
+        assert!(rows.is_empty(), "no notes must remain after delete");
+
+        // Delete again — must return false (no row).
+        let deleted2 = db.delete_file_note(file_id, "ocr").unwrap();
+        assert!(!deleted2, "delete must return false when no row existed");
+    }
+
+    #[test]
+    fn list_file_notes_round_trip() {
+        let db = Db::open_in_memory().unwrap();
+        let file_id = note_test_file(&db, b"note-list");
+        let origin_id = db.intern_origin("fixture").unwrap();
+
+        db.upsert_file_note(file_id, "description", "body one", Some(origin_id))
+            .unwrap();
+        db.upsert_file_note(file_id, "ocr", "body two", None)
+            .unwrap();
+
+        let rows = db.list_file_notes(file_id).unwrap();
+        assert_eq!(rows.len(), 2, "both notes must be listed");
+        // Ordered by key.
+        assert_eq!(rows[0].0, "description");
+        assert_eq!(rows[0].1, "body one");
+        assert_eq!(rows[0].2.as_deref(), Some("fixture"));
+        assert_eq!(rows[1].0, "ocr");
+        assert_eq!(rows[1].1, "body two");
+        assert_eq!(rows[1].2, None);
+    }
+
+    #[test]
+    fn search_notes_fts_basic_match() {
+        let db = Db::open_in_memory().unwrap();
+        let file_id = note_test_file(&db, b"note-fts-basic");
+
+        db.upsert_file_note(file_id, "description", "painting with solvents", None)
+            .unwrap();
+
+        let hits = db.search_notes("solvent").unwrap();
+        assert!(hits.contains(&file_id), "file must be found by exact stem");
+    }
+
+    #[test]
+    fn search_notes_fts_porter_stemmer() {
+        let db = Db::open_in_memory().unwrap();
+        let file_id = note_test_file(&db, b"note-fts-stem");
+
+        // Body contains "running"; query is "run" — porter stemmer must match.
+        db.upsert_file_note(file_id, "ocr", "the artist was running late", None)
+            .unwrap();
+
+        let hits = db.search_notes("running").unwrap();
+        assert!(hits.contains(&file_id), "stemmed query must match");
+
+        let hits2 = db.search_notes("run").unwrap();
+        assert!(hits2.contains(&file_id), "stem root must also match");
+    }
+
+    #[test]
+    fn search_notes_fts_remove_diacritics() {
+        let db = Db::open_in_memory().unwrap();
+        let file_id = note_test_file(&db, b"note-fts-diacritics");
+
+        db.upsert_file_note(file_id, "description", "café au lait", None)
+            .unwrap();
+
+        let hits = db.search_notes("cafe").unwrap();
+        assert!(
+            hits.contains(&file_id),
+            "diacritic-stripped query must match"
+        );
+    }
+
+    #[test]
+    fn search_notes_fts_update_reindexes() {
+        let db = Db::open_in_memory().unwrap();
+        let file_id = note_test_file(&db, b"note-fts-update");
+
+        db.upsert_file_note(file_id, "description", "old term here", None)
+            .unwrap();
+        // After rewrite the old term must no longer match; new term must.
+        db.upsert_file_note(file_id, "description", "new content entirely", None)
+            .unwrap();
+
+        let old_hits = db.search_notes("old").unwrap();
+        assert!(
+            !old_hits.contains(&file_id),
+            "old term must not match after body update"
+        );
+
+        let new_hits = db.search_notes("content").unwrap();
+        assert!(
+            new_hits.contains(&file_id),
+            "new term must match after body update"
+        );
+    }
+
+    #[test]
+    fn search_notes_fts_delete_removes_from_index() {
+        let db = Db::open_in_memory().unwrap();
+        let file_id = note_test_file(&db, b"note-fts-delete");
+
+        db.upsert_file_note(file_id, "description", "unique vanishing term xyzzy", None)
+            .unwrap();
+        db.delete_file_note(file_id, "description").unwrap();
+
+        let hits = db.search_notes("xyzzy").unwrap();
+        assert!(
+            !hits.contains(&file_id),
+            "deleted note must not appear in FTS results"
+        );
+    }
+
+    #[test]
+    fn search_notes_sanitizes_quotes_and_operators() {
+        let db = Db::open_in_memory().unwrap();
+        let file_id = note_test_file(&db, b"note-fts-sanitize");
+
+        db.upsert_file_note(file_id, "description", "hello world", None)
+            .unwrap();
+
+        // These must not panic or return an error even though they contain
+        // FTS5 operators, quotes, unbalanced parens, etc.
+        let cases = [
+            "\"unclosed",
+            "(unbalanced",
+            "AND OR NOT",
+            "*wildcard",
+            "a\" OR \"b",
+            ")",
+            "word AND another",
+            // Inputs that sanitize to an empty-content or empty-prefix term —
+            // must not produce an invalid MATCH like an empty query or `""*`.
+            "*",
+            "**",
+            "\"",
+            "\"*",
+            "\"\"",
+            "foo* *",
+        ];
+        for case in cases {
+            let result = db.search_notes(case);
+            assert!(
+                result.is_ok(),
+                "sanitized query must not error for: {case:?}"
+            );
+        }
+
+        // A query that literally matches "hello" must still find the file.
+        let hits = db.search_notes("hello").unwrap();
+        assert!(hits.contains(&file_id), "normal query must still work");
+    }
+
+    // --- text: predicate integration (M5) ------------------------------------
+
+    /// Thin helper: insert a file and a note, return the file_id.
+    fn file_with_note(db: &Db, seed: &[u8], name: &str, note_key: &str, note_body: &str) -> i64 {
+        let file_id = note_test_file(db, seed);
+        // Rename the path so result_hashes works with named files if needed.
+        let _ = name; // name unused in file_id path; seed uniquifies the hash
+        db.upsert_file_note(file_id, note_key, note_body, None)
+            .unwrap();
+        file_id
+    }
+
+    #[test]
+    fn search_text_predicate_finds_matching_file() {
+        let db = Db::open_in_memory().unwrap();
+        let a = file_with_note(
+            &db,
+            b"text-search-a",
+            "a.png",
+            "description",
+            "solvent dissolves paint",
+        );
+        let _b = file_with_note(
+            &db,
+            b"text-search-b",
+            "b.png",
+            "description",
+            "no matching content here",
+        );
+
+        let q = Query {
+            predicates: vec![Predicate::Text("solvent".into())],
+        };
+        let results = db
+            .search(&q, ReadScope::LocalOnly, Expansion::Expanded)
+            .unwrap();
+        let ids: HashSet<i64> = results
+            .iter()
+            .map(|f| db.file_id_by_hash(&f.hash).unwrap().unwrap())
+            .collect();
+        assert!(
+            ids.contains(&a),
+            "file with matching note must appear in text: results"
+        );
+        assert_eq!(ids.len(), 1, "only the matching file must appear");
+    }
+
+    #[test]
+    fn search_text_predicate_no_match() {
+        let db = Db::open_in_memory().unwrap();
+        let _a = file_with_note(
+            &db,
+            b"text-nomatch-a",
+            "a.png",
+            "description",
+            "completely unrelated",
+        );
+
+        let q = Query {
+            predicates: vec![Predicate::Text("xyzzy".into())],
+        };
+        let results = db
+            .search(&q, ReadScope::LocalOnly, Expansion::Expanded)
+            .unwrap();
+        assert!(
+            results.is_empty(),
+            "text: against no match must return empty"
+        );
+    }
+
+    #[test]
+    fn search_text_and_tag_conjunction() {
+        let db = Db::open_in_memory().unwrap();
+        let svc = db.local_service_id().unwrap();
+        let a = note_test_file(&db, b"text-tag-a");
+        let b = note_test_file(&db, b"text-tag-b");
+        let c = note_test_file(&db, b"text-tag-c");
+
+        // a: has the tag and note; b: tag only; c: note only.
+        let tid = db
+            .intern_tag(&Tag::parse("character:samus").unwrap())
+            .unwrap();
+        db.add_mapping(a, tid, svc).unwrap();
+        db.add_mapping(b, tid, svc).unwrap();
+        db.upsert_file_note(a, "description", "solvent content", None)
+            .unwrap();
+        db.upsert_file_note(c, "description", "solvent content", None)
+            .unwrap();
+
+        let q = Query {
+            predicates: vec![
+                Predicate::Tag(Tag::parse("character:samus").unwrap(), MatchMode::Expanded),
+                Predicate::Text("solvent".into()),
+            ],
+        };
+        let results = db
+            .search(&q, ReadScope::LocalOnly, Expansion::Expanded)
+            .unwrap();
+        let ids: HashSet<i64> = results
+            .iter()
+            .map(|f| db.file_id_by_hash(&f.hash).unwrap().unwrap())
+            .collect();
+        assert!(
+            ids.contains(&a),
+            "file with both tag and note must be in results"
+        );
+        assert!(!ids.contains(&b), "file with only tag must be excluded");
+        assert!(!ids.contains(&c), "file with only note must be excluded");
+    }
+
+    #[test]
+    fn search_not_text_predicate_subtracts() {
+        let db = Db::open_in_memory().unwrap();
+        let a = file_with_note(&db, b"not-text-a", "a.png", "description", "matching body");
+        let b = note_test_file(&db, b"not-text-b");
+
+        // Without negation: both files are in the universe (no positive predicate).
+        // With -text:matching: only `b` should survive.
+        let q = Query {
+            predicates: vec![Predicate::NotText("matching".into())],
+        };
+        let results = db
+            .search(&q, ReadScope::LocalOnly, Expansion::Expanded)
+            .unwrap();
+        let ids: HashSet<i64> = results
+            .iter()
+            .map(|f| db.file_id_by_hash(&f.hash).unwrap().unwrap())
+            .collect();
+        assert!(!ids.contains(&a), "file matching -text: must be subtracted");
+        assert!(ids.contains(&b), "file not matching -text: must remain");
+    }
+
+    #[test]
+    fn search_text_stemmed_match() {
+        // Porter stemmer: "painting" matches query "paint".
+        let db = Db::open_in_memory().unwrap();
+        let a = file_with_note(
+            &db,
+            b"text-stem-a",
+            "a.png",
+            "description",
+            "she was painting",
+        );
+
+        let q = Query {
+            predicates: vec![Predicate::Text("paint".into())],
+        };
+        let results = db
+            .search(&q, ReadScope::LocalOnly, Expansion::Expanded)
+            .unwrap();
+        let ids: HashSet<i64> = results
+            .iter()
+            .map(|f| db.file_id_by_hash(&f.hash).unwrap().unwrap())
+            .collect();
+        assert!(
+            ids.contains(&a),
+            "porter stemmer: 'paint' must match 'painting'"
+        );
+    }
+
+    #[test]
+    fn search_text_hostile_input_safe() {
+        // Hostile FTS5 syntax must not cause errors.
+        let db = Db::open_in_memory().unwrap();
+        let _a = file_with_note(&db, b"text-hostile", "a.png", "description", "hello world");
+
+        let hostile_inputs = ["\"unclosed", "(unbalanced", "AND OR NOT", "*", "a\" OR \"b"];
+        for input in hostile_inputs {
+            let q = Query {
+                predicates: vec![Predicate::Text(input.into())],
+            };
+            let result = db.search(&q, ReadScope::LocalOnly, Expansion::Expanded);
+            assert!(
+                result.is_ok(),
+                "hostile text: query must not error: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_text_note_never_in_tag_completion() {
+        // A note body must not appear as a tag completion candidate.
+        let db = Db::open_in_memory().unwrap();
+        let _a = file_with_note(
+            &db,
+            b"text-autocomplete",
+            "a.png",
+            "description",
+            "solvent dissolves paint commission 2021",
+        );
+
+        // Tag completion queries the tags table; note text never enters it.
+        let n: i64 = db
+            .raw_conn_for_test()
+            .query_row(
+                "SELECT COUNT(*) FROM tags WHERE subtag LIKE '%solvent%' OR namespace LIKE '%solvent%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "note body text must not appear in the tags table");
     }
 
     #[test]

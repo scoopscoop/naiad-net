@@ -65,6 +65,17 @@
     return categoryOf(tag, categories.list)?.color ?? OTHER_COLOR;
   }
   const shortHash = $derived(file.hash.slice(0, 12));
+  const extrasLabel = $derived(
+    [
+      row.urls.length ? `+${row.urls.length} URL${row.urls.length === 1 ? '' : 'S'}` : '',
+      row.notes.length ? `${row.notes.length} NOTE${row.notes.length === 1 ? '' : 'S'}` : '',
+    ].filter(Boolean).join(' · '),
+  );
+  const extrasTitle = $derived(
+    row.capturedFrom
+      ? `Captured from ${row.capturedFrom} — applied with the tags`
+      : 'Captured — applied with the tags',
+  );
 
   // Delay/hold primitive: fast methods never flash the spinner (150ms delay,
   // 300ms hold — same thresholds as the shared pending primitive).
@@ -128,6 +139,9 @@
         <span class="known" title="Already on this file — not re-applied"
           >{row.knownAllCount} already present</span
         >
+      {/if}
+      {#if row.urls.length > 0 || row.notes.length > 0}
+        <span class="extras" title={extrasTitle}>{extrasLabel}</span>
       {/if}
     {/if}
   </div>
@@ -193,7 +207,8 @@
     font: 500 11.5px/1.4 var(--mono);
     color: var(--text-faint);
   }
-  .known {
+  .known,
+  .extras {
     font: 500 11px/1 var(--mono);
     color: var(--text-mute);
     padding: 0 7px;

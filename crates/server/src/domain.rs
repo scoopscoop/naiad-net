@@ -1634,17 +1634,14 @@ mod tests {
     // ── multi-sidecar union tests (#264 R3) ────────────────────────────────────
 
     /// Build an attribution sidecar with `(sha_hex → tags)` content and origin.
+    /// Uses attr-v2 inline text (merge_tag_texts) — the post-#273 production path.
     fn make_attribution(path: &std::path::Path, origin: &str, rows: &[(&str, &[&str])]) {
         use crate::bridge::sidecar::Sidecar;
         let sc = Sidecar::open_or_create_attribution(path, origin).unwrap();
-        let mut cache = std::collections::HashMap::new();
         for (sha_hex, tags) in rows {
             let hash: [u8; 32] = <[u8; 32]>::try_from(hex::decode(sha_hex).unwrap()).unwrap();
-            let ids: Vec<u64> = tags
-                .iter()
-                .map(|t| sc.intern_tag(&mut cache, t).unwrap())
-                .collect();
-            sc.merge_tag_ids(&hash, &ids).unwrap();
+            let owned: Vec<String> = tags.iter().map(|t| t.to_string()).collect();
+            sc.merge_tag_texts(&hash, &owned).unwrap();
         }
         sc.recompute_bridge_counts().unwrap();
     }

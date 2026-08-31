@@ -240,3 +240,43 @@ fn fa_filename_no_filenames_key_returns_empty() {
         "absent filenames key must yield empty tags, got: {val:?}"
     );
 }
+
+// ── M3: URL extraction tests ──────────────────────────────────────────────────
+
+/// M3: fa-filename is offline and never has a resolved submission id,
+/// so it must never emit a `urls` key — not even for a valid FA CDN filename.
+#[test]
+fn fa_filename_never_emits_urls() {
+    if !python3_available() {
+        eprintln!("skip: python3 not available");
+        return;
+    }
+    let host = make_fa_filename_host(HashMap::new());
+    // A valid FA CDN filename — the plugin emits artist: tag but no URL
+    // because there is no resolved submission id (the unix timestamp in the
+    // filename is the upload time, NOT the FA submission id).
+    let val = host
+        .call(
+            "tags_for",
+            serde_json::json!({
+                "file": {"blake3": "aa", "filenames": ["1466103868.artistname_original.jpg"]},
+                "runtime": {}
+            }),
+        )
+        .expect("tags_for failed");
+
+    // Must yield an artist tag.
+    let tags = val["tags"].as_array().expect("tags array");
+    assert!(
+        !tags.is_empty(),
+        "FA filename must yield artist tag, got: {val:?}"
+    );
+
+    // Must NOT yield a urls key (or must be empty).
+    let urls = &val["urls"];
+    let is_absent_or_empty = urls.is_null() || urls.as_array().is_some_and(|a| a.is_empty());
+    assert!(
+        is_absent_or_empty,
+        "fa-filename must not emit urls (no resolved submission id), got: {urls:?}"
+    );
+}

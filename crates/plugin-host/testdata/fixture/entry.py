@@ -161,10 +161,14 @@ def main():
             # Return a fixed tag set for the well-known sha256.
             if sha256 == "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899":
                 tags = ["character:test", "meta:fixture"]
+                urls = ["https://fixture.example.com/posts/1"]
+                notes = [{"key": "description", "body": "Fixture file description for testing."}]
             else:
                 tags = []
+                urls = []
+                notes = []
 
-            write({"id": req_id, "result": {"tags": tags}})
+            write({"id": req_id, "result": {"tags": tags, "urls": urls, "notes": notes}})
 
             if os.environ.get("FIXTURE_EXIT_AFTER_TAGS_FOR") == "1":
                 sys.exit(0)

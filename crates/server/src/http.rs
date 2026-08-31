@@ -625,7 +625,7 @@ async fn snapshot_handler(
             }
         }
         Ok(Err(e)) => {
-            tracing::error!(target: "http", error = %e, "snapshot: store error");
+            tracing::error!(target: "http", error = format!("{e:#}"), "snapshot: store error");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
         Err(e) => {
@@ -1003,7 +1003,7 @@ fn stream_snapshot_domain(
                 Err(e) => {
                     // Mid-scan store error: log server-side (may contain snapshot
                     // path), surface only a generic message to the client (#159).
-                    tracing::error!(target: "http", error = %e, "buckets: snapshot backend error during stream");
+                    tracing::error!(target: "http", error = format!("{e:#}"), "buckets: snapshot backend error during stream");
                     let trailer = StreamTrailer::Err {
                         err: "internal server error".to_string(),
                     };
@@ -1130,7 +1130,7 @@ fn stream_native_snapshot(
                         }
                         Err(e) => {
                             let scan_ms_f64 = scan_started.elapsed().as_secs_f64() * 1000.0;
-                            tracing::error!(target: "http", error = %e, "buckets: native store error during stream");
+                            tracing::error!(target: "http", error = format!("{e:#}"), "buckets: native store error during stream");
                             let trailer =
                                 StreamTrailer::Err { err: "internal server error".to_string() };
                             if let Some(bytes) = ndjson_line(&trailer) {
@@ -1167,7 +1167,7 @@ fn stream_native_snapshot(
                 }
             }
             Err(e) => {
-                tracing::error!(target: "http", error = %e, "buckets: read_snapshot error during stream");
+                tracing::error!(target: "http", error = format!("{e:#}"), "buckets: read_snapshot error during stream");
                 let trailer = StreamTrailer::Err {
                     err: "internal server error".to_string(),
                 };
@@ -1361,7 +1361,7 @@ async fn buckets_handler(
                 // Log the full error server-side (may contain the snapshot path and
                 // SQL detail). Return a bare 500 with no body so the client never
                 // sees filesystem paths — matching the native branch's behaviour (#159).
-                tracing::error!(target: "http", error = %e, "buckets: snapshot backend error");
+                tracing::error!(target: "http", error = format!("{e:#}"), "buckets: snapshot backend error");
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
             }
             Err(e) => {
@@ -5143,10 +5143,9 @@ mod tests {
         let extra_path = dir.path().join("fs.db");
         {
             let s = Sidecar::open_or_create_attribution(&extra_path, "fuzzysearch").unwrap();
-            let mut cache = std::collections::HashMap::new();
             for i in 0u8..7 {
-                let id = s.intern_tag(&mut cache, "artist:x").unwrap();
-                s.merge_tag_ids(&[i; 32], &[id]).unwrap();
+                s.merge_tag_texts(&[i; 32], &["artist:x".to_string()])
+                    .unwrap();
             }
             s.recompute_bridge_counts().unwrap();
         }

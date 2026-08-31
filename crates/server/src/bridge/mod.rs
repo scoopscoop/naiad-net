@@ -202,6 +202,16 @@ pub fn spawn_sidecar_follow(
                     return;
                 }
             };
+            // #265: attribution sidecars (sidecar_origin set) are read-only serve
+            // inputs via [bridge] extra_sidecars — they must never be PTR sync targets.
+            if let Err(e) = sidecar.guard_not_attribution(&state_db) {
+                tracing::error!(
+                    target: "bridge",
+                    error = %format!("{e:#}"),
+                    "sidecar follow: refusing to sync into attribution sidecar"
+                );
+                return;
+            }
             // #225: the serving RepoStore (relations destination) and the bridge
             // author key. Both are required to apply relations; failure to open
             // either aborts the follow-loop (serve keeps running).

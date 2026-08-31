@@ -12,7 +12,7 @@ function fixtures(n: number): { rows: Row[]; files: FileDto[] } {
     imported_at: 0, created_at: null, modified_at: null, mime: null,
   }));
   const rows: Row[] = files.map((f) => ({
-    hash: f.hash, status: 'idle', proposals: [], knownAllCount: 0,
+    hash: f.hash, status: 'idle', proposals: [], knownAllCount: 0, urls: [], notes: [], capturedFrom: null,
   }));
   return { rows, files };
 }

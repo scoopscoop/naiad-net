@@ -169,11 +169,77 @@ pub struct RepoPullSummary {
     pub notice: Option<String>,
 }
 
+/// Fingerprint of the sorted bucket-key list a [`PullResumeToken`] was cut
+/// against (#270 §5.6). Used to detect stale tokens: if the owned-hash set
+/// changes between failure and retry, the bucket-cursor maps to different keys
+/// and would apply the wrong subset. The daemon recomputes the fingerprint on
+/// retry and rejects tokens where `count` or `digest` mismatches.
+///
+/// `digest` is a stable, cheap hash (FNV-1a 64-bit) of the concatenated sorted
+/// keys — stable across runs, not tied to `HashMap`/`BTreeMap` randomisation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullKeyFingerprint {
+    /// Number of distinct bucket keys in the sorted list.
+    pub count: usize,
+    /// FNV-1a 64-bit hash of the concatenated sorted key strings.
+    pub digest: u64,
+}
+
+/// Per-domain bucket cursor inside a [`PullResumeToken`] (#270 §5.6). Every
+/// leg that participated in the pull (blake3 or sha256) is recorded; a leg with
+/// `buckets_done == total` is fully done and will be skipped on retry, not
+/// refetched from zero. A leg with `buckets_done == 0` has nothing applied and
+/// will be pulled fresh.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullResumeLeg {
+    /// Hash domain name (`"blake3"` or `"sha256"`).
+    pub domain: String,
+    /// How many sorted bucket-keys are already applied; the daemon resumes at
+    /// this index. Absolute (not relative to `resume_from`). Equal to `total`
+    /// when the leg is fully done (no re-fetch needed on retry).
+    pub buckets_done: usize,
+    /// Total sorted bucket-key count for this domain leg.
+    pub total: usize,
+    /// FNV-1a fingerprint of THIS leg's sorted key list at the time the token
+    /// was cut. The daemon recomputes the fingerprint for each leg on retry; a
+    /// mismatch (the owned-hash set changed) causes the whole token to be
+    /// treated as stale and the pull restarts from zero. Per-leg so that both
+    /// blake3 and sha256 key lists are validated independently (#270 §5.6).
+    pub fingerprint: PullKeyFingerprint,
+}
+
+/// Client-held resume token for a failed per-file pull (#270 §5.6). Opaque to
+/// the UI: it round-trips verbatim from the failure summary (`PullRepoOutcome`)
+/// back into the retry request (`FilePullReq`). Plain serializable data — no
+/// functions — so it survives an App `{...notice}` spread.
+///
+/// On retry the daemon recomputes each leg's key list, fingerprints it, and
+/// compares against `leg.fingerprint`. Any mismatch (stale token: the
+/// owned-hash set changed between failure and retry) causes a silent full pull
+/// from zero rather than an error. Legs with `buckets_done == total` are
+/// skipped entirely (already applied).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullResumeToken {
+    /// The repo this token applies to (matched by name in the retry request).
+    pub repo: String,
+    /// Prefix-bits width the key list was built at.
+    pub prefix_bits: u32,
+    /// Per-domain cursors. All legs that participated in the pull are recorded
+    /// here (including fully-done ones with `buckets_done == total`). A leg at
+    /// 0 will be pulled fresh; a done leg is skipped; a partial leg resumes.
+    pub legs: Vec<PullResumeLeg>,
+}
+
 /// Request body for `POST /api/files/pull-tags`: hex hashes of the files to
 /// pull tags for (the Inspector sends the current selection).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilePullReq {
     pub hashes: Vec<String>,
+    /// Resume tokens from a previous partial pull (#270 §5.8). One per repo to
+    /// resume; absent or empty = fresh pull from bucket 0 for all repos. An old
+    /// daemon that does not recognise this field ignores it (additive).
+    #[serde(default)]
+    pub resume: Vec<PullResumeToken>,
 }
 
 /// One repo's outcome in a per-file pull. `error` present = that repo failed
@@ -238,6 +304,26 @@ pub struct PullRepoOutcome {
     /// Mirrors [`FilePullRepoResult::notice`] for the streamed pull path (#192).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    // ── Additive partial-outcome fields (#270 §5.8) ─────────────────────────
+    /// Files for which mappings were actually applied before a failure. On
+    /// success equals `matched_files`. Zero when the pull completed fully (a
+    /// new daemon omits it; old daemons omit it too — both default to 0).
+    #[serde(default)]
+    pub applied_files: u64,
+    /// Mappings applied before a failure. On success equals `mappings`.
+    #[serde(default)]
+    pub applied_mappings: u64,
+    /// Bucket windows successfully fetched and applied before give-up.
+    #[serde(default)]
+    pub windows_done: u64,
+    /// Total bucket windows in the attempted fetch (0 if unknown).
+    #[serde(default)]
+    pub windows_total: u64,
+    /// Resume token for a failed resumable pull (#270 §5.6). Present only on a
+    /// partial failure; absent on full success or on non-resumable failures.
+    /// An old UI that does not recognise this field ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<PullResumeToken>,
 }
 
 /// SSE `summary` event: final, once. Cumulative totals plus per-repo results.
@@ -490,6 +576,52 @@ pub struct TaggerKnownTagsReq {
     pub hashes: Vec<String>,
 }
 
+/// A single URL captured by an external tagger during a preview run.
+/// Used in `TagSessionResult` (SSE) and `TagSessionApplyFile` (apply request).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UrlCapture {
+    pub url: String,
+    #[serde(default)]
+    pub origin: Option<String>,
+}
+
+/// A single file note captured by an external tagger during a preview run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteCapture {
+    pub key: String,
+    pub body: String,
+}
+
+/// Part of an apply-response / unapply-request undo ledger: the normalized URLs
+/// this apply inserted for one file. Undo deletes exactly these rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UrlUndoFile {
+    pub hash: String,
+    /// Normalized URLs to delete on undo.
+    pub urls: Vec<String>,
+}
+
+/// One note undo record: how to reverse a note that was created or overwritten.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteUndo {
+    pub key: String,
+    /// `None` → the note was created by this session apply; Undo deletes it.
+    /// `Some(body)` → prior body to restore on undo.
+    #[serde(default)]
+    pub prior_body: Option<String>,
+    /// Prior origin name (may be `None` even when `prior_body` is `Some`).
+    #[serde(default)]
+    pub prior_origin: Option<String>,
+}
+
+/// Part of an apply-response / unapply-request undo ledger: the notes this apply
+/// touched for one file (in ledger order, LIFO reversal on undo).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteUndoFile {
+    pub hash: String,
+    pub notes: Vec<NoteUndo>,
+}
+
 /// Request body for `POST /api/tagger/session/stream` and the run half of a
 /// tag session: which method to run against which files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -519,6 +651,12 @@ pub struct TagSessionResult {
     /// 1-based position in the run and the file count (progress denominator).
     pub index: usize,
     pub total: usize,
+    /// Captured source URLs (empty for Hydrus/repo backends).
+    #[serde(default)]
+    pub urls: Vec<UrlCapture>,
+    /// Captured file notes (empty for Hydrus/repo backends).
+    #[serde(default)]
+    pub notes: Vec<NoteCapture>,
 }
 
 /// SSE `file_error` event: the method errored for this one file; non-fatal, the
@@ -540,11 +678,18 @@ pub struct TagSessionRunSummary {
     pub errors: u64,
 }
 
-/// One curated file in an apply request: the non-vetoed tags for a hash.
+/// One curated file in an apply request: the non-vetoed tags for a hash, plus
+/// any captured URLs and notes to persist alongside them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TagSessionApplyFile {
     pub hash: String,
     pub tags: Vec<String>,
+    /// Captured source URLs to persist (UI echoes the preview result back).
+    #[serde(default)]
+    pub urls: Vec<UrlCapture>,
+    /// Captured file notes to persist (UI echoes the preview result back).
+    #[serde(default)]
+    pub notes: Vec<NoteCapture>,
 }
 
 /// Request body for `POST /api/tagger/session/apply`.
@@ -572,6 +717,14 @@ pub struct TagSessionApplySummary {
     /// or absent from older daemons.
     #[serde(default)]
     pub inserted: Vec<TagSessionApplyFile>,
+    /// URL rows genuinely inserted by this apply, grouped by file.
+    /// Undo deletes exactly these (pre-existing URLs are not listed).
+    #[serde(default)]
+    pub urls_inserted: Vec<UrlUndoFile>,
+    /// Notes touched by this apply, grouped by file (LIFO order for undo).
+    /// `prior_body = None` means the note was created; `Some` means overwritten.
+    #[serde(default)]
+    pub notes_touched: Vec<NoteUndoFile>,
 }
 
 /// Request body for `POST /api/tagger/session/unapply` — the Undo of an apply.
@@ -584,6 +737,14 @@ pub struct TagSessionUnapplyReq {
     /// `None` = legacy stateless unapply, unchanged.
     #[serde(default)]
     pub session_id: Option<i64>,
+    /// URL undo ledger from the paired apply response; used to delete exactly
+    /// the URL rows this apply inserted.
+    #[serde(default)]
+    pub urls_inserted: Vec<UrlUndoFile>,
+    /// Note undo ledger from the paired apply response; used to restore or
+    /// delete notes this apply created/overwrote (replayed LIFO).
+    #[serde(default)]
+    pub notes_touched: Vec<NoteUndoFile>,
 }
 
 /// Response body for `POST /api/tagger/session/unapply`.
@@ -675,6 +836,12 @@ pub const API_REPOS_PRIORITY: &str = "/api/repos/priority";
 pub const API_REPOS_QUERY_BITS: &str = "/api/repos/query-bits";
 pub const API_FILES_PULL_TAGS: &str = "/api/files/pull-tags";
 pub const API_FILES_PULL_TAGS_STREAM: &str = "/api/files/pull-tags/stream";
+/// `GET /api/files/urls?file=<hash>` — list known URLs for a file.
+pub const API_FILES_URLS: &str = "/api/files/urls";
+/// `GET /api/files/notes?file=<hash>` — list notes for a file.
+/// `PUT /api/files/notes` — upsert a manual note (`{hash, key, body}`).
+/// `DELETE /api/files/notes` — delete a manual note (`{hash, key}`).
+pub const API_FILES_NOTES: &str = "/api/files/notes";
 pub const API_ACCOUNT: &str = "/api/account";
 pub const API_BLOCKS: &str = "/api/blocks";
 pub const API_REJECT: &str = "/api/reject";
@@ -813,6 +980,42 @@ pub const API_TAGGER_SESSION_ID: &str = "/api/tagger/session/{id}";
 pub const API_TAGGER_SESSION_CURATION: &str = "/api/tagger/session/{id}/curation";
 pub const API_HYDRUS_RELATIONS: &str = "/api/hydrus/relations";
 pub const API_HYDRUS_RELATIONS_STREAM: &str = "/api/hydrus/relations/stream";
+
+// ── Known URLs and File Notes DTOs (spec 2026-08-28-known-urls-and-file-notes, M6) ──
+
+/// One URL entry returned by `GET /api/files/urls?file=<hash>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileUrlDto {
+    pub url: String,
+    /// Origin (plugin name) that first added this URL; null for unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+/// One note entry returned by `GET /api/files/notes?file=<hash>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileNoteDto {
+    pub key: String,
+    pub body: String,
+    /// Origin (plugin name) that produced this note; null for manually-added notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+/// Request body for `PUT /api/files/notes` — upsert a manual note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetFileNoteReq {
+    pub hash: String,
+    pub key: String,
+    pub body: String,
+}
+
+/// Request body for `DELETE /api/files/notes` — delete a manual note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteFileNoteReq {
+    pub hash: String,
+    pub key: String,
+}
 
 // ── Tag session lifecycle DTOs (spec 2026-08-25-tag-session-resilience, M2) ──
 
@@ -1124,6 +1327,11 @@ mod tests {
             missing_sha256: 2,
             error: None,
             notice: None,
+            applied_files: 0,
+            applied_mappings: 0,
+            windows_done: 0,
+            windows_total: 0,
+            resume: None,
         };
         let json = serde_json::to_string(&o).unwrap();
         assert!(json.contains("\"missing_sha256\":2"), "{json}");
@@ -1152,6 +1360,11 @@ mod tests {
             missing_sha256: 0,
             error: None,
             notice: Some("repo ptr: privacy ceiling below floor; querying at 16 bits".into()),
+            applied_files: 0,
+            applied_mappings: 0,
+            windows_done: 0,
+            windows_total: 0,
+            resume: None,
         };
         let json = serde_json::to_string(&o).unwrap();
         assert!(json.contains("\"notice\":\"repo ptr:"), "{json}");
@@ -1374,5 +1587,140 @@ mod tests {
         let back: HydrusConfigDto =
             serde_json::from_str(&serde_json::to_string(&h).unwrap()).unwrap();
         assert_eq!(h, back);
+    }
+
+    // --- Task 3 (M3): TagSession DTO back-compat and round-trip tests ---
+
+    #[test]
+    fn tag_session_result_urls_notes_default_when_absent() {
+        // Old daemon shape: no urls/notes fields — must deserialise cleanly.
+        let r: TagSessionResult =
+            serde_json::from_str(r#"{"hash":"aa","tags":["x"],"index":1,"total":1}"#).unwrap();
+        assert!(r.urls.is_empty(), "absent urls must default to empty");
+        assert!(r.notes.is_empty(), "absent notes must default to empty");
+    }
+
+    #[test]
+    fn tag_session_result_round_trips_extras() {
+        let r = TagSessionResult {
+            hash: "aa".into(),
+            tags: vec!["char:x".into()],
+            index: 1,
+            total: 2,
+            urls: vec![UrlCapture {
+                url: "https://e/1".into(),
+                origin: Some("e621".into()),
+            }],
+            notes: vec![NoteCapture {
+                key: "ocr".into(),
+                body: "text".into(),
+            }],
+        };
+        let s = serde_json::to_string(&r).unwrap();
+        assert_eq!(serde_json::from_str::<TagSessionResult>(&s).unwrap(), r);
+    }
+
+    #[test]
+    fn tag_session_apply_file_back_compat_no_extras() {
+        // Old client shape: no urls/notes fields.
+        let f: TagSessionApplyFile = serde_json::from_str(r#"{"hash":"bb","tags":["x"]}"#).unwrap();
+        assert!(f.urls.is_empty(), "absent urls must default to empty");
+        assert!(f.notes.is_empty(), "absent notes must default to empty");
+    }
+
+    #[test]
+    fn tag_session_apply_file_round_trips_extras() {
+        let f = TagSessionApplyFile {
+            hash: "aa".into(),
+            tags: vec!["x".into()],
+            urls: vec![UrlCapture {
+                url: "https://e/1".into(),
+                origin: Some("e621".into()),
+            }],
+            notes: vec![NoteCapture {
+                key: "ocr".into(),
+                body: "b".into(),
+            }],
+        };
+        let s = serde_json::to_string(&f).unwrap();
+        assert_eq!(serde_json::from_str::<TagSessionApplyFile>(&s).unwrap(), f);
+    }
+
+    #[test]
+    fn tag_session_apply_summary_back_compat_no_ledgers() {
+        // Old daemon shape: no urls_inserted/notes_touched fields.
+        let s: TagSessionApplySummary = serde_json::from_str(
+            r#"{"files":1,"mappings_applied":2,"skipped":0,"service_id":1,"origin":"e621","inserted":[]}"#,
+        )
+        .unwrap();
+        assert!(
+            s.urls_inserted.is_empty(),
+            "absent urls_inserted must default to empty"
+        );
+        assert!(
+            s.notes_touched.is_empty(),
+            "absent notes_touched must default to empty"
+        );
+    }
+
+    #[test]
+    fn tag_session_apply_summary_round_trips_ledgers() {
+        let s = TagSessionApplySummary {
+            files: 1,
+            mappings_applied: 1,
+            skipped: 0,
+            service_id: 42,
+            origin: Some("e621".into()),
+            inserted: vec![],
+            urls_inserted: vec![UrlUndoFile {
+                hash: "aa".into(),
+                urls: vec!["https://e/1".into()],
+            }],
+            notes_touched: vec![NoteUndoFile {
+                hash: "aa".into(),
+                notes: vec![NoteUndo {
+                    key: "ocr".into(),
+                    prior_body: None,
+                    prior_origin: None,
+                }],
+            }],
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(
+            serde_json::from_str::<TagSessionApplySummary>(&json).unwrap(),
+            s
+        );
+    }
+
+    #[test]
+    fn tag_session_unapply_req_back_compat_no_ledgers() {
+        // Old client shape: no urls_inserted/notes_touched fields.
+        let r: TagSessionUnapplyReq =
+            serde_json::from_str(r#"{"plugin_id":"e621","files":[]}"#).unwrap();
+        assert!(r.urls_inserted.is_empty());
+        assert!(r.notes_touched.is_empty());
+    }
+
+    #[test]
+    fn url_undo_file_and_note_undo_round_trip() {
+        let u = UrlUndoFile {
+            hash: "cc".into(),
+            urls: vec!["https://e/2".into()],
+        };
+        let back: UrlUndoFile = serde_json::from_str(&serde_json::to_string(&u).unwrap()).unwrap();
+        assert_eq!(u, back);
+
+        let n = NoteUndo {
+            key: "ocr".into(),
+            prior_body: Some("old text".into()),
+            prior_origin: Some("e621".into()),
+        };
+        let back: NoteUndo = serde_json::from_str(&serde_json::to_string(&n).unwrap()).unwrap();
+        assert_eq!(n, back);
+
+        // Absent optional fields default to None.
+        let n2: NoteUndo = serde_json::from_str(r#"{"key":"ocr"}"#).unwrap();
+        assert_eq!(n2.prior_body, None);
+        assert_eq!(n2.prior_origin, None);
     }
 }

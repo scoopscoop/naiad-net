@@ -1,0 +1,39 @@
+---
+source: crates/api/tests/wire_snapshots.rs
+expression: "PullRepoOutcome\n{\n    repo: \"ptr\".into(), matched_files: 0, mappings: 0, missing_sha256: 0,\n    error: Some(\"stream lost after 925 windows\".into()), notice: None,\n    applied_files: 34_007, applied_mappings: 2_180_041, windows_done: 925,\n    windows_total: 3_262, resume: Some(token.clone()),\n}"
+---
+{
+  "repo": "ptr",
+  "matched_files": 0,
+  "mappings": 0,
+  "missing_sha256": 0,
+  "error": "stream lost after 925 windows",
+  "applied_files": 34007,
+  "applied_mappings": 2180041,
+  "windows_done": 925,
+  "windows_total": 3262,
+  "resume": {
+    "repo": "ptr",
+    "prefix_bits": 24,
+    "legs": [
+      {
+        "domain": "blake3",
+        "buckets_done": 512,
+        "total": 512,
+        "fingerprint": {
+          "count": 71011,
+          "digest": 3869111809404941
+        }
+      },
+      {
+        "domain": "sha256",
+        "buckets_done": 925,
+        "total": 3262,
+        "fingerprint": {
+          "count": 71011,
+          "digest": 3934940499406861
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,80 @@
+# Booru hash-lookup tagger — flagship external plugin.
+# Ships as reference source in the repo; copy to <db_dir>/plugins/booru/ to use.
+
+# ── Identity ──────────────────────────────────────────────────────────────
+[plugin]
+id          = "booru"
+name        = "Booru hash lookup"
+version     = "1.1.0"
+description = "Look up tags by SHA-256 on danbooru or gelbooru."
+protocol    = 1
+
+# ── Origins (multi-site; per-record origin hints within this set) ─────────
+# The daemon validates per-record origin hints against this list.
+origins = ["danbooru", "gelbooru"]
+
+# ── Entry ─────────────────────────────────────────────────────────────────
+[entry]
+runtime = "python"
+script  = "entry.py"
+env  = { PYTHONUNBUFFERED = "1" }
+
+# ── Capabilities ─────────────────────────────────────────────────────────
+[capabilities]
+tagger    = true
+processor = false
+source    = false
+
+# ── Settings schema ───────────────────────────────────────────────────────
+
+[[settings]]
+key         = "site"
+type        = "enum"
+values      = ["danbooru", "gelbooru"]
+default     = "danbooru"
+description = "Which booru to query. Changing this requires a plugin reload."
+
+[[settings]]
+key         = "api_key"
+type        = "string"
+required    = false
+description = "API key for the selected site (optional; anonymous access is rate-limited). Stored in plaintext like any other setting. Set with: naiad plugin config booru api_key=<key>"
+
+[[settings]]
+key         = "username"
+type        = "string"
+required    = false
+description = "Username for the selected site. Danbooru auth uses login+api_key together; neither alone is useful."
+
+[[settings]]
+key         = "rate_limit_per_min"
+type        = "int"
+default     = 60
+min         = 1
+max         = 600
+runtime     = true
+description = "Maximum HTTP requests per minute. Anonymous danbooru is ~10/min; authenticated is 60+. Increase only if your credentials allow it."
+
+[[settings]]
+key         = "min_score"
+type        = "int"
+default     = 0
+runtime     = true
+description = "Skip tags from posts whose score is below this threshold."
+
+[[settings]]
+key         = "timeout_s"
+type        = "int"
+default     = 30
+min         = 1
+max         = 300
+description = "HTTP request timeout in seconds."
+
+# ── Dev/test override ─────────────────────────────────────────────────────
+# base_url overrides the API endpoint for both sites (used in hermetic tests).
+# Leave unset in production; set to e.g. "http://127.0.0.1:PORT" in tests.
+[[settings]]
+key         = "base_url"
+type        = "string"
+required    = false
+description = "Override the booru base URL (dev/test only — overrides both danbooru and gelbooru). Leave empty in production."

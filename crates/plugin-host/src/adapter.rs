@@ -193,6 +193,39 @@ impl ExternalPlugin {
         self.tags_for_with_origins_and_runtime(file, &HashMap::new())
     }
 
+    /// Full protocol v1.1 `tags_for`: returns tags, URLs, and notes in one call.
+    ///
+    /// Parses the optional `urls` and `notes` sibling arrays introduced in v1.1.
+    /// A v1.0 plugin that emits neither gets empty vecs for both.  Callers that
+    /// need only tags continue to use `tags_for_with_origins*` unchanged.
+    pub fn tags_for_full(
+        &self,
+        file: &FileRef,
+        overrides: &HashMap<String, Value>,
+    ) -> naiad_plugin::Result<TagsForResult> {
+        if !self.capabilities.tagger {
+            return Err(PluginError(format!(
+                "plugin {} does not implement Tagger",
+                self.id
+            )));
+        }
+        let runtime = self.build_runtime_params(overrides);
+        let file_val = serde_json::to_value(file).unwrap_or(serde_json::Value::Null);
+        let params = json!({
+            "file": file_val,
+            "runtime": runtime
+        });
+        let result = self
+            .host
+            .call("tags_for", params)
+            .map_err(|e| PluginError(e.to_string()))?;
+
+        let tags = parse_tags_for_result_with_origins(&result, &self.id)?;
+        let urls = parse_urls_from_result(&result, &self.id);
+        let notes = parse_notes_from_result(&result, &self.id);
+        Ok(TagsForResult { tags, urls, notes })
+    }
+
     /// `process` with per-invocation runtime overrides.
     pub fn process_with_runtime(
         &self,
@@ -321,6 +354,29 @@ impl Source for ExternalPlugin {
     }
 }
 
+// ── Full tags_for result (protocol v1.1) ─────────────────────────────────────
+
+/// Full decoded `tags_for` result, carrying the two new optional sibling arrays
+/// introduced by protocol v1.1.  A v1.0-style result (`tags` only) decodes to
+/// the same struct with empty `urls` and `notes` vecs.
+#[derive(Debug, Clone)]
+pub struct TagsForResult {
+    /// Tag + optional origin hint, exactly as today.
+    pub tags: Vec<(Tag, Option<String>)>,
+    /// `(raw_url, origin_hint)`.  The adapter does NOT normalize or validate
+    /// URLs; that is the daemon's job (same split as tag origin-hint validation).
+    pub urls: Vec<(String, Option<String>)>,
+    /// Notes emitted by the plugin.
+    pub notes: Vec<NoteRecord>,
+}
+
+/// A note record decoded from the `notes` array of a `tags_for` result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoteRecord {
+    pub key: String,
+    pub body: String,
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Parse the `tags_for` wire result into `Vec<(Tag, Option<String>)>`.
@@ -388,6 +444,99 @@ fn parse_tags_for_result_with_origins(
         }
     }
     Ok(tags)
+}
+
+/// Parse the optional `urls` array from a `tags_for` result.
+///
+/// Each element is either a bare URL string (`origin_hint = None`) or an object
+/// `{"url": "…", "origin": "…"}` (`origin_hint = Some(hint)`).  Unknown object
+/// fields are ignored.  A malformed element is skipped with a `warn`, never
+/// fatal — identical policy to the tag-skip path above.
+fn parse_urls_from_result(result: &Value, plugin_id: &str) -> Vec<(String, Option<String>)> {
+    let Some(arr) = result["urls"].as_array() else {
+        return vec![];
+    };
+
+    let mut urls = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            urls.push((s.to_owned(), None));
+        } else if let Some(obj) = item.as_object() {
+            let url_str = match obj.get("url").and_then(Value::as_str) {
+                Some(s) => s,
+                None => {
+                    tracing::warn!(
+                        target: "plugin",
+                        plugin = %plugin_id,
+                        "urls element missing 'url' field, skipping"
+                    );
+                    continue;
+                }
+            };
+            let origin = obj
+                .get("origin")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            urls.push((url_str.to_owned(), origin));
+        } else {
+            tracing::warn!(
+                target: "plugin",
+                plugin = %plugin_id,
+                "urls element has unexpected shape, skipping"
+            );
+        }
+    }
+    urls
+}
+
+/// Parse the optional `notes` array from a `tags_for` result.
+///
+/// Each element must be an object `{"key": "…", "body": "…"}`.  Unknown
+/// fields are ignored.  A malformed element (non-object, missing required
+/// field) is skipped with a `warn`, never fatal.
+fn parse_notes_from_result(result: &Value, plugin_id: &str) -> Vec<NoteRecord> {
+    let Some(arr) = result["notes"].as_array() else {
+        return vec![];
+    };
+
+    let mut notes = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            tracing::warn!(
+                target: "plugin",
+                plugin = %plugin_id,
+                "notes element is not an object, skipping"
+            );
+            continue;
+        };
+        let key = match obj.get("key").and_then(Value::as_str) {
+            Some(s) => s,
+            None => {
+                tracing::warn!(
+                    target: "plugin",
+                    plugin = %plugin_id,
+                    "notes element missing 'key' field, skipping"
+                );
+                continue;
+            }
+        };
+        let body = match obj.get("body").and_then(Value::as_str) {
+            Some(s) => s,
+            None => {
+                tracing::warn!(
+                    target: "plugin",
+                    plugin = %plugin_id,
+                    "notes element missing 'body' field, skipping"
+                );
+                continue;
+            }
+        };
+        notes.push(NoteRecord {
+            key: key.to_owned(),
+            body: body.to_owned(),
+        });
+    }
+    notes
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -551,6 +700,172 @@ secret  = true
         let result = json!({ "other": "field" });
         let tagged = parse_tags_for_result_with_origins(&result, "test").unwrap();
         assert!(tagged.is_empty());
+    }
+
+    // ── parse_urls_from_result ────────────────────────────────────────────────
+
+    #[test]
+    fn parse_urls_absent_field_returns_empty() {
+        let result = json!({ "tags": ["meta:x"] });
+        let urls = parse_urls_from_result(&result, "test");
+        assert!(urls.is_empty());
+    }
+
+    #[test]
+    fn parse_urls_bare_string_form() {
+        let result = json!({
+            "tags": [],
+            "urls": ["https://example.com/posts/1", "https://other.com/"]
+        });
+        let urls = parse_urls_from_result(&result, "test");
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0], ("https://example.com/posts/1".to_owned(), None));
+        assert_eq!(urls[1], ("https://other.com/".to_owned(), None));
+    }
+
+    #[test]
+    fn parse_urls_object_form_with_origin() {
+        let result = json!({
+            "tags": [],
+            "urls": [
+                {"url": "https://danbooru.donmai.us/posts/12345", "origin": "danbooru"},
+                {"url": "https://twitter.com/a/status/1", "origin": "danbooru"}
+            ]
+        });
+        let urls = parse_urls_from_result(&result, "test");
+        assert_eq!(urls.len(), 2);
+        assert_eq!(
+            urls[0],
+            (
+                "https://danbooru.donmai.us/posts/12345".to_owned(),
+                Some("danbooru".to_owned())
+            )
+        );
+        assert_eq!(urls[1].1.as_deref(), Some("danbooru"));
+    }
+
+    #[test]
+    fn parse_urls_mixed_bare_and_object() {
+        let result = json!({
+            "urls": [
+                "https://bare.example/",
+                {"url": "https://obj.example/", "origin": "e621"}
+            ]
+        });
+        let urls = parse_urls_from_result(&result, "test");
+        assert_eq!(urls.len(), 2);
+        assert!(urls[0].1.is_none());
+        assert_eq!(urls[1].1.as_deref(), Some("e621"));
+    }
+
+    #[test]
+    fn parse_urls_malformed_object_missing_url_skipped() {
+        let result = json!({
+            "urls": [
+                {"origin": "e621"},
+                "https://good.example/"
+            ]
+        });
+        let urls = parse_urls_from_result(&result, "test");
+        // First element (missing url) is skipped; second (bare string) keeps.
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].0, "https://good.example/");
+    }
+
+    #[test]
+    fn parse_urls_unexpected_element_type_skipped() {
+        let result = json!({
+            "urls": [42, "https://good.example/", true]
+        });
+        let urls = parse_urls_from_result(&result, "test");
+        // Only the valid string survives.
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].0, "https://good.example/");
+    }
+
+    // ── parse_notes_from_result ───────────────────────────────────────────────
+
+    #[test]
+    fn parse_notes_absent_field_returns_empty() {
+        let result = json!({ "tags": ["meta:x"] });
+        let notes = parse_notes_from_result(&result, "test");
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn parse_notes_valid_records() {
+        let result = json!({
+            "notes": [
+                {"key": "description", "body": "A nice piece."},
+                {"key": "ocr", "body": "Some text here."}
+            ]
+        });
+        let notes = parse_notes_from_result(&result, "test");
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].key, "description");
+        assert_eq!(notes[0].body, "A nice piece.");
+        assert_eq!(notes[1].key, "ocr");
+    }
+
+    #[test]
+    fn parse_notes_unknown_fields_ignored() {
+        let result = json!({
+            "notes": [
+                {"key": "k", "body": "b", "extra": "ignored"}
+            ]
+        });
+        let notes = parse_notes_from_result(&result, "test");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].key, "k");
+    }
+
+    #[test]
+    fn parse_notes_missing_key_skipped() {
+        let result = json!({
+            "notes": [
+                {"body": "no key here"},
+                {"key": "good", "body": "fine"}
+            ]
+        });
+        let notes = parse_notes_from_result(&result, "test");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].key, "good");
+    }
+
+    #[test]
+    fn parse_notes_missing_body_skipped() {
+        let result = json!({
+            "notes": [
+                {"key": "no-body"},
+                {"key": "ok", "body": "present"}
+            ]
+        });
+        let notes = parse_notes_from_result(&result, "test");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].key, "ok");
+    }
+
+    #[test]
+    fn parse_notes_non_object_element_skipped() {
+        let result = json!({
+            "notes": ["bare string", {"key": "k", "body": "b"}]
+        });
+        let notes = parse_notes_from_result(&result, "test");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].key, "k");
+    }
+
+    // ── Legacy (v1.0-style) result decodes unchanged ──────────────────────────
+
+    #[test]
+    fn legacy_tags_only_result_produces_empty_urls_and_notes() {
+        let result = json!({ "tags": ["meta:fixture", "character:samus"] });
+        let tags = parse_tags_for_result_with_origins(&result, "test").unwrap();
+        let urls = parse_urls_from_result(&result, "test");
+        let notes = parse_notes_from_result(&result, "test");
+        assert_eq!(tags.len(), 2);
+        assert!(urls.is_empty());
+        assert!(notes.is_empty());
     }
 
     /// A minimal `Sink` that accepts nothing (used in capability-check tests).

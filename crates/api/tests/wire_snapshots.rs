@@ -284,6 +284,11 @@ fn repo_and_submit_dtos() {
                 missing_sha256: 2,
                 error: None,
                 notice: None,
+                applied_files: 0,
+                applied_mappings: 0,
+                windows_done: 0,
+                windows_total: 0,
+                resume: None,
             }],
             matched_files: 3,
             mappings: 7,
@@ -301,6 +306,11 @@ fn repo_and_submit_dtos() {
                 missing_sha256: 0,
                 error: None,
                 notice: Some("repo ptr: privacy ceiling below floor; querying at 16 bits".into()),
+                applied_files: 0,
+                applied_mappings: 0,
+                windows_done: 0,
+                windows_total: 0,
+                resume: None,
             }],
             matched_files: 3,
             mappings: 7,
@@ -628,4 +638,139 @@ fn pull_stage_enriched_fields() {
         "elapsed_ms must default to 0 for old frames"
     );
     assert_eq!(stage.window, 0, "window must default to 0 for old frames");
+}
+
+/// Test 13 (applying case, #270): pin the `applying` phase wire shape so any
+/// field addition or rename is an explicit reviewed snapshot diff.
+#[test]
+fn pull_stage_applying() {
+    assert_json_snapshot!(
+        "pull_stage_applying",
+        PullStage {
+            repo: "ptr".into(),
+            index: 1,
+            total: 2,
+            phase: "applying".into(),
+            chunk: 512,
+            chunk_total: 1024,
+            bytes: 4_567_890,
+            domain: None,
+            hashes: 50_000,
+            tags: 42_000,
+            elapsed_ms: 5_000,
+            window: 0,
+            retries: 0,
+        }
+    );
+}
+
+/// Test 13 (continued — §5.8 / §5.6, #270): pin `PullRepoOutcome` with and
+/// without partial fields + resume token, `FilePullReq` with and without
+/// resume, and an old-frame deserialize proving `#[serde(default)]` on all
+/// new fields.
+#[test]
+fn pull_resume_token_and_outcome_snapshots() {
+    use naiad_api::{FilePullReq, PullKeyFingerprint, PullResumeLeg, PullResumeToken};
+
+    // 1. PullRepoOutcome — full success (new fields at zero/absent, not emitted).
+    assert_json_snapshot!(
+        "pull_repo_outcome_success",
+        PullRepoOutcome {
+            repo: "ptr".into(),
+            matched_files: 71_011,
+            mappings: 4_539_612,
+            missing_sha256: 0,
+            error: None,
+            notice: None,
+            applied_files: 0,
+            applied_mappings: 0,
+            windows_done: 0,
+            windows_total: 0,
+            resume: None,
+        }
+    );
+
+    // 2. PullRepoOutcome — partial failure carrying a resume token (#270 §5.8).
+    // blake3 leg is fully done (buckets_done == total); sha256 leg is partial.
+    // Each leg carries its own fingerprint (moved per-leg from the token level).
+    let token = PullResumeToken {
+        repo: "ptr".into(),
+        prefix_bits: 24,
+        legs: vec![
+            PullResumeLeg {
+                domain: "blake3".into(),
+                buckets_done: 512,
+                total: 512,
+                fingerprint: PullKeyFingerprint {
+                    count: 71_011,
+                    digest: 0xdeadbeef_cafef00d & ((1u64 << 53) - 1),
+                },
+            },
+            PullResumeLeg {
+                domain: "sha256".into(),
+                buckets_done: 925,
+                total: 3_262,
+                fingerprint: PullKeyFingerprint {
+                    count: 71_011,
+                    digest: 0xfeedface_baadf00d & ((1u64 << 53) - 1),
+                },
+            },
+        ],
+    };
+    assert_json_snapshot!(
+        "pull_repo_outcome_partial",
+        PullRepoOutcome {
+            repo: "ptr".into(),
+            matched_files: 0,
+            mappings: 0,
+            missing_sha256: 0,
+            error: Some("stream lost after 925 windows".into()),
+            notice: None,
+            applied_files: 34_007,
+            applied_mappings: 2_180_041,
+            windows_done: 925,
+            windows_total: 3_262,
+            resume: Some(token.clone()),
+        }
+    );
+
+    // 3. FilePullReq — with resume tokens (retry request).
+    assert_json_snapshot!(
+        "file_pull_req_with_resume",
+        FilePullReq {
+            hashes: vec!["a".repeat(64)],
+            resume: vec![token],
+        }
+    );
+
+    // 4. FilePullReq — without resume (fresh pull; `resume` omitted because
+    //    #[serde(default)] makes it an empty Vec which serializes as `[]` — it
+    //    is included for forward compat so old daemons see a known field).
+    assert_json_snapshot!(
+        "file_pull_req_fresh",
+        FilePullReq {
+            hashes: vec!["b".repeat(64)],
+            resume: vec![],
+        }
+    );
+
+    // 5. Old-frame deserialize: a payload predating all five §5.8 fields must
+    //    deserialize cleanly with every new field at its default value.
+    let old_frame = r#"{"repo":"ptr","matched_files":3,"mappings":7}"#;
+    let old: PullRepoOutcome = serde_json::from_str(old_frame)
+        .expect("old PullRepoOutcome must deserialize with new fields defaulting");
+    assert_eq!(old.applied_files, 0, "applied_files must default to 0");
+    assert_eq!(
+        old.applied_mappings, 0,
+        "applied_mappings must default to 0"
+    );
+    assert_eq!(old.windows_done, 0, "windows_done must default to 0");
+    assert_eq!(old.windows_total, 0, "windows_total must default to 0");
+    assert!(old.resume.is_none(), "resume must default to None");
+
+    // 6. FilePullReq old-frame: a payload without `resume` must deserialize
+    //    cleanly with `resume` defaulting to an empty Vec.
+    let old_req = r#"{"hashes":["c"]}"#;
+    let req: FilePullReq = serde_json::from_str(old_req).expect("old FilePullReq must deserialize");
+    assert!(req.resume.is_empty(), "resume must default to empty Vec");
 }

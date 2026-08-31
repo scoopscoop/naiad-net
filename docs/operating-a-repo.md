@@ -156,6 +156,25 @@ raw IPs are never written to disk.
 Access from a remote machine via SSH tunnel:
 `ssh -L 9092:localhost:9092 <host>`, then open `http://localhost:9092`.
 
+**Docker note:** inside a container the default `127.0.0.1:9092` bind is
+unreachable from the host (a `ports:` mapping targets the container IP, not
+its loopback). Expose it host-loopback-only via the escape hatch:
+
+```yaml
+    environment:
+      NAIAD_REPO_STATS_LISTEN: "0.0.0.0:9092"
+      NAIAD_REPO_STATS_ALLOW_NON_LOOPBACK: "true"
+    ports:
+      - "127.0.0.1:9092:9092"   # host loopback only — never a public bind
+```
+
+The host-side `127.0.0.1:` prefix keeps the SSH tunnel the only remote path.
+
+The dashboard's unique-users charts show completed UTC hour/day windows as
+solid columns plus the in-progress window as a dimmed column ("so far"
+counts are live from memory; v0.3.77+). Counts reset on restart — the
+in-progress window's set is memory-only by design.
+
 ### Environment variables
 
 Every `[serve]` and `[log]` setting, plus the database path, can be set
@@ -498,6 +517,11 @@ extra_sidecars = ["fuzzysearch-attr.db"]   # absolute or relative to the repo db
 
 Env override: `NAIAD_REPO_BRIDGE_EXTRA_SIDECARS` — comma-separated list of
 paths (e.g. `NAIAD_REPO_BRIDGE_EXTRA_SIDECARS=fuzz.db,weasyl.db`).
+
+**Note:** attribution sidecars (those with a `sidecar_origin` stamp, created by
+`bridge ingest-fuzzysearch`) are refused as `[bridge] state_db` — pointing
+`state_db` at one is a hard startup/sync/seed error. Configure them under
+`[bridge] extra_sidecars` instead.
 
 **Ingesting a FuzzySearch attribution dump — `bridge ingest-fuzzysearch` (v0.3.75+).**
 `naiad-repo bridge ingest-fuzzysearch <csv-path> --sidecar <sidecar-path>`

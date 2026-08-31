@@ -1032,6 +1032,9 @@ fn main() -> anyhow::Result<()> {
                             .with_context(|| {
                                 format!("creating sidecar at {}", state_db.display())
                             })?;
+                        // #265: refuse attribution sidecars as seed targets.
+                        sc.guard_not_attribution(&state_db)
+                            .context("bridge seed: state_db is an attribution sidecar")?;
                         naiad_server::bridge::sidecar_seed::seed(
                             &snapshot_dir,
                             service_id,
@@ -1131,6 +1134,9 @@ fn main() -> anyhow::Result<()> {
                             .with_context(|| {
                                 format!("opening sidecar at {}", state_db.display())
                             })?;
+                        // #265: refuse attribution sidecars as sync targets.
+                        sc.guard_not_attribution(&state_db)
+                            .context("bridge sync: state_db is an attribution sidecar")?;
                         // #225: bridged relations land in the serving RepoStore
                         // (never the sidecar file). Open it and the bridge author
                         // so this sync also refreshes the relation graph.

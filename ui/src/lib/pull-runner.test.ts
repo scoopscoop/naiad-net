@@ -281,6 +281,77 @@ describe('runPullTags enriched stage label (#174)', () => {
   });
 });
 
+describe('runPullTags applying stage weighted bar (#270)', () => {
+  beforeEach(() => {
+    for (const a of [...activity.activities]) activity.dismiss(a.id);
+  });
+
+  /** Test 14 (#270): applying stage renders weighted bar + correct label.
+   *  Sequence: connecting → chunk(3/3) → merging → applying(×2) → done.
+   *  - Fetch segment fills [0, 40%].
+   *  - merging holds at 40% (chunk_total == 0 → lastFrac unchanged).
+   *  - Applying fills [40%, 100%].
+   *  - No rewind at apply-start; chunk/chunk_total monotonic.
+   *  - Label switches to "applying tags — N/M files · K mappings". */
+  it('applying stage fills the bar monotonically and renders the right label', () => {
+    let h: PullStreamHandlers | undefined;
+    vi.mocked(api.pullFileTagsStream).mockImplementation((_hashes, handlers) => {
+      h = handlers;
+      return vi.fn();
+    });
+    runPullTags({ hashes: ['a'] });
+    const job = () => activity.activities.find((a) => a.kind === 'pull-tags')!;
+    const pct = () => Math.round(((job().done ?? 0) / (job().total ?? 1)) * 100);
+
+    h!.onConnecting!({ repo: 'r1', index: 1, total: 1 });
+
+    // Fetch fills to FETCH_FRAC = 40%.
+    h!.onStage!({ repo: 'r1', index: 1, total: 1, phase: 'chunk', chunk: 3, chunk_total: 3, bytes: 1_000_000 });
+    const pctAfterFetch = pct();
+    expect(pctAfterFetch).toBe(40); // FETCH_FRAC * 1.0 * 100
+
+    // merging: chunk_total == 0 so lastFrac stays at 0.4. Bar holds at 40%.
+    h!.onStage!({ repo: 'r1', index: 1, total: 1, phase: 'merging', chunk: 0, chunk_total: 0, bytes: 1_000_000 });
+    expect(pct()).toBe(40); // unchanged
+
+    // applying(500/1000): frac = 0.4 + 0.6*(500/1000) = 0.7 → 70%.
+    h!.onStage!({ repo: 'r1', index: 1, total: 1, phase: 'applying', chunk: 500, chunk_total: 1000, bytes: 1_000_000, tags: 12_345 });
+    const pctMid = pct();
+    expect(pctMid).toBeGreaterThanOrEqual(pctAfterFetch); // no rewind
+    expect(pctMid).toBe(70);
+    expect(job().detail).toBe('applying tags — 500/1,000 files · 12,345 mappings');
+
+    // applying(1000/1000): frac = 0.4 + 0.6*1 = 1.0 → 100%.
+    h!.onStage!({ repo: 'r1', index: 1, total: 1, phase: 'applying', chunk: 1000, chunk_total: 1000, bytes: 1_000_000, tags: 25_000 });
+    expect(pct()).toBeGreaterThanOrEqual(pctMid);
+    expect(pct()).toBe(100);
+    expect(job().detail).toBe('applying tags — 1,000/1,000 files · 25,000 mappings');
+
+    // done always fills to 1 (sets frac = 1.0 explicitly).
+    h!.onStage!({ repo: 'r1', index: 1, total: 1, phase: 'done', chunk: 0, chunk_total: 0, bytes: 1_000_000 });
+    expect(pct()).toBe(100);
+
+    h!.onProgress!({ repos_done: 1, repos_total: 1, repo: 'r1', matched_files: 1000, mappings: 25_000 });
+    h!.onSummary!({ results: [], matched_files: 1000, mappings: 25_000 });
+  });
+
+  it('applying with chunk_total == 0 falls back to pulling label (guard)', () => {
+    let h: PullStreamHandlers | undefined;
+    vi.mocked(api.pullFileTagsStream).mockImplementation((_hashes, handlers) => {
+      h = handlers;
+      return vi.fn();
+    });
+    runPullTags({ hashes: ['a'] });
+    const job = () => activity.activities.find((a) => a.kind === 'pull-tags')!;
+
+    h!.onConnecting!({ repo: 'r1', index: 1, total: 1 });
+    // Edge case: applying with chunk_total == 0 should NOT render "applying tags — 0/0 files".
+    h!.onStage!({ repo: 'r1', index: 1, total: 1, phase: 'applying', chunk: 0, chunk_total: 0, bytes: 500_000, tags: 0 });
+    expect(job().detail).not.toContain('applying tags');
+    expect(job().detail).toContain('pulling r1');
+  });
+});
+
 describe('runPullTags floor clamp-up notice (#179)', () => {
   /** Run a pull and deliver one summary; returns the job. */
   function pullWithSummary(results: PullRepoOutcome[], matched = 0, mappings = 0) {
@@ -545,5 +616,197 @@ describe('runPullTags failure modal (#228)', () => {
     pullWithSummary([{ repo: 'second', matched_files: 0, mappings: 0, error: 'err 2' }]);
     expect(pullFailure.current).toMatchObject({ repos: expect.arrayContaining(['second']) });
     expect(pullFailure.current).toMatchObject({ repos: expect.not.arrayContaining(['first']) });
+  });
+});
+
+// §9.5 test 15 — stage line preserved on failure (#274, §7.2).
+describe('runPullTags stage-line preservation on failure (#274)', () => {
+  beforeEach(() => {
+    for (const a of [...activity.activities]) activity.dismiss(a.id);
+    pullFailure.dismiss();
+  });
+
+  it('job.detail keeps last stage line after a per-repo failure', () => {
+    let captured: PullStreamHandlers | undefined;
+    vi.mocked(api.pullFileTagsStream).mockImplementation((_hashes, handlers) => {
+      captured = handlers;
+      return vi.fn();
+    });
+    runPullTags({ hashes: ['aa'] });
+    const job = () => activity.activities.find((a) => a.kind === 'pull-tags')!;
+
+    // Drive a stage frame so lastStageLine is set.
+    captured!.onConnecting!({ repo: 'ptr', index: 1, total: 1 });
+    captured!.onStage!({
+      repo: 'ptr', index: 1, total: 1,
+      phase: 'chunk', chunk: 2, chunk_total: 3,
+      bytes: 500_000,
+    });
+    const stageDetail = job().detail;
+    expect(stageDetail).toContain('pulling ptr');
+
+    // Now deliver a failure summary. The detail must stay at the stage line.
+    captured!.onSummary!({
+      matched_files: 0,
+      mappings: 0,
+      results: [{ repo: 'ptr', matched_files: 0, mappings: 0, error: 'connection refused' }],
+    });
+
+    // The panel detail should be the stage line, not the raw error.
+    expect(job().detail).toBe(stageDetail);
+    expect(job().detail).not.toContain('connection refused');
+  });
+
+  it('job.detail falls back to result line when no stage was ever received', () => {
+    let captured: PullStreamHandlers | undefined;
+    vi.mocked(api.pullFileTagsStream).mockImplementation((_hashes, handlers) => {
+      captured = handlers;
+      return vi.fn();
+    });
+    runPullTags({ hashes: ['aa'] });
+    const job = () => activity.activities.find((a) => a.kind === 'pull-tags')!;
+
+    // No stage frame — deliver failure directly.
+    captured!.onSummary!({
+      matched_files: 0,
+      mappings: 0,
+      results: [{ repo: 'ptr', matched_files: 0, mappings: 0, error: 'connection refused' }],
+    });
+    // With no lastStageLine, falls back to result line (no new tags / etc.).
+    expect(job().detail).toBeDefined();
+    expect(job().detail).not.toContain('connection refused');
+  });
+});
+
+// §9.5 test 17 — retry-with-token (#270/#274, §7.4).
+describe('runPullTags retry-with-token (#270/#274)', () => {
+  beforeEach(() => {
+    for (const a of [...activity.activities]) activity.dismiss(a.id);
+    pullFailure.dismiss();
+  });
+
+  it('per-repo failure with resume token — retry re-posts token in next call', () => {
+    let capturedHashes: string[] | undefined;
+    let capturedResume: unknown;
+    let captured: PullStreamHandlers | undefined;
+    vi.mocked(api.pullFileTagsStream).mockImplementation((hashes, handlers, resume) => {
+      capturedHashes = hashes;
+      capturedResume = resume;
+      captured = handlers;
+      return vi.fn();
+    });
+    runPullTags({ hashes: ['aabb'] });
+
+    const token = {
+      repo: 'ptr',
+      prefix_bits: 16,
+      legs: [{ domain: 'sha256', buckets_done: 10, total: 20, fingerprint: { count: 100, digest: 12345 } }],
+    };
+    captured!.onSummary!({
+      matched_files: 0,
+      mappings: 0,
+      results: [{
+        repo: 'ptr',
+        matched_files: 0,
+        mappings: 0,
+        error: 'stream lost',
+        resume: token,
+        applied_files: 5,
+        applied_mappings: 500,
+        windows_done: 10,
+        windows_total: 20,
+      }],
+    });
+
+    expect(pullFailure.retry).toBeInstanceOf(Function);
+    // Capture retry before dismiss clears it.
+    const retryFn = pullFailure.retry!;
+    pullFailure.dismiss();
+    for (const a of [...activity.activities]) activity.dismiss(a.id);
+    retryFn();
+
+    // Second call should include the resume token.
+    expect(api.pullFileTagsStream).toHaveBeenCalledTimes(2);
+    expect(capturedResume).toEqual([token]);
+    expect(capturedHashes).toEqual(['aabb']);
+  });
+
+  it('per-repo failure without token — retry posts no resume (from-zero)', () => {
+    let capturedResume: unknown;
+    let captured: PullStreamHandlers | undefined;
+    vi.mocked(api.pullFileTagsStream).mockImplementation((_hashes, handlers, resume) => {
+      capturedResume = resume;
+      captured = handlers;
+      return vi.fn();
+    });
+    runPullTags({ hashes: ['aabb'] });
+
+    // Failure without resume field (old daemon or stale token).
+    captured!.onSummary!({
+      matched_files: 0,
+      mappings: 0,
+      results: [{ repo: 'ptr', matched_files: 0, mappings: 0, error: 'timeout' }],
+    });
+
+    // Capture retry before dismiss clears it.
+    const retryFn = pullFailure.retry!;
+    pullFailure.dismiss();
+    for (const a of [...activity.activities]) activity.dismiss(a.id);
+    retryFn();
+
+    // Second call: no 3rd arg (resume omitted entirely — old-daemon compat).
+    expect(api.pullFileTagsStream).toHaveBeenCalledTimes(2);
+    expect(capturedResume).toBeUndefined();
+  });
+
+  it('notice carries partial payload when outcome has new fields', () => {
+    let captured: PullStreamHandlers | undefined;
+    vi.mocked(api.pullFileTagsStream).mockImplementation((_hashes, handlers) => {
+      captured = handlers;
+      return vi.fn();
+    });
+    runPullTags({ hashes: ['aabb'] });
+
+    captured!.onSummary!({
+      matched_files: 0,
+      mappings: 0,
+      results: [{
+        repo: 'ptr',
+        matched_files: 0,
+        mappings: 0,
+        error: 'stream lost',
+        applied_files: 3,
+        applied_mappings: 42,
+        windows_done: 5,
+        windows_total: 10,
+      }],
+    });
+
+    expect(pullFailure.current).not.toBeNull();
+    const notice = pullFailure.current as { kind: string; partial?: unknown };
+    expect(notice.partial).toMatchObject({
+      appliedFiles: 3,
+      appliedMappings: 42,
+      windowsDone: 5,
+      windowsTotal: 10,
+    });
+  });
+
+  it('notice has no partial when outcome lacks new fields (old daemon)', () => {
+    let captured: PullStreamHandlers | undefined;
+    vi.mocked(api.pullFileTagsStream).mockImplementation((_hashes, handlers) => {
+      captured = handlers;
+      return vi.fn();
+    });
+    runPullTags({ hashes: ['aabb'] });
+
+    captured!.onSummary!({
+      matched_files: 0,
+      mappings: 0,
+      results: [{ repo: 'ptr', matched_files: 0, mappings: 0, error: 'timeout' }],
+    });
+
+    const notice = pullFailure.current as { kind: string; partial?: unknown };
+    expect(notice.partial).toBeUndefined();
   });
 });

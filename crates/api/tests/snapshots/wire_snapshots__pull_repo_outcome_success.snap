@@ -1,0 +1,14 @@
+---
+source: crates/api/tests/wire_snapshots.rs
+expression: "PullRepoOutcome\n{\n    repo: \"ptr\".into(), matched_files: 71_011, mappings: 4_539_612,\n    missing_sha256: 0, error: None, notice: None, applied_files: 0,\n    applied_mappings: 0, windows_done: 0, windows_total: 0, resume: None,\n}"
+---
+{
+  "repo": "ptr",
+  "matched_files": 71011,
+  "mappings": 4539612,
+  "missing_sha256": 0,
+  "applied_files": 0,
+  "applied_mappings": 0,
+  "windows_done": 0,
+  "windows_total": 0
+}

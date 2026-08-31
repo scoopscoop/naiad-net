@@ -929,7 +929,7 @@ fn multi_window_pull_emits_chunk_stages_in_order() {
     let db = Mutex::new(db);
 
     let obs = RecordingObserver::new();
-    pull_repo_for_hashes(&db, &CapsCache::new(), "ptr", 256, &hashes, &obs).unwrap();
+    pull_repo_for_hashes(&db, &CapsCache::new(), "ptr", 256, &hashes, &obs, None).unwrap();
 
     let phases = obs.phases.into_inner();
 
@@ -989,10 +989,12 @@ fn multi_window_pull_emits_chunk_stages_in_order() {
         assert!(w[0] <= w[1], "tags decreased: {w:?}");
     }
 
-    // Sequence must end with Merging then Done (no Progress event — the SSE
-    // handler emits Progress separately after the observer completes).
-    let last_two: Vec<&str> = phases
+    // Sequence must end with Merging then (optionally Applying×N then) Done.
+    // Filter Applying out before checking bookends: Applying fires between
+    // Merging and Done (#270) so the raw last-two may be ["done", "applying"].
+    let bookend_phases: Vec<&str> = phases
         .iter()
+        .filter(|p| !matches!(p, PullPhase::Applying { .. }))
         .rev()
         .take(2)
         .map(|p| match p {
@@ -1003,13 +1005,14 @@ fn multi_window_pull_emits_chunk_stages_in_order() {
             PullPhase::RowReceived { .. } => "row",
             // Window shrink-retry (#177): not relevant to this bookend check.
             PullPhase::WindowRetry { .. } => "retry",
+            PullPhase::Applying { .. } => unreachable!("filtered above"),
         })
         .collect::<Vec<_>>();
-    // last_two is in reverse order: [Done, Merging]
+    // bookend_phases is in reverse order: [Done, Merging]
     assert_eq!(
-        last_two,
+        bookend_phases,
         ["done", "merging"],
-        "phases must end with Merging then Done"
+        "phases must end with Merging (then Applying*) then Done"
     );
 }
 
@@ -1046,7 +1049,7 @@ fn serve_hint_sizes_first_window() {
         let db = Mutex::new(db);
 
         let obs = RecordingObserver::new();
-        pull_repo_for_hashes(&db, &CapsCache::new(), "ptr", 256, &hashes, &obs).unwrap();
+        pull_repo_for_hashes(&db, &CapsCache::new(), "ptr", 256, &hashes, &obs, None).unwrap();
 
         let phases = obs.phases.into_inner();
         let first_request = phases
@@ -1109,7 +1112,16 @@ fn dual_domain_leg_shows_domain_transition() {
     let db = Mutex::new(db);
 
     let obs = RecordingObserver::new();
-    pull_repo_for_hashes(&db, &CapsCache::new(), "ptr", 256, &hashes_blake3, &obs).unwrap();
+    pull_repo_for_hashes(
+        &db,
+        &CapsCache::new(),
+        "ptr",
+        256,
+        &hashes_blake3,
+        &obs,
+        None,
+    )
+    .unwrap();
 
     let domains = obs.domains.into_inner();
     let phases = obs.phases.into_inner();
@@ -1187,6 +1199,8 @@ fn dual_domain_leg_shows_domain_transition() {
             PullPhase::RowReceived { .. } => {}
             // Window shrink-retry (#177): not relevant to leg-monotonicity check.
             PullPhase::WindowRetry { .. } => {}
+            // Apply-phase progress (#270): not relevant to leg-monotonicity check.
+            PullPhase::Applying { .. } => {}
         }
     }
 }
@@ -1411,7 +1425,7 @@ fn floor_clamp_notice_reaches_hash_targeted_pull() {
     // Ceiling 12 < floor 16 → the sha256 leg clamps up and pushes a notice,
     // exactly as the streamed handler's `repo_max_query_bits` hint (12) would.
     let obs = RecordingObserver::new();
-    pull_repo_for_hashes(&db, &cache, "ptr", 12, &[owned], &obs).unwrap();
+    pull_repo_for_hashes(&db, &cache, "ptr", 12, &[owned], &obs, None).unwrap();
 
     let svc_id = db
         .lock()
@@ -1707,7 +1721,7 @@ fn clamped_empty_hint_first_window_is_min_window() {
 
     let obs = RecordingObserver::new();
     // max_query_bits = 24 < advertised = 32 → clamped pull.
-    pull_repo_for_hashes(&db, &CapsCache::new(), "ptr178a", 24, &hashes, &obs).unwrap();
+    pull_repo_for_hashes(&db, &CapsCache::new(), "ptr178a", 24, &hashes, &obs, None).unwrap();
 
     let phases = obs.phases.into_inner();
     let first_window = phases
@@ -1767,7 +1781,7 @@ fn clamped_scaled_hint_first_window_is_w0() {
 
     let obs = RecordingObserver::new();
     // max_query_bits = 24 < advertised = 32 → clamped pull.
-    pull_repo_for_hashes(&db, &CapsCache::new(), "ptr178b", 24, &hashes, &obs).unwrap();
+    pull_repo_for_hashes(&db, &CapsCache::new(), "ptr178b", 24, &hashes, &obs, None).unwrap();
 
     let phases = obs.phases.into_inner();
     let first_window = phases

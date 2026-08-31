@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createTagSession, KNOWN_TAGS_CHUNK, RESET_YIELD_MIN, type TagSessionDeps } from './tag-session.svelte';
-import type { FileDto, TagSessionApplySummary, TagSessionUnapplySummary } from './types';
+import type { FileDto, TagSessionApplyFile, TagSessionApplySummary, TagSessionUnapplySummary } from './types';
 
 const file = (h: string): FileDto => ({
   hash: h, name: `${h}.png`, size: 1, path: `C:/img/${h}.png`,
@@ -195,7 +195,7 @@ describe('createTagSession', () => {
     const result = await s.apply();
     expect(result).not.toBeNull();
     // Row 'b' has no accepted tags and must be dropped; 'maid' must be absent.
-    expect(applyFn).toHaveBeenCalledWith('hydrus', [{ hash: 'a', tags: ['1girl'] }], null);
+    expect(applyFn).toHaveBeenCalledWith('hydrus', [expect.objectContaining({ hash: 'a', tags: ['1girl'] })], null);
     expect(s.applied).toBe(true);
     expect(s.canApply).toBe(false);
   });
@@ -350,7 +350,7 @@ describe('createTagSession', () => {
 
     const undoResult = await s.undoApply();
     expect(undoResult).toEqual({ files: 1, mappings_removed: 1, skipped: 0 });
-    expect(unapplyFn).toHaveBeenCalledWith('hydrus', [{ hash: 'a', tags: ['1girl'] }], null);
+    expect(unapplyFn).toHaveBeenCalledWith('hydrus', [expect.objectContaining({ hash: 'a', tags: ['1girl'] })], null, [], []);
     expect(s.applied).toBe(false);
     expect(s.canUndo).toBe(false);
   });
@@ -559,8 +559,8 @@ describe('createTagSession — multi-stream', () => {
     expect(result).not.toBeNull();
     // Two separate calls, each with only their plugin's tags.
     expect(applyFn).toHaveBeenCalledTimes(2);
-    expect(applyFn).toHaveBeenCalledWith('plug-a', [{ hash: 'F', tags: ['tag-a1', 'tag-a2'] }], null);
-    expect(applyFn).toHaveBeenCalledWith('plug-b', [{ hash: 'F', tags: ['tag-b1', 'tag-b2', 'tag-b3'] }], null);
+    expect(applyFn).toHaveBeenCalledWith('plug-a', [expect.objectContaining({ hash: 'F', tags: ['tag-a1', 'tag-a2'] })], null);
+    expect(applyFn).toHaveBeenCalledWith('plug-b', [expect.objectContaining({ hash: 'F', tags: ['tag-b1', 'tag-b2', 'tag-b3'] })], null);
     // Summary counters summed (2 + 3 = 5).
     expect(result!.mappings_applied).toBe(5);
     expect(s.applied).toBe(true);
@@ -588,8 +588,8 @@ describe('createTagSession — multi-stream', () => {
     const undoResult = await s.undoApply();
     expect(undoResult).not.toBeNull();
     expect(unapplyFn).toHaveBeenCalledTimes(2);
-    expect(unapplyFn).toHaveBeenCalledWith('pa', [{ hash: 'F', tags: ['ta'] }], null);
-    expect(unapplyFn).toHaveBeenCalledWith('pb', [{ hash: 'F', tags: ['tb'] }], null);
+    expect(unapplyFn).toHaveBeenCalledWith('pa', [expect.objectContaining({ hash: 'F', tags: ['ta'] })], null, [], []);
+    expect(unapplyFn).toHaveBeenCalledWith('pb', [expect.objectContaining({ hash: 'F', tags: ['tb'] })], null, [], []);
     // Removals summed (1 + 1 = 2).
     expect(undoResult!.mappings_removed).toBe(2);
     expect(s.applied).toBe(false);
@@ -620,7 +620,7 @@ describe('createTagSession — multi-stream', () => {
     // Undo calls unapply only for 'good' (the succeeded plugin).
     await s.undoApply();
     expect(unapplyFn).toHaveBeenCalledTimes(1);
-    expect(unapplyFn).toHaveBeenCalledWith('good', expect.any(Array), null);
+    expect(unapplyFn).toHaveBeenCalledWith('good', expect.any(Array), null, [], []);
   });
 
   it('all-apply failure: both reject → applied false, error set, session editable', async () => {
@@ -723,7 +723,7 @@ describe('createTagSession — multi-stream', () => {
     unapplyFn.mockResolvedValueOnce({ files: 1, mappings_removed: 1, skipped: 0 });
     const retry = await s.undoApply();
     expect(retry).not.toBeNull();
-    expect(unapplyFn).toHaveBeenLastCalledWith('pb', [{ hash: 'F', tags: ['tb'] }], null);
+    expect(unapplyFn).toHaveBeenLastCalledWith('pb', [{ hash: 'F', tags: ['tb'] }], null, [], []);
     expect(s.applied).toBe(false);
   });
 
@@ -1011,10 +1011,10 @@ describe('incremental runTally / acceptedCount', () => {
           { hash: 'a', status: 'done', proposals: [
             { tag: 'maid', origin: 'p1', selectionIndex: 0, vetoed: false },
             { tag: '1girl', origin: 'p1', selectionIndex: 0, vetoed: true },
-          ], knownAllCount: 0 },
-          { hash: 'b', status: 'no-results', proposals: [], knownAllCount: 0 },
-          { hash: 'c', status: 'error', proposals: [], knownAllCount: 0 },
-          { hash: 'd', status: 'idle', proposals: [], knownAllCount: 0 },
+          ], knownAllCount: 0, urls: [], notes: [], capturedFrom: null },
+          { hash: 'b', status: 'no-results', proposals: [], knownAllCount: 0, urls: [], notes: [], capturedFrom: null },
+          { hash: 'c', status: 'error', proposals: [], knownAllCount: 0, urls: [], notes: [], capturedFrom: null },
+          { hash: 'd', status: 'idle', proposals: [], knownAllCount: 0, urls: [], notes: [], capturedFrom: null },
         ],
         initialSelected: ['p1'],
       },
@@ -1076,6 +1076,159 @@ describe('incremental runTally / acceptedCount', () => {
     st.calls[1].handlers.onFileError({ hash: 'a', message: 'boom', index: 1, total: 1 });
     expect(s.runTally).toEqual({ withTags: 0, noNew: 0, errored: 1, resolved: 1 });
     expect(s.runTally).toEqual(scanTally(s));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// URL/note capture extras (M4, spec 2026-08-30-tagger-session-urls-notes)
+// ---------------------------------------------------------------------------
+
+describe('extras capture (M4)', () => {
+  it('ingestResult stores urls/notes/capturedFrom when result carries extras', async () => {
+    const st = stubStream();
+    const s = createTagSession([file('a')], deps({ stream: st.stream }));
+    s.setMethod('e621');
+    await s.run();
+    st.calls[0].handlers.onResult({
+      hash: 'a',
+      tags: ['character:samus'],
+      urls: [{ url: 'https://e621.net/posts/1' }],
+      notes: [{ key: 'ocr', body: 'hello' }],
+      index: 1,
+      total: 1,
+    });
+    const row = s.rows.find((r) => r.hash === 'a')!;
+    expect(row.urls).toEqual([{ url: 'https://e621.net/posts/1' }]);
+    expect(row.notes).toEqual([{ key: 'ocr', body: 'hello' }]);
+    expect(row.capturedFrom).toBe('e621');
+  });
+
+  it('ingestResult leaves arrays empty when result has no extras (back-compat)', async () => {
+    const st = stubStream();
+    const s = createTagSession([file('a')], deps({ stream: st.stream }));
+    s.setMethod('hydrus');
+    await s.run();
+    // Old-daemon result: no urls/notes fields.
+    st.calls[0].handlers.onResult({ hash: 'a', tags: ['maid'], index: 1, total: 1 });
+    const row = s.rows.find((r) => r.hash === 'a')!;
+    expect(row.urls).toEqual([]);
+    expect(row.notes).toEqual([]);
+    expect(row.capturedFrom).toBeNull();
+  });
+
+  it('apply() attaches captured extras to the single capturer plugin file', async () => {
+    const st = stubStream();
+    const applyFn = vi.fn(async (): Promise<TagSessionApplySummary> => ({
+      files: 1, mappings_applied: 1, skipped: 0, service_id: 1, origin: 'e621',
+    }));
+    const s = createTagSession([file('a')], deps({ stream: st.stream, apply: applyFn }));
+    s.setMethod('e621');
+    await s.run();
+    st.calls[0].handlers.onResult({
+      hash: 'a', tags: ['character:samus'],
+      urls: [{ url: 'https://e621.net/posts/1' }],
+      notes: [{ key: 'ocr', body: 'hi' }],
+      index: 1, total: 1,
+    });
+    st.calls[0].handlers.onSummary({ files: 1, results: 1, no_results: 0, errors: 0 });
+    await s.apply();
+    expect(applyFn).toHaveBeenCalledOnce();
+    const sentFiles = (applyFn.mock.calls[0] as unknown as [string, TagSessionApplyFile[]])[1];
+    const sentFile = sentFiles[0];
+    expect(sentFile.hash).toBe('a');
+    expect(sentFile.urls).toEqual([{ url: 'https://e621.net/posts/1' }]);
+    expect(sentFile.notes).toEqual([{ key: 'ocr', body: 'hi' }]);
+  });
+
+  it('apply() sends extras only on the capturer plugin file, not on other plugins sharing the same file', async () => {
+    // Two plugins: 'plug-a' captures extras, 'plug-b' does not.
+    // Both propose accepted tags for the same file.
+    const st = stubStream();
+    const applyFn = vi.fn(async (pluginId: string): Promise<TagSessionApplySummary> => ({
+      files: 1, mappings_applied: 1, skipped: 0, service_id: 1, origin: pluginId,
+    }));
+    const s = createTagSession([file('F')], deps({ stream: st.stream, apply: applyFn }));
+    s.setMethods(['plug-a', 'plug-b']);
+    await s.run();
+    const cA = st.calls.find((c) => c.pluginId === 'plug-a')!;
+    const cB = st.calls.find((c) => c.pluginId === 'plug-b')!;
+    // plug-a result carries extras; plug-b result does not.
+    cA.handlers.onResult({
+      hash: 'F', tags: ['tag-a'],
+      urls: [{ url: 'https://e621.net/posts/1' }],
+      notes: [{ key: 'ocr', body: 'hi' }],
+      index: 1, total: 1,
+    });
+    cB.handlers.onResult({ hash: 'F', tags: ['tag-b'], index: 1, total: 1 });
+    cA.handlers.onSummary({ files: 1, results: 1, no_results: 0, errors: 0 });
+    cB.handlers.onSummary({ files: 1, results: 1, no_results: 0, errors: 0 });
+    await s.apply();
+    expect(applyFn).toHaveBeenCalledTimes(2);
+    // plug-a's file must carry the captured extras.
+    const callA = applyFn.mock.calls.find((c) => (c as unknown[])[0] === 'plug-a')!;
+    const fileA = ((callA as unknown as [string, TagSessionApplyFile[]])[1])[0];
+    expect(fileA.urls).toEqual([{ url: 'https://e621.net/posts/1' }]);
+    expect(fileA.notes).toEqual([{ key: 'ocr', body: 'hi' }]);
+    // plug-b's file must have empty urls and notes.
+    const callB = applyFn.mock.calls.find((c) => (c as unknown[])[0] === 'plug-b')!;
+    const fileB = ((callB as unknown as [string, TagSessionApplyFile[]])[1])[0];
+    expect(fileB.urls).toEqual([]);
+    expect(fileB.notes).toEqual([]);
+  });
+
+  it('undoApply() passes the undo ledgers returned by apply back to unapply', async () => {
+    const st = stubStream();
+    const urlsInserted = [{ hash: 'a', urls: ['https://e621.net/posts/1'] }];
+    const notesTouched = [{ hash: 'a', notes: [{ key: 'ocr', prior_body: null }] }];
+    const applyFn = vi.fn(async (): Promise<TagSessionApplySummary> => ({
+      files: 1, mappings_applied: 1, skipped: 0, service_id: 1, origin: 'e621',
+      urls_inserted: urlsInserted,
+      notes_touched: notesTouched,
+    }));
+    const unapplyFn = vi.fn(async (): Promise<TagSessionUnapplySummary> => ({
+      files: 1, mappings_removed: 1, skipped: 0,
+    }));
+    const s = createTagSession([file('a')], deps({ stream: st.stream, apply: applyFn, unapply: unapplyFn }));
+    s.setMethod('e621');
+    await s.run();
+    st.calls[0].handlers.onResult({ hash: 'a', tags: ['character:samus'], index: 1, total: 1 });
+    st.calls[0].handlers.onSummary({ files: 1, results: 1, no_results: 0, errors: 0 });
+    await s.apply();
+    await s.undoApply();
+    expect(unapplyFn).toHaveBeenCalledOnce();
+    const callArgs = unapplyFn.mock.calls[0] as unknown as unknown[];
+    expect(callArgs[3]).toEqual(urlsInserted); // urlsInserted
+    expect(callArgs[4]).toEqual(notesTouched); // notesTouched
+  });
+
+  it('apply() creates an entry for the capturer even when no tags accepted on that file (urls-only row)', async () => {
+    const st = stubStream();
+    const applyFn = vi.fn(async (): Promise<TagSessionApplySummary> => ({
+      files: 1, mappings_applied: 1, skipped: 0, service_id: 1, origin: 'e621',
+    }));
+    // Two files: 'a' has only extras (no tags), 'b' has tags (provides acceptedCount > 0).
+    const s = createTagSession([file('a'), file('b')], deps({ stream: st.stream, apply: applyFn }));
+    s.setMethod('e621');
+    await s.run();
+    // File 'a': extras only, no tags.
+    st.calls[0].handlers.onResult({
+      hash: 'a', tags: [],
+      urls: [{ url: 'https://e621.net/posts/99' }],
+      notes: [],
+      index: 1, total: 2,
+    });
+    // File 'b': one new tag, no extras — provides the acceptedCount to enable apply.
+    st.calls[0].handlers.onResult({ hash: 'b', tags: ['solo'], index: 2, total: 2 });
+    st.calls[0].handlers.onSummary({ files: 2, results: 2, no_results: 0, errors: 0 });
+    await s.apply();
+    // apply must have been called (not skipped because canApply was true due to 'b').
+    expect(applyFn).toHaveBeenCalledOnce();
+    const sent = (applyFn.mock.calls[0] as unknown as [string, TagSessionApplyFile[]])[1];
+    // File 'a' must be in the group for 'e621' with empty tags but the captured url.
+    const fileA = sent.find((f) => f.hash === 'a');
+    expect(fileA).toBeDefined();
+    expect(fileA!.tags).toEqual([]);
+    expect(fileA!.urls).toEqual([{ url: 'https://e621.net/posts/99' }]);
   });
 });
 

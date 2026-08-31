@@ -67,6 +67,9 @@ vi.mock('./lib/api', async (importOriginal) => {
     getGallerySort: vi.fn(),
     setGallerySort: vi.fn(),
     listRejections: vi.fn(),
+    // Mocked so the DetailView URL/notes panels don't hit real fetch on mount.
+    fileUrls: vi.fn(),
+    fileNotes: vi.fn(),
     // Mocked so NavRail's mount call doesn't produce a spurious error toast in tests.
     listNamespaces: vi.fn(),
   };
@@ -136,6 +139,8 @@ describe('App import wiring', () => {
     vi.mocked(api.getGallerySort).mockResolvedValue({ ...DEFAULT_SORT });
     vi.mocked(api.setGallerySort).mockResolvedValue(undefined);
     vi.mocked(api.listRejections).mockResolvedValue([]);
+    vi.mocked(api.fileUrls).mockResolvedValue([]);
+    vi.mocked(api.fileNotes).mockResolvedValue([]);
     vi.mocked(api.listNamespaces).mockResolvedValue([]);
     // The tabs store is an app-wide singleton; reset to one empty gallery tab.
     resetTabs();

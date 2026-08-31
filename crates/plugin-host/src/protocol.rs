@@ -17,8 +17,9 @@ use crate::error::{Error, Result};
 
 /// The daemon's plugin protocol version: `(major, minor)`.
 ///
-/// v1 ships as `(1, 0)`.
-pub const PLUGIN_PROTOCOL: (u16, u16) = (1, 0);
+/// `(1, 1)` adds optional `urls`/`notes` sibling arrays to the `tags_for`
+/// result. Major stays `1` so all existing plugins pass `validate_handshake`.
+pub const PLUGIN_PROTOCOL: (u16, u16) = (1, 1);
 
 // ── Handshake request (`initialize`) ─────────────────────────────────────────
 
@@ -348,8 +349,8 @@ mod tests {
     }
 
     #[test]
-    fn plugin_protocol_constant_is_v1() {
-        assert_eq!(PLUGIN_PROTOCOL, (1, 0));
+    fn plugin_protocol_constant_is_v1_1() {
+        assert_eq!(PLUGIN_PROTOCOL, (1, 1));
     }
 
     // ── HandshakeCapabilities conversion ──────────────────────────────────────

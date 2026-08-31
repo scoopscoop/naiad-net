@@ -33,8 +33,8 @@ use crate::catchup::CatchupShared;
 use crate::startup_gate::StartupGate;
 
 pub use ops::{
-    BackupError, BackupResult, CapsCache, FilePullOutcome, ImportSummary, RescanProgress,
-    ScanProfile, SubmitError, add_parent, add_sibling, add_tags, display_tags,
+    BackupError, BackupResult, CapsCache, FilePullOutcome, ImportSummary, PullFailure,
+    RescanProgress, ScanProfile, SubmitError, add_parent, add_sibling, add_tags, display_tags,
     display_tags_detailed, do_backup, import_path, list_parents, list_relations, list_repos,
     list_roots, list_siblings, list_tags, mark_missing_under, pull_relations, pull_repo,
     pull_repo_for_hashes, register_root, reindex_remove, reindex_upsert, reject_mapping,

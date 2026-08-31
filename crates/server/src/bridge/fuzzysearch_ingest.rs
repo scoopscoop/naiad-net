@@ -277,7 +277,7 @@ pub fn resume_decision(
 
 use std::time::Instant;
 
-use crate::bridge::sidecar::Sidecar;
+use crate::bridge::sidecar::{Sidecar, SidecarFormat};
 
 /// Seed-scale chunk: mappings per flush transaction (mirrors seed's CHUNK_SIZE).
 const CHUNK_SIZE: usize = 250_000;
@@ -600,22 +600,31 @@ fn flush_chunk_committing(
         .conn()
         .unchecked_transaction()
         .context("opening ingest chunk tx")?;
-    for (hash, tags) in items.drain(..) {
-        let mut ids: Vec<u64> = Vec::with_capacity(tags.len());
-        for t in &tags {
-            // `<site> id:N` tags (identified by the ` id:` infix) are unique per
-            // row and never re-hit across rows — caching them fills the intern
-            // cache and evicts hot artist:/posted: entries at the cap-clear.
-            // Route them through intern_tag_uncached; all other tags use the
-            // normal cached path.
-            let id = if t.contains(" id:") {
-                sc.intern_tag_uncached(t)?
-            } else {
-                sc.intern_tag(cache, t)?
-            };
-            ids.push(id);
+    match sc.format() {
+        SidecarFormat::AttrV2 => {
+            for (hash, tags) in items.drain(..) {
+                summary.mappings_written += sc.merge_tag_texts(&hash, &tags)? as u64;
+            }
         }
-        summary.mappings_written += sc.merge_tag_ids(&hash, &ids)? as u64;
+        SidecarFormat::Interned => {
+            for (hash, tags) in items.drain(..) {
+                let mut ids: Vec<u64> = Vec::with_capacity(tags.len());
+                for t in &tags {
+                    // `<site> id:N` tags (identified by the ` id:` infix) are unique per
+                    // row and never re-hit across rows — caching them fills the intern
+                    // cache and evicts hot artist:/posted: entries at the cap-clear.
+                    // Route them through intern_tag_uncached; all other tags use the
+                    // normal cached path.
+                    let id = if t.contains(" id:") {
+                        sc.intern_tag_uncached(t)?
+                    } else {
+                        sc.intern_tag(cache, t)?
+                    };
+                    ids.push(id);
+                }
+                summary.mappings_written += sc.merge_tag_ids(&hash, &ids)? as u64;
+            }
+        }
     }
     if let Some(ck) = checkpoint {
         sc.write_ingest_checkpoint(
@@ -989,6 +998,20 @@ mod tests {
                 sc.origin().unwrap(),
                 Some("fuzzysearch".to_string()),
                 "sidecar must record the origin"
+            );
+
+            // #273: ingest writes attr-v2 (marker set, defs table empty).
+            assert_eq!(
+                sc.get_flag(crate::bridge::sidecar::SIDECAR_FORMAT_KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some("attr-v2"),
+                "ingest must stamp attr-v2"
+            );
+            assert_eq!(
+                sc.tag_def_count().unwrap(),
+                0,
+                "attr-v2 has no interned defs"
             );
 
             // Multi-artist row (id 2): two artist tags + id + posted (bucket() sorts).

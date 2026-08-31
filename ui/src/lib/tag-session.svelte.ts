@@ -3,6 +3,8 @@
  *  passes no deps (real api); tests pass stubs. */
 import type {
   FileDto,
+  NoteCapture,
+  NoteUndoFile,
   TagSessionApplyFile,
   TagSessionApplySummary,
   TagSessionFileError,
@@ -11,6 +13,8 @@ import type {
   TagSessionRunSummary,
   TagSessionUnapplySummary,
   TagSessionVeto,
+  UrlCapture,
+  UrlUndoFile,
 } from './types';
 import { tagSessionStream, applyTagSession, unapplyTagSession, tagsDetailed, fileTagsRaw, taggerKnownTags, syncTagSessionCuration } from './api';
 
@@ -32,6 +36,11 @@ export interface Row {
   error?: string;
   proposals: Proposal[];
   knownAllCount: number;
+  /** Preview-captured extras (informational; not persisted across resume). */
+  urls: UrlCapture[];
+  notes: NoteCapture[];
+  /** Plugin id that produced the captured extras (origin attribution on apply). */
+  capturedFrom: string | null;
 }
 
 /** Injected effects; defaults hit the real api. `stream` returns an abort closer. */
@@ -53,7 +62,13 @@ export interface TagSessionDeps {
     sendHashes?: boolean,
   ) => () => void;
   apply: (pluginId: string, files: TagSessionApplyFile[], sessionId?: number | null) => Promise<TagSessionApplySummary>;
-  unapply: (pluginId: string, files: TagSessionApplyFile[], sessionId?: number | null) => Promise<TagSessionUnapplySummary>;
+  unapply: (
+    pluginId: string,
+    files: TagSessionApplyFile[],
+    sessionId?: number | null,
+    urlsInserted?: UrlUndoFile[],
+    notesTouched?: NoteUndoFile[],
+  ) => Promise<TagSessionUnapplySummary>;
   knownTags: (hash: string) => Promise<string[]>;
   /** Batched known-tags fetch: hash → known set for a chunk of hashes, one
    *  request. Optional: when present run() uses it in sequential chunks
@@ -119,7 +134,7 @@ export interface TagSessionOpts {
 
 export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDeps, opts: TagSessionOpts = {}) {
   let rows = $state<Row[]>(
-    opts.initialRows ?? files.map((f) => ({ hash: f.hash, status: 'idle', proposals: [], knownAllCount: 0 })),
+    opts.initialRows ?? files.map((f) => ({ hash: f.hash, status: 'idle', proposals: [], knownAllCount: 0, urls: [], notes: [], capturedFrom: null })),
   );
   /** Ordered list of selected plugin ids. Order = menu order, which determines
    *  selection index for deterministic dedup (§4.5). */
@@ -149,7 +164,7 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
    *  Undo iterates this list and calls unapply once per entry, so it removes
    *  exactly what landed (not more). Keyed by pluginId so partial failures leave
    *  only the succeeded plugins here. */
-  let lastApplied = $state<Array<{ pluginId: string; files: TagSessionApplyFile[] }>>([]);
+  let lastApplied = $state<Array<{ pluginId: string; files: TagSessionApplyFile[]; urlsUndo: UrlUndoFile[]; notesUndo: NoteUndoFile[] }>>([]);
   /** Plugin batches whose apply() failed in the most recent apply()/retryFailedApply()
    *  call. Non-empty only when at least one plugin succeeded (applied=true) but some
    *  failed — the user can retry just the failed ones. Cleared on a successful retry
@@ -329,6 +344,16 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
         ? 'no-results'
         : 'done';
     acceptedCount += added; // new proposals are always vetoed:false
+    // Store captured extras when the result carries any. Note: extras persist on
+    // the row until a subsequent result for the same plugin re-captures them
+    // (consistent with the proposals-accumulate model). A re-run whose result
+    // has no extras leaves the prior urls/notes in place — callers that care
+    // about freshness should restart the session.
+    if ((r.urls && r.urls.length) || (r.notes && r.notes.length)) {
+      row.urls = r.urls ?? [];
+      row.notes = r.notes ?? [];
+      row.capturedFrom = pluginId;
+    }
     shiftTally(catBefore, catOf(row.status, row.proposals.length));
   }
 
@@ -827,9 +852,25 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
             if (!byPlugin.has(p.origin)) byPlugin.set(p.origin, []);
             byPlugin.get(p.origin)!.push(p.tag);
           }
+          // A urls/notes-only file (no accepted tags from its capturer) still
+          // needs an entry so its extras apply under the correct origin.
+          // CAVEAT (durable sessions): the server's apply-side assembles the tag
+          // list from DB proposals, not from this request's tags field. A file
+          // with zero accepted tag proposals is absent from the DB accepted set,
+          // so the server skips it and the extras are silently dropped. This
+          // zero-tags entry is effective only in the stateless path.
+          if ((row.urls.length || row.notes.length) && row.capturedFrom && !byPlugin.has(row.capturedFrom)) {
+            byPlugin.set(row.capturedFrom, []);
+          }
           for (const [pluginId, tags] of byPlugin) {
             if (!groups.has(pluginId)) groups.set(pluginId, []);
-            groups.get(pluginId)!.push({ hash: row.hash, tags });
+            const isCapturer = row.capturedFrom === pluginId;
+            groups.get(pluginId)!.push({
+              hash: row.hash,
+              tags,
+              urls: isCapturer ? row.urls : [],
+              notes: isCapturer ? row.notes : [],
+            });
           }
         }
         if (largeApply && end < rows.length) await yieldToPaint();
@@ -850,7 +891,7 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
       // must count that file once, else the toast reports 2× the real file count.
       const appliedHashes = new Set<string>();
       let totalSkipped = 0;
-      const newLastApplied: Array<{ pluginId: string; files: TagSessionApplyFile[] }> = [];
+      const newLastApplied: Array<{ pluginId: string; files: TagSessionApplyFile[]; urlsUndo: UrlUndoFile[]; notesUndo: NoteUndoFile[] }> = [];
       const newFailedBatches: Array<{ pluginId: string; files: TagSessionApplyFile[] }> = [];
       const failedMessages: string[] = [];
       // Backward compat (§4.8): with exactly one succeeded plugin the returned
@@ -872,7 +913,11 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
           const appliedFiles =
             summary.inserted && summary.inserted.length > 0 ? summary.inserted : files;
           for (const f of appliedFiles) appliedHashes.add(f.hash);
-          newLastApplied.push({ pluginId, files: appliedFiles });
+          newLastApplied.push({
+            pluginId, files: appliedFiles,
+            urlsUndo: summary.urls_inserted ?? [],
+            notesUndo: summary.notes_touched ?? [],
+          });
         } else {
           const msg = result.reason instanceof Error
             ? result.reason.message
@@ -942,7 +987,7 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
 
       for (const entry of entries) {
         try {
-          const result = await deps.unapply(entry.pluginId, entry.files, sessionId);
+          const result = await deps.unapply(entry.pluginId, entry.files, sessionId, entry.urlsUndo, entry.notesUndo);
           totalRemoved += result.mappings_removed;
           for (const f of entry.files) removedHashes.add(f.hash);
           totalSkipped += result.skipped;
@@ -999,7 +1044,7 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
       let totalMappings = 0;
       const appliedHashes = new Set<string>();
       let totalSkipped = 0;
-      const newLastApplied: Array<{ pluginId: string; files: TagSessionApplyFile[] }> = [];
+      const newLastApplied: Array<{ pluginId: string; files: TagSessionApplyFile[]; urlsUndo: UrlUndoFile[]; notesUndo: NoteUndoFile[] }> = [];
       const newFailedBatches: Array<{ pluginId: string; files: TagSessionApplyFile[] }> = [];
       const failedMessages: string[] = [];
       let singleServerFiles = 0;
@@ -1014,7 +1059,11 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
           const appliedFiles =
             summary.inserted && summary.inserted.length > 0 ? summary.inserted : files;
           for (const f of appliedFiles) appliedHashes.add(f.hash);
-          newLastApplied.push({ pluginId, files: appliedFiles });
+          newLastApplied.push({
+            pluginId, files: appliedFiles,
+            urlsUndo: summary.urls_inserted ?? [],
+            notesUndo: summary.notes_touched ?? [],
+          });
         } else {
           const msg = result.reason instanceof Error
             ? result.reason.message
@@ -1174,7 +1223,7 @@ export function rehydrateTagSession(
   const plan = prepareRehydration(resp);
   const initialRows: Row[] = files.map((f): Row => {
     const { status, error, proposals } = buildRehydratedRow(f.hash, plan);
-    return { hash: f.hash, status, error, proposals, knownAllCount: 0 };
+    return { hash: f.hash, status, error, proposals, knownAllCount: 0, urls: [], notes: [], capturedFrom: null };
   });
 
   return createTagSession(files, deps, {

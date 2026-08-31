@@ -15,6 +15,8 @@
   import TagDrawer from './TagDrawer.svelte';
   import Spinner from './Spinner.svelte';
   import RejectedSection from './RejectedSection.svelte';
+  import KnownUrlsSection from './KnownUrlsSection.svelte';
+  import NotesPanel from './NotesPanel.svelte';
   import ReportModal from './ReportModal.svelte';
   import RejectFlash from './RejectFlash.svelte';
   import { onDestroy } from 'svelte';
@@ -380,6 +382,9 @@
         {#if adding}<Spinner size={12} />{:else}Add{/if}
       </button>
     </form>
+
+    <KnownUrlsSection hash={file.hash} />
+    <NotesPanel hash={file.hash} onerror={onerror} />
 
     <h3 class="section">IDENTITY</h3>
     <IdentityCard {file} />

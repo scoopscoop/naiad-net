@@ -21,21 +21,22 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use naiad_api::{
-    AccountDto, BackupReq, BackupSummary, BlockAddReq, BlockRuleDto, FileDto, FilePullRepoResult,
-    FilePullReq, GallerySortDto, HydrusConfigDto, HydrusConfigReq, ImportProgress, ParentDto,
+    AccountDto, BackupReq, BackupSummary, BlockAddReq, BlockRuleDto, DeleteFileNoteReq, FileDto,
+    FileNoteDto, FilePullRepoResult, FilePullReq, FileUrlDto, GallerySortDto, HydrusConfigDto,
+    HydrusConfigReq, ImportProgress, NoteCapture, NoteUndo, NoteUndoFile, ParentDto,
     PluginConfigResponse, PluginDto, PluginSettingDto, PullConnecting, PullError, PullProgress,
     PullRepoOutcome, PullStage, PullSummary, RawTagDto, RejectRequest, RejectResponse,
     RejectionDto, RelationEdgeDto, RelationPullReq, RelationPullSummary, RelationSectionDto,
     RelationStatusDto, RelationSubmitReq, RelationTagDto, RelationsImportSummary,
     RelationsProgress, RepoAddReq, RepoDto, RepoPriorityReq, RepoPullReq, RepoPullSummary,
     RepoQueryBitsReq, RepoReattachReq, ReportRequest, ScanError, ScanProgress, ScanReq,
-    ScanSummary, SetPluginConfigReq, SiblingDto, SiblingRemoveReq, SourceImportReq,
+    ScanSummary, SetFileNoteReq, SetPluginConfigReq, SiblingDto, SiblingRemoveReq, SourceImportReq,
     SourceImportSummary, SubmitReq, TagDetailDto, TagRelationsDto, TagSessionApplyFile,
     TagSessionApplyReq, TagSessionApplySummary, TagSessionCreateReq, TagSessionCreateResp,
     TagSessionCurationReq, TagSessionFileError, TagSessionGetResp, TagSessionListResp,
     TagSessionPair, TagSessionProposalDto, TagSessionResult, TagSessionRunSummary,
     TagSessionStreamReq, TagSessionSummary, TagSessionUnapplyReq, TagSessionUnapplySummary,
-    TaggerKnownTagsReq, TaggerLookupItem, TaggerLookupReq, TagsReq,
+    TaggerKnownTagsReq, TaggerLookupItem, TaggerLookupReq, TagsReq, UrlCapture, UrlUndoFile,
 };
 use naiad_core::Hash;
 use naiad_db::{Db, FileListing, TagSessionRow};
@@ -61,11 +62,12 @@ const DB_LOCK_WARN: Duration = Duration::from_secs(1);
 
 const GALLERY_SORT_SETTING_KEY: &str = "ui.gallery_sort";
 
-/// Body limit for tagger-session routes that carry the full file set in one
-/// JSON payload. A 90k-file session is ~6 MB of hashes on create/stream and can
-/// reach tens of MB of `file → tags` on apply/unapply — well past axum's 2 MB
-/// default, which made large sessions fail with 413 before any work started.
-/// The daemon is loopback-bound, so a generous limit is safe.
+/// Body limit for routes that carry the full file set in one JSON payload
+/// (tagger-session create/stream/apply, per-file pull-tags). A 90k-file
+/// selection is ~6 MB of hashes and apply bursts can reach tens of MB of
+/// `file → tags` — well past axum's 2 MB default, which made large requests
+/// fail with 413 before any work started. The daemon is loopback-bound, so a
+/// generous limit is safe.
 const TAGGER_SESSION_BODY_LIMIT: usize = 256 * 1024 * 1024;
 
 /// Build the axum router. Exposed so tests can drive it via `oneshot`.
@@ -114,11 +116,20 @@ pub fn app(state: AppState) -> Router {
         .route(naiad_api::API_REPOS_PULL, post(repos_pull_handler))
         .route(
             naiad_api::API_FILES_PULL_TAGS,
-            post(files_pull_tags_handler),
+            post(files_pull_tags_handler).layer(DefaultBodyLimit::max(TAGGER_SESSION_BODY_LIMIT)),
         )
         .route(
             naiad_api::API_FILES_PULL_TAGS_STREAM,
-            post(files_pull_tags_stream_handler),
+            post(files_pull_tags_stream_handler)
+                .layer(DefaultBodyLimit::max(TAGGER_SESSION_BODY_LIMIT)),
+        )
+        // ── Known URLs and File Notes endpoints (M6) ──
+        .route(naiad_api::API_FILES_URLS, get(file_urls_handler))
+        .route(
+            naiad_api::API_FILES_NOTES,
+            get(file_notes_get_handler)
+                .put(file_notes_put_handler)
+                .delete(file_notes_delete_handler),
         )
         .route(naiad_api::API_REPOS_SUBMIT, post(repos_submit_handler))
         .route(naiad_api::API_REPOS_PRIORITY, post(repos_priority_handler))
@@ -507,6 +518,7 @@ fn peer_allowed(peer: Option<SocketAddr>, allow_remote: bool) -> bool {
 }
 
 /// An error mapped to an HTTP status + plain-text body.
+#[derive(Debug)]
 pub(crate) struct ApiError(pub StatusCode, pub String);
 
 impl IntoResponse for ApiError {
@@ -1764,6 +1776,7 @@ async fn files_pull_tags_handler(
                     max_query_bits,
                     &hashes,
                     &naiad_netproto::NoopObserver,
+                    None,
                 ) {
                     Ok(outcome) => {
                         // §7.3 / #179: drain any pending clamp notice for this
@@ -1854,7 +1867,7 @@ impl naiad_netproto::PullObserver for SseObserver {
 
     fn on_phase(&self, phase: naiad_netproto::PullPhase) {
         use naiad_netproto::PullPhase::{
-            ChunkReceived, Done, Merging, RequestSent, RowReceived, WindowRetry,
+            Applying, ChunkReceived, Done, Merging, RequestSent, RowReceived, WindowRetry,
         };
         // A closed receiver (client hung up) is ignored, exactly like the
         // existing Connecting/Progress sends.
@@ -1947,6 +1960,33 @@ impl naiad_netproto::PullObserver for SseObserver {
                     retries: self.retries.get(),
                 }));
             }
+            // Apply-phase progress (#270). `done`/`total` are already cross-leg-
+            // adjusted by the closure built in ops::pull_repo_for_hashes, so the
+            // observer emits them verbatim — chunk/chunk_total are monotonic
+            // across both domain legs with no additional base cell needed here.
+            // `tags` carries the running mapping count (same quantity, same field).
+            Applying {
+                done,
+                total,
+                mappings,
+                ..
+            } => {
+                let _ = self.tx.send(PullMsg::Stage(PullStage {
+                    repo: self.repo.clone(),
+                    index: self.index,
+                    total: self.total,
+                    phase: "applying".into(),
+                    chunk: done,
+                    chunk_total: total,
+                    bytes: self.bytes.get(),
+                    domain: None,
+                    hashes: self.last_hashes.get(),
+                    tags: mappings,
+                    elapsed_ms: self.started.elapsed().as_millis() as u64,
+                    window: 0,
+                    retries: self.retries.get(),
+                }));
+            }
             Done => {
                 let t = self.last_total.get();
                 let _ = self.tx.send(PullMsg::Stage(PullStage {
@@ -2027,13 +2067,24 @@ impl naiad_netproto::PullObserver for SseObserver {
 /// Resolve the pull inputs up front: validate hashes and gather the subscribed
 /// repos in priority order. `Err(message)` is a "cannot even begin" condition
 /// that becomes a single terminal `error` event.
+///
+/// Returns `(hashes, repos, resume_tokens)` — the tokens are forwarded to the
+/// streaming handler so it can match each repo to its resume cursor (#270 §5.8).
 async fn prepare_pull_stream(
     state: &AppState,
     req: FilePullReq,
-) -> Result<(Vec<Hash>, Vec<naiad_db::SharedService>), String> {
+) -> Result<
+    (
+        Vec<Hash>,
+        Vec<naiad_db::SharedService>,
+        Vec<naiad_api::PullResumeToken>,
+    ),
+    String,
+> {
     if req.hashes.is_empty() {
         return Err("no hashes given".to_string());
     }
+    let resume_tokens = req.resume;
     let mut hashes = req
         .hashes
         .iter()
@@ -2062,7 +2113,7 @@ async fn prepare_pull_stream(
     if repos.is_empty() {
         return Err("no subscribed repositories".to_string());
     }
-    Ok((hashes, repos))
+    Ok((hashes, repos, resume_tokens))
 }
 
 /// `POST /api/files/pull-tags/stream` — SSE variant of the per-file pull.
@@ -2080,7 +2131,7 @@ async fn files_pull_tags_stream_handler(
         Err(message) => {
             let _ = tx.send(PullMsg::Error(message));
         }
-        Ok((hashes, repos)) => {
+        Ok((hashes, repos, resume_tokens)) => {
             let db = state.db.clone();
             let caps_cache = state.caps_cache.clone();
             let bits: Vec<u32> = repos
@@ -2113,6 +2164,8 @@ async fn files_pull_tags_stream_handler(
                         last_total: std::cell::Cell::new(0),
                         retries: std::cell::Cell::new(0),
                     };
+                    // Match a resume token to this repo by name (#270 §5.8).
+                    let resume_token = resume_tokens.iter().find(|t| t.repo == svc.name);
                     let outcome = match ops::pull_repo_for_hashes(
                         &db,
                         &caps_cache,
@@ -2120,8 +2173,11 @@ async fn files_pull_tags_stream_handler(
                         max_query_bits,
                         &hashes,
                         &obs,
+                        resume_token,
                     ) {
                         Ok(outcome) => {
+                            // §5.8: on a partial failure, count the partial stats
+                            // into cumulative totals (partial work is real work).
                             cum_files += outcome.stats.matched_files;
                             cum_mappings += outcome.stats.mappings;
                             // §7.3 / #179 / #192: drain any pending clamp notice
@@ -2129,19 +2185,41 @@ async fn files_pull_tags_stream_handler(
                             // it, exactly as the non-streamed FilePullRepoResult
                             // path does. At most one per repo+domain per session.
                             let notice = caps_cache.drain_pending_notice(svc.id);
-                            PullRepoOutcome {
-                                repo: svc.name.clone(),
-                                matched_files: outcome.stats.matched_files,
-                                mappings: outcome.stats.mappings,
-                                missing_sha256: outcome.missing_sha256.len() as u64,
-                                error: None,
-                                notice,
+                            if let Some(ref f) = outcome.failure {
+                                // Partial failure: non-fatal, error + partial fields + token.
+                                PullRepoOutcome {
+                                    repo: svc.name.clone(),
+                                    matched_files: outcome.stats.matched_files,
+                                    mappings: outcome.stats.mappings,
+                                    missing_sha256: outcome.missing_sha256.len() as u64,
+                                    error: Some(f.message.clone()),
+                                    notice,
+                                    applied_files: outcome.stats.matched_files,
+                                    applied_mappings: outcome.stats.mappings,
+                                    windows_done: f.windows_done as u64,
+                                    windows_total: f.windows_total as u64,
+                                    resume: Some(f.resume.clone()),
+                                }
+                            } else {
+                                // Full success: §5.8 partial fields are zero/absent.
+                                PullRepoOutcome {
+                                    repo: svc.name.clone(),
+                                    matched_files: outcome.stats.matched_files,
+                                    mappings: outcome.stats.mappings,
+                                    missing_sha256: outcome.missing_sha256.len() as u64,
+                                    error: None,
+                                    notice,
+                                    applied_files: 0,
+                                    applied_mappings: 0,
+                                    windows_done: 0,
+                                    windows_total: 0,
+                                    resume: None,
+                                }
                             }
                         }
-                        // As above: a repo that failed outright never resolved
-                        // any interop hash, so 0 is the honest count. Note the
-                        // counts stay per-repo — `PullSummary` deliberately has
-                        // no cumulative field to add them into.
+                        // Genuine cannot-proceed (unknown repo, handshake failure):
+                        // no partial data, no token. Note the counts stay per-repo —
+                        // `PullSummary` deliberately has no cumulative field for them.
                         Err(e) => PullRepoOutcome {
                             repo: svc.name.clone(),
                             matched_files: 0,
@@ -2149,6 +2227,11 @@ async fn files_pull_tags_stream_handler(
                             missing_sha256: 0,
                             error: Some(format!("{e:#}")),
                             notice: None,
+                            applied_files: 0,
+                            applied_mappings: 0,
+                            windows_done: 0,
+                            windows_total: 0,
+                            resume: None,
                         },
                     };
                     results.push(outcome);
@@ -2857,6 +2940,71 @@ async fn rejections_list_handler(
     ))
 }
 
+// ── Known URLs and File Notes handlers (spec 2026-08-28-known-urls-and-file-notes, M6) ──
+
+#[derive(Deserialize)]
+struct FileHashQuery {
+    file: String,
+}
+
+/// `GET /api/files/urls?file=<hash>` — list known URLs for a file with their
+/// origin. Dispatches on the read pool (tag-lane quality is not needed; no
+/// relation graph is involved). Returns 400 if the file is not in the library.
+async fn file_urls_handler(
+    State(state): State<AppState>,
+    Query(q): Query<FileHashQuery>,
+) -> Result<Json<Vec<FileUrlDto>>, ApiError> {
+    let file = q.file.clone();
+    let rows = on_read_db(&state, move |db| ops::list_file_urls_op(db, &file)).await?;
+    let dto = rows
+        .into_iter()
+        .map(|(url, origin)| FileUrlDto { url, origin })
+        .collect();
+    tracing::debug!(target: "db", file = %q.file, "file URLs listed");
+    Ok(Json(dto))
+}
+
+/// `GET /api/files/notes?file=<hash>` — list notes for a file.
+/// Returns 400 if the file is not in the library.
+async fn file_notes_get_handler(
+    State(state): State<AppState>,
+    Query(q): Query<FileHashQuery>,
+) -> Result<Json<Vec<FileNoteDto>>, ApiError> {
+    let rows = on_read_db(&state, move |db| ops::list_file_notes_op(db, &q.file)).await?;
+    let dto = rows
+        .into_iter()
+        .map(|(key, body, origin)| FileNoteDto { key, body, origin })
+        .collect();
+    Ok(Json(dto))
+}
+
+/// `PUT /api/files/notes` — upsert a manual note (`{hash, key, body}`).
+/// Returns 400 if the file is not in the library, the key is empty, or the key
+/// exceeds 128 bytes.
+async fn file_notes_put_handler(
+    State(state): State<AppState>,
+    Json(req): Json<SetFileNoteReq>,
+) -> Result<StatusCode, ApiError> {
+    on_db(&state, move |db| {
+        ops::upsert_file_note_op(db, &req.hash, &req.key, &req.body)
+    })
+    .await?;
+    Ok(StatusCode::OK)
+}
+
+/// `DELETE /api/files/notes` — delete a manual note (`{hash, key}`).
+/// Returns 200 whether or not the note existed (idempotent).
+async fn file_notes_delete_handler(
+    State(state): State<AppState>,
+    Json(req): Json<DeleteFileNoteReq>,
+) -> Result<StatusCode, ApiError> {
+    on_db(&state, move |db| {
+        ops::delete_file_note_op(db, &req.hash, &req.key)
+    })
+    .await?;
+    Ok(StatusCode::OK)
+}
+
 fn default_gallery_sort() -> GallerySortDto {
     GallerySortDto {
         key: "imported_at".to_string(),
@@ -3545,20 +3693,24 @@ fn session_preview_local(
     hydrus_reader: &mut Option<Result<naiad_plugin_hydrus::HydrusReader, String>>,
     plugin_id: &str,
     hash: &str,
-) -> Result<Vec<naiad_core::Tag>, String> {
+) -> Result<crate::plugins::SessionPreview, String> {
     if plugin_id == crate::plugins::HYDRUS_PLUGIN_ID {
         let reader = hydrus_reader.get_or_insert_with(|| {
             crate::plugins::session_hydrus_reader(cfg).map_err(|e| e.to_string())
         });
         match reader {
-            Ok(r) => {
-                crate::plugins::session_tags_for_with_reader(db, r, hash).map_err(|e| e.to_string())
-            }
+            Ok(r) => crate::plugins::session_tags_for_with_reader(db, r, hash)
+                .map(|tags| crate::plugins::SessionPreview {
+                    tags,
+                    urls: vec![],
+                    notes: vec![],
+                })
+                .map_err(|e| e.to_string()),
             Err(e) => Err(e.clone()),
         }
     } else {
         let no_overrides = std::collections::HashMap::new();
-        crate::plugins::lookup_any(db, registry, cfg, plugin_id, hash, false, &no_overrides)
+        crate::plugins::lookup_any_preview(db, registry, cfg, plugin_id, hash, &no_overrides)
             .map_err(|e| e.to_string())
     }
 }
@@ -3778,6 +3930,8 @@ async fn tagger_session_stream_handler(
                                     tags: tags.clone(),
                                     index,
                                     total,
+                                    urls: vec![],
+                                    notes: vec![],
                                 }))
                                 .is_err()
                             {
@@ -3835,24 +3989,30 @@ async fn tagger_session_stream_handler(
                             return;
                         }
                         let index = i + 1;
-                        let looked_up = match &repo_set {
-                            Some(repos) => {
-                                ops::repo_session_tags_for(&db, &caps_cache, repos, hash)
-                                    .map_err(|e| format!("{e:#}"))
-                            }
-                            None => session_preview_local(
-                                &db,
-                                &registry,
-                                &cfg,
-                                &mut hydrus_reader,
-                                &plugin_id,
-                                hash,
-                            ),
-                        };
+                        let looked_up: Result<crate::plugins::SessionPreview, String> =
+                            match &repo_set {
+                                Some(repos) => {
+                                    ops::repo_session_tags_for(&db, &caps_cache, repos, hash)
+                                        .map(|tags| crate::plugins::SessionPreview {
+                                            tags,
+                                            urls: vec![],
+                                            notes: vec![],
+                                        })
+                                        .map_err(|e| format!("{e:#}"))
+                                }
+                                None => session_preview_local(
+                                    &db,
+                                    &registry,
+                                    &cfg,
+                                    &mut hydrus_reader,
+                                    &plugin_id,
+                                    hash,
+                                ),
+                            };
                         match &looked_up {
-                            Ok(tags) => {
+                            Ok(preview) => {
                                 let tag_strs: Vec<String> =
-                                    tags.iter().map(|t| t.to_string()).collect();
+                                    preview.tags.iter().map(|t| t.to_string()).collect();
                                 if tag_strs.is_empty() {
                                     no_results += 1;
                                 } else {
@@ -3877,6 +4037,22 @@ async fn tagger_session_stream_handler(
                                     tags: tag_strs,
                                     index,
                                     total,
+                                    urls: preview
+                                        .urls
+                                        .iter()
+                                        .map(|(u, o)| UrlCapture {
+                                            url: u.clone(),
+                                            origin: o.clone(),
+                                        })
+                                        .collect(),
+                                    notes: preview
+                                        .notes
+                                        .iter()
+                                        .map(|n| NoteCapture {
+                                            key: n.key.clone(),
+                                            body: n.body.clone(),
+                                        })
+                                        .collect(),
                                 }));
                             }
                             Err(message) => {
@@ -3984,6 +4160,82 @@ async fn tagger_session_stream_handler(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
+// ── Ledger regroup / flatten helpers ─────────────────────────────────────────
+//
+// `apply_session` returns flat `(hash, …)` tuples; the HTTP response groups them
+// by file. `unapply_session` wants flat tuples again. These four pure functions
+// are the single source of truth for both transformations and are exercised by
+// both handlers and the `session_e2e_apply_ledger_regroup_unapply` unit test.
+
+/// Group a flat `(hash, normalized_url)` ledger into per-file `UrlUndoFile`s.
+/// The ledger must arrive already ordered by file (apply processes files in
+/// order), so the `last_mut` scan groups adjacent same-hash entries correctly.
+pub(crate) fn regroup_url_ledger(ledger: Vec<(String, String)>) -> Vec<UrlUndoFile> {
+    let mut out: Vec<UrlUndoFile> = Vec::new();
+    for (hash, url) in ledger {
+        match out.last_mut() {
+            Some(f) if f.hash == hash => f.urls.push(url),
+            _ => out.push(UrlUndoFile {
+                hash,
+                urls: vec![url],
+            }),
+        }
+    }
+    out
+}
+
+/// Flatten `UrlUndoFile`s back to `(hash, normalized_url)` tuples for
+/// `unapply_session`.
+pub(crate) fn flatten_url_ledger(files: &[UrlUndoFile]) -> Vec<(String, String)> {
+    files
+        .iter()
+        .flat_map(|f| f.urls.iter().map(|u| (f.hash.clone(), u.clone())))
+        .collect()
+}
+
+/// Group a flat `(hash, key, prior_body, prior_origin)` note ledger into
+/// per-file `NoteUndoFile`s.  Same ordering contract as `regroup_url_ledger`.
+pub(crate) fn regroup_note_ledger(
+    ledger: Vec<(String, String, Option<String>, Option<String>)>,
+) -> Vec<NoteUndoFile> {
+    let mut out: Vec<NoteUndoFile> = Vec::new();
+    for (hash, key, prior_body, prior_origin) in ledger {
+        let note = NoteUndo {
+            key,
+            prior_body,
+            prior_origin,
+        };
+        match out.last_mut() {
+            Some(f) if f.hash == hash => f.notes.push(note),
+            _ => out.push(NoteUndoFile {
+                hash,
+                notes: vec![note],
+            }),
+        }
+    }
+    out
+}
+
+/// Flatten `NoteUndoFile`s back to `(hash, key, prior_body, prior_origin)`
+/// tuples for `unapply_session`.
+pub(crate) fn flatten_note_ledger(
+    files: &[NoteUndoFile],
+) -> Vec<(String, String, Option<String>, Option<String>)> {
+    files
+        .iter()
+        .flat_map(|f| {
+            f.notes.iter().map(|n| {
+                (
+                    f.hash.clone(),
+                    n.key.clone(),
+                    n.prior_body.clone(),
+                    n.prior_origin.clone(),
+                )
+            })
+        })
+        .collect()
+}
+
 /// `POST /api/tagger/session/apply` — write the curated `file → tags` map into
 /// the method's local service, origin stamped (ADR 0026). Synchronous JSON, one
 /// bounded batch under the write lock — the `source_import_handler` shape.
@@ -4003,12 +4255,42 @@ async fn tagger_session_apply_handler(
     let started = Instant::now();
     let log_id = plugin_id.clone();
 
-    // Durable path: load accepted proposals from the DB (ignore request files).
-    // Stateless path: use request files directly.
-    let files: Vec<(String, Vec<String>)> = if let Some(sid) = session_id {
+    // Convert the request's captured extras into the daemon-side shapes, keyed by hash.
+    // This must happen before `req.files` is consumed below.
+    type ExtrasMap = std::collections::HashMap<
+        String,
+        (
+            Vec<(String, Option<String>)>,
+            Vec<naiad_plugin_host::adapter::NoteRecord>,
+        ),
+    >;
+    let mut extras: ExtrasMap = ExtrasMap::new();
+    for f in &req.files {
+        let urls = f
+            .urls
+            .iter()
+            .map(|u| (u.url.clone(), u.origin.clone()))
+            .collect();
+        let notes = f
+            .notes
+            .iter()
+            .map(|n| naiad_plugin_host::adapter::NoteRecord {
+                key: n.key.clone(),
+                body: n.body.clone(),
+            })
+            .collect();
+        // Last-write-wins for duplicate hashes (the UI sends one entry per file).
+        extras.insert(f.hash.clone(), (urls, notes));
+    }
+
+    // Durable path: load accepted proposals from the DB; overlay urls/notes from
+    // the request by hash (the durable proposals store stays tags-only — accepted
+    // design, spec §B).
+    // Stateless path: everything from the request.
+    let files: Vec<crate::plugins::SessionApplyFile> = if let Some(sid) = session_id {
         let db2 = db.clone();
         let pid = plugin_id.clone();
-        tokio::task::spawn_blocking(move || {
+        let rows: Vec<(String, Vec<String>)> = tokio::task::spawn_blocking(move || {
             let guard = db2.lock_recover();
             guard
                 .accepted_proposals_for_plugin(sid, &pid)
@@ -4016,9 +4298,45 @@ async fn tagger_session_apply_handler(
         })
         .await
         .map_err(internal)?
-        .map_err(bad)?
+        .map_err(bad)?;
+        let files = rows
+            .into_iter()
+            .map(|(hash, tags)| {
+                let (urls, notes) = extras.remove(&hash).unwrap_or_default();
+                crate::plugins::SessionApplyFile {
+                    hash,
+                    tags,
+                    urls,
+                    notes,
+                }
+            })
+            .collect();
+        // Any remaining extras entries were supplied for hashes that the durable
+        // proposals set does not contain (not accepted / not streamed).  Log so
+        // the operator can see the drop rather than wondering where they went.
+        for hash in extras.keys() {
+            tracing::debug!(
+                target: "plugin",
+                plugin = %plugin_id,
+                session = sid,
+                hash = %hash,
+                "durable apply: request-supplied extras dropped (hash absent from accepted proposals)"
+            );
+        }
+        files
     } else {
-        req.files.into_iter().map(|f| (f.hash, f.tags)).collect()
+        req.files
+            .into_iter()
+            .map(|f| {
+                let (urls, notes) = extras.remove(&f.hash).unwrap_or_default();
+                crate::plugins::SessionApplyFile {
+                    hash: f.hash,
+                    tags: f.tags,
+                    urls,
+                    notes,
+                }
+            })
+            .collect()
     };
 
     let file_count = files.len();
@@ -4053,6 +4371,8 @@ async fn tagger_session_apply_handler(
         files = out.files,
         mappings_applied = out.mappings_applied,
         skipped = out.skipped,
+        urls_applied = out.urls_inserted.len(),
+        notes_applied = out.notes_touched.len(),
         elapsed_ms = started.elapsed().as_millis() as u64,
         "tag session apply finished"
     );
@@ -4063,6 +4383,8 @@ async fn tagger_session_apply_handler(
             _ => inserted_by_hash.push(TagSessionApplyFile {
                 hash,
                 tags: vec![tag],
+                urls: vec![],
+                notes: vec![],
             }),
         }
     }
@@ -4073,6 +4395,8 @@ async fn tagger_session_apply_handler(
         service_id: out.service_id,
         origin: out.origin,
         inserted: inserted_by_hash,
+        urls_inserted: regroup_url_ledger(out.urls_inserted),
+        notes_touched: regroup_note_ledger(out.notes_touched),
     }))
 }
 
@@ -4093,6 +4417,10 @@ async fn tagger_session_unapply_handler(
     let session_id = req.session_id;
     let started = Instant::now();
     let log_id = plugin_id.clone();
+
+    // Flatten the url/note undo ledgers from the request before async boundaries.
+    let url_ledger = flatten_url_ledger(&req.urls_inserted);
+    let note_ledger = flatten_note_ledger(&req.notes_touched);
 
     // Durable path: load applied rows from the DB (ignore request files).
     // Stateless path: use request files directly.
@@ -4125,9 +4453,16 @@ async fn tagger_session_unapply_handler(
         // Durable path (session_id Some): unapply_session wraps removals,
         // applied-flag clear, and status revert in ONE transaction (finding 2).
         // Stateless path (None): byte-identical to the pre-session behavior.
-        let result =
-            crate::plugins::unapply_session(&guard, &registry, &plugin_id, &files, session_id)
-                .map_err(|e| e.to_string())?;
+        let result = crate::plugins::unapply_session(
+            &guard,
+            &registry,
+            &plugin_id,
+            &files,
+            &url_ledger,
+            &note_ledger,
+            session_id,
+        )
+        .map_err(|e| e.to_string())?;
         Ok::<_, String>(result)
     })
     .await
@@ -4442,7 +4777,9 @@ async fn hydrus_relations_stream_handler(
 /// each lane stays responsive while the other is saturated or held.
 #[cfg(test)]
 mod lane_tests {
-    use super::app;
+    use super::{
+        app, flatten_note_ledger, flatten_url_ledger, regroup_note_ledger, regroup_url_ledger,
+    };
     use crate::lock::LockRecover;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
@@ -6778,6 +7115,276 @@ mod lane_tests {
 
         drop(db_dir);
     }
+
+    /// Stateless session-apply/unapply router cycle exercising the full M3 handler
+    /// bodies: extras assembly, stateless branch, response regroup, unapply flatten.
+    ///
+    /// Flow:
+    /// 1. POST `/api/tagger/session/apply` carrying one URL + one note alongside
+    ///    tags → assert response `urls_inserted`/`notes_touched` are non-empty and
+    ///    correctly grouped under the file's hash.
+    /// 2. GET `/api/files/urls?file=<hash>` → URL row present.
+    /// 3. GET `/api/files/notes?file=<hash>` → note row present.
+    /// 4. POST `/api/tagger/session/unapply` replaying the response ledgers (URL +
+    ///    note undo structs) → 200.
+    /// 5. GETs both return the pre-apply state (no session-inserted rows remain).
+    ///
+    /// Uses plugin_id = "hydrus" (builtin, no subprocess). The "hydrus" path
+    /// calls `plugin_service_binding` → `ensure_service` (upsert) which requires
+    /// no registered external plugin, so this test runs without any plugin process.
+    #[tokio::test]
+    async fn tagger_session_apply_unapply_stateless_urls_and_notes_router() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let (state, hash, _dirs) = state_with_one_file();
+        let app = app(state);
+
+        // ── 1. Apply with extras ──────────────────────────────────────────────
+        let apply_body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "files": [{
+                "hash": hash,
+                "tags": ["character:samus"],
+                "urls": [{ "url": "https://e621.net/posts/1" }],
+                "notes": [{ "key": "description", "body": "test note body" }]
+            }]
+        })
+        .to_string();
+        let apply_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(naiad_api::API_TAGGER_SESSION_APPLY)
+                    .header("content-type", "application/json")
+                    .body(Body::from(apply_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(apply_res.status(), StatusCode::OK);
+        let apply_bytes = to_bytes(apply_res.into_body(), usize::MAX).await.unwrap();
+        let apply_summary: naiad_api::TagSessionApplySummary =
+            serde_json::from_slice(&apply_bytes).unwrap();
+
+        // Response must contain the url/note undo ledgers grouped by hash.
+        assert_eq!(
+            apply_summary.urls_inserted.len(),
+            1,
+            "one UrlUndoFile in response"
+        );
+        assert_eq!(
+            apply_summary.urls_inserted[0].hash, hash,
+            "UrlUndoFile hash matches"
+        );
+        assert_eq!(
+            apply_summary.urls_inserted[0].urls,
+            vec!["https://e621.net/posts/1"],
+            "normalized URL in ledger"
+        );
+        assert_eq!(
+            apply_summary.notes_touched.len(),
+            1,
+            "one NoteUndoFile in response"
+        );
+        assert_eq!(apply_summary.notes_touched[0].hash, hash);
+        assert_eq!(apply_summary.notes_touched[0].notes[0].key, "description");
+        assert_eq!(
+            apply_summary.notes_touched[0].notes[0].prior_body, None,
+            "note was created → prior_body None"
+        );
+
+        // ── 2. GET /api/files/urls — URL row must be present ─────────────────
+        let urls_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("{}?file={hash}", naiad_api::API_FILES_URLS))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(urls_res.status(), StatusCode::OK);
+        let urls_bytes = to_bytes(urls_res.into_body(), usize::MAX).await.unwrap();
+        let urls: Vec<naiad_api::FileUrlDto> = serde_json::from_slice(&urls_bytes).unwrap();
+        assert_eq!(urls.len(), 1, "URL must be present after apply");
+        assert_eq!(urls[0].url, "https://e621.net/posts/1");
+
+        // ── 3. GET /api/files/notes — note row must be present ────────────────
+        let notes_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("{}?file={hash}", naiad_api::API_FILES_NOTES))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(notes_res.status(), StatusCode::OK);
+        let notes_bytes = to_bytes(notes_res.into_body(), usize::MAX).await.unwrap();
+        let notes: Vec<naiad_api::FileNoteDto> = serde_json::from_slice(&notes_bytes).unwrap();
+        assert_eq!(notes.len(), 1, "note must be present after apply");
+        assert_eq!(notes[0].key, "description");
+        assert_eq!(notes[0].body, "test note body");
+
+        // ── 4. Unapply replaying the response ledgers ─────────────────────────
+        let unapply_body = serde_json::json!({
+            "plugin_id": "hydrus",
+            "files": [],
+            "urls_inserted": apply_summary.urls_inserted,
+            "notes_touched": apply_summary.notes_touched,
+        })
+        .to_string();
+        let unapply_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tagger/session/unapply")
+                    .header("content-type", "application/json")
+                    .body(Body::from(unapply_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unapply_res.status(), StatusCode::OK);
+
+        // ── 5. Both GETs must now return empty ────────────────────────────────
+        let urls_after = {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{}?file={hash}", naiad_api::API_FILES_URLS))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let b = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Vec<naiad_api::FileUrlDto>>(&b).unwrap()
+        };
+        assert!(
+            urls_after.is_empty(),
+            "URL must be removed after unapply; got: {urls_after:?}"
+        );
+
+        let notes_after = {
+            let res = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{}?file={hash}", naiad_api::API_FILES_NOTES))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let b = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Vec<naiad_api::FileNoteDto>>(&b).unwrap()
+        };
+        assert!(
+            notes_after.is_empty(),
+            "note must be removed after unapply; got: {notes_after:?}"
+        );
+    }
+
+    /// Unit-granularity ledger round-trip: call `apply_session` directly,
+    /// regroup the `ApplyOutcome` ledgers with `regroup_url_ledger` /
+    /// `regroup_note_ledger` (the real helpers used by the apply handler),
+    /// flatten with `flatten_url_ledger` / `flatten_note_ledger` (the real
+    /// helpers used by the unapply handler), and call `unapply_session` —
+    /// verifying the round-trip leaves only pre-existing data.
+    ///
+    /// Complements the HTTP-layer test above; this one executes the helper
+    /// functions directly so a regression in the helpers would be caught here
+    /// even without a full HTTP request.
+    #[test]
+    fn session_e2e_apply_ledger_regroup_unapply() {
+        use crate::plugins::{
+            HydrusConfig, RegistryHandle, SessionApplyFile, apply_session, unapply_session,
+        };
+        use naiad_core::FileRecord;
+        use naiad_db::Db;
+
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+        let (blake, _) = naiad_core::hash_reader_dual(&b"m3-e2e-apply"[..]).unwrap();
+        let hash_hex = blake.to_hex();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("m3e2e.jpg"), 5, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        // Pre-existing URL that must survive undo.
+        let pre = db.intern_url("https://pre.example/99").unwrap();
+        db.add_file_url_with_origin(file_id, pre, None).unwrap();
+
+        let session_files = vec![SessionApplyFile {
+            hash: hash_hex.clone(),
+            tags: vec!["character:samus".to_string()],
+            urls: vec![
+                ("https://e621.net/posts/42".to_string(), None),
+                ("https://danbooru.donmai.us/posts/42".to_string(), None),
+            ],
+            notes: vec![naiad_plugin_host::adapter::NoteRecord {
+                key: "description".to_string(),
+                body: "some text".to_string(),
+            }],
+        }];
+        let out = apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            &session_files,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(out.urls_inserted.len(), 2, "both new URLs in ledger");
+        assert_eq!(out.notes_touched.len(), 1, "note in ledger");
+        assert_eq!(out.notes_touched[0].2, None, "note was created");
+
+        // Regroup using the real handler helpers.
+        let urls_dto = regroup_url_ledger(out.urls_inserted.clone());
+        let notes_dto = regroup_note_ledger(out.notes_touched.clone());
+        assert_eq!(urls_dto.len(), 1, "all URLs under one file entry");
+        assert_eq!(urls_dto[0].urls.len(), 2);
+        assert_eq!(notes_dto.len(), 1);
+        assert_eq!(notes_dto[0].notes[0].prior_body, None);
+
+        // Flatten using the real handler helpers.
+        let url_ledger = flatten_url_ledger(&urls_dto);
+        let note_ledger = flatten_note_ledger(&notes_dto);
+
+        unapply_session(
+            &db,
+            &RegistryHandle::default(),
+            "hydrus",
+            &[],
+            &url_ledger,
+            &note_ledger,
+            None,
+        )
+        .unwrap();
+
+        let urls_after: Vec<_> = db
+            .list_file_urls(file_id)
+            .unwrap()
+            .into_iter()
+            .map(|(u, _)| u)
+            .collect();
+        assert_eq!(urls_after.len(), 1, "only pre-existing URL must remain");
+        assert_eq!(urls_after[0], "https://pre.example/99");
+
+        assert!(
+            db.file_note_raw(file_id, "description").unwrap().is_none(),
+            "session-created note must be deleted by undo"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -7326,6 +7933,115 @@ mod tests {
         assert_eq!(done.window, 0);
         assert_eq!(done.hashes, 9, "done carries last_hashes=9");
         assert_eq!(done.tags, 21, "done carries last_tags=21");
+    }
+
+    /// Test 10 (#270): `SseObserver` maps `Applying` → `PullStage { phase:
+    /// "applying" }` with cross-leg monotonic chunk/chunk_total (the daemon's
+    /// closure pre-adjusts done with the blake3 base), `tags == mappings`, and
+    /// `hashes` never ticks backward (last_hashes is unchanged by Applying).
+    #[test]
+    fn sse_observer_applying_phase_mapping() {
+        use super::{PullMsg, SseObserver};
+        use naiad_netproto::ApplySub;
+        use naiad_netproto::PullPhase::{Applying, Done, Merging};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PullMsg>();
+        let obs = SseObserver {
+            tx,
+            repo: "apply-repo".to_string(),
+            index: 1,
+            total: 1,
+            started: std::time::Instant::now(),
+            bytes: std::cell::Cell::new(1_000),
+            domain: std::cell::Cell::new(None),
+            hashes_base: std::cell::Cell::new(0),
+            tags_base: std::cell::Cell::new(0),
+            last_hashes: std::cell::Cell::new(50_000),
+            last_tags: std::cell::Cell::new(0),
+            last_total: std::cell::Cell::new(10),
+            retries: std::cell::Cell::new(0),
+        };
+
+        use naiad_netproto::PullObserver as _;
+
+        // Emit Merging, then two Applying ticks across two legs (done already
+        // cross-leg-adjusted by the daemon closure), then Done.
+        // combined_total = 1000 + 1000 = 2000.
+        obs.on_phase(Merging);
+        // Blake3 leg: done=512/2000 (first stride tick).
+        obs.on_phase(Applying {
+            done: 512,
+            total: 2000,
+            mappings: 15_000,
+            sub: ApplySub::Interning,
+        });
+        // Blake3 leg final: done=1000/2000.
+        obs.on_phase(Applying {
+            done: 1000,
+            total: 2000,
+            mappings: 20_000,
+            sub: ApplySub::Writing,
+        });
+        // SHA-256 leg: done=1000+512=1512/2000 (base offset 1000 applied by closure).
+        obs.on_phase(Applying {
+            done: 1512,
+            total: 2000,
+            mappings: 35_000,
+            sub: ApplySub::Interning,
+        });
+        // SHA-256 leg final: done=2000/2000.
+        obs.on_phase(Applying {
+            done: 2000,
+            total: 2000,
+            mappings: 42_000,
+            sub: ApplySub::Writing,
+        });
+        obs.on_phase(Done);
+
+        let mut stages: Vec<naiad_api::PullStage> = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let PullMsg::Stage(s) = msg {
+                stages.push(s);
+            }
+        }
+
+        // Expect: merging, applying×4, done = 6 stages.
+        assert_eq!(stages.len(), 6);
+
+        // ── Phase tags ───────────────────────────────────────────────────────
+        let phases: Vec<&str> = stages.iter().map(|s| s.phase.as_str()).collect();
+        assert_eq!(
+            phases,
+            [
+                "merging", "applying", "applying", "applying", "applying", "done"
+            ]
+        );
+
+        // ── Applying stages: chunk/chunk_total monotonic, no reset ───────────
+        let applying: Vec<_> = stages.iter().filter(|s| s.phase == "applying").collect();
+        let chunks: Vec<usize> = applying.iter().map(|s| s.chunk).collect();
+        for w in chunks.windows(2) {
+            assert!(w[0] <= w[1], "chunk not monotonic across legs: {w:?}");
+        }
+        assert_eq!(chunks, [512, 1000, 1512, 2000], "chunk values pre-adjusted");
+        // All applying stages have chunk_total == 2000 (combined cross-leg total).
+        for s in &applying {
+            assert_eq!(s.chunk_total, 2000, "chunk_total == combined_total");
+        }
+
+        // ── tags == mappings at each tick ────────────────────────────────────
+        assert_eq!(applying[0].tags, 15_000, "tags == mappings at first tick");
+        assert_eq!(applying[3].tags, 42_000, "tags == mappings at final tick");
+
+        // ── hashes never decreases (last_hashes unchanged by Applying) ───────
+        let hashes: Vec<u64> = stages.iter().map(|s| s.hashes).collect();
+        for w in hashes.windows(2) {
+            assert!(w[0] <= w[1], "hashes ticked backward: {w:?}");
+        }
+        // last_hashes was 50_000 (set before obs was created); all stages carry it.
+        for s in &stages {
+            assert_eq!(s.hashes, 50_000, "hashes == last_hashes throughout");
+        }
     }
 
     /// #177 §6.2 Test 9 — `SseObserver` maps `WindowRetry` → `PullStage` with
@@ -8101,7 +8817,6 @@ mod repos_list_tests {
 
         let Json(repos) = repos_list_handler(State(state))
             .await
-            .ok()
             .expect("repos_list_handler must succeed");
         let a = repos
             .iter()
@@ -8118,6 +8833,301 @@ mod repos_list_tests {
             "count must come from the cached caps count field"
         );
 
+        drop(db_dir);
+    }
+}
+
+/// Handler-level tests for the Known URLs and File Notes endpoints (M6).
+#[cfg(test)]
+mod file_urls_notes_tests {
+    use super::{
+        app, file_notes_delete_handler, file_notes_get_handler, file_notes_put_handler,
+        file_urls_handler,
+    };
+    use axum::Json;
+    use axum::body::Body;
+    use axum::extract::{Query, State};
+    use axum::http::{Request, StatusCode};
+    use naiad_api::{DeleteFileNoteReq, SetFileNoteReq};
+    use tower::ServiceExt;
+
+    fn test_store(dir: &tempfile::TempDir) -> crate::thumb_store::ThumbStore {
+        crate::thumb_store::ThumbStore::open(&dir.path().join("thumbs.db")).unwrap()
+    }
+
+    fn make_png() -> Vec<u8> {
+        let img = image::RgbImage::from_fn(4, 4, |_, _| image::Rgb([64u8, 128, 192]));
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    fn seed() -> (tempfile::TempDir, tempfile::TempDir, naiad_db::Db, String) {
+        let db_dir = tempfile::tempdir().unwrap();
+        let files_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("test.db");
+        let file_path = files_dir.path().join("x.png");
+        std::fs::write(&file_path, make_png()).unwrap();
+        let db = naiad_db::Db::open(&db_path).unwrap();
+        crate::ops::import_path(&db, files_dir.path(), |_| {}).unwrap();
+        let files = db.list_files().unwrap();
+        assert!(!files.is_empty());
+        let hash = files[0].hash.to_hex();
+        (db_dir, files_dir, db, hash)
+    }
+
+    #[tokio::test]
+    async fn file_urls_empty_for_new_file() {
+        let (db_dir, _fdir, db, hash) = seed();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64);
+        let q = super::FileHashQuery { file: hash.clone() };
+        let Json(urls) = file_urls_handler(State(state), Query(q))
+            .await
+            .expect("handler must succeed");
+        assert!(urls.is_empty());
+        drop(db_dir);
+    }
+
+    #[tokio::test]
+    async fn file_urls_unknown_hash_returns_400() {
+        let (db_dir, _fdir, db, _hash) = seed();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64);
+        let q = super::FileHashQuery {
+            file: "a".repeat(64),
+        };
+        let err = file_urls_handler(State(state), Query(q))
+            .await
+            .expect_err("unknown hash must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        drop(db_dir);
+    }
+
+    #[tokio::test]
+    async fn file_urls_round_trip() {
+        let (db_dir, _fdir, db, hash) = seed();
+        let thumbs = tempfile::tempdir().unwrap();
+        let file_id = crate::ops::resolve_file(&db, &hash).unwrap();
+        let url_id = db.intern_url("https://example.com/posts/1").unwrap();
+        db.add_file_url_with_origin(file_id, url_id, None).unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64);
+        let q = super::FileHashQuery { file: hash.clone() };
+        let Json(urls) = file_urls_handler(State(state), Query(q))
+            .await
+            .expect("handler must succeed");
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].url, "https://example.com/posts/1");
+        drop(db_dir);
+    }
+
+    #[tokio::test]
+    async fn file_notes_empty_for_new_file() {
+        let (db_dir, _fdir, db, hash) = seed();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64);
+        let q = super::FileHashQuery { file: hash.clone() };
+        let Json(notes) = file_notes_get_handler(State(state), Query(q))
+            .await
+            .expect("handler must succeed");
+        assert!(notes.is_empty());
+        drop(db_dir);
+    }
+
+    #[tokio::test]
+    async fn file_notes_unknown_hash_returns_400() {
+        let (db_dir, _fdir, db, _hash) = seed();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64);
+        let q = super::FileHashQuery {
+            file: "b".repeat(64),
+        };
+        let err = file_notes_get_handler(State(state), Query(q))
+            .await
+            .expect_err("unknown hash must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        drop(db_dir);
+    }
+
+    #[tokio::test]
+    async fn file_notes_put_get_round_trip() {
+        let (db_dir, _fdir, db, hash) = seed();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64);
+        file_notes_put_handler(
+            State(state.clone()),
+            Json(SetFileNoteReq {
+                hash: hash.clone(),
+                key: "description".to_string(),
+                body: "Hello, world!".to_string(),
+            }),
+        )
+        .await
+        .expect("PUT must succeed");
+        let q = super::FileHashQuery { file: hash.clone() };
+        let Json(notes) = file_notes_get_handler(State(state), Query(q))
+            .await
+            .expect("GET must succeed");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].key, "description");
+        assert_eq!(notes[0].body, "Hello, world!");
+        assert!(notes[0].origin.is_none());
+        drop(db_dir);
+    }
+
+    #[tokio::test]
+    async fn file_notes_put_replaces_body() {
+        let (db_dir, _fdir, db, hash) = seed();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64);
+        for body in ["first body", "second body"] {
+            file_notes_put_handler(
+                State(state.clone()),
+                Json(SetFileNoteReq {
+                    hash: hash.clone(),
+                    key: "ocr".to_string(),
+                    body: body.to_string(),
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        let q = super::FileHashQuery { file: hash.clone() };
+        let Json(notes) = file_notes_get_handler(State(state), Query(q))
+            .await
+            .unwrap();
+        assert_eq!(notes.len(), 1, "upsert must not create a second row");
+        assert_eq!(notes[0].body, "second body");
+        drop(db_dir);
+    }
+
+    #[tokio::test]
+    async fn file_notes_put_empty_key_returns_400() {
+        let (db_dir, _fdir, db, hash) = seed();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64);
+        let err = file_notes_put_handler(
+            State(state),
+            Json(SetFileNoteReq {
+                hash: hash.clone(),
+                key: "".to_string(),
+                body: "body".to_string(),
+            }),
+        )
+        .await
+        .expect_err("empty key must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        drop(db_dir);
+    }
+
+    #[tokio::test]
+    async fn file_notes_put_unknown_hash_returns_400() {
+        let (db_dir, _fdir, db, _hash) = seed();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64);
+        let err = file_notes_put_handler(
+            State(state),
+            Json(SetFileNoteReq {
+                hash: "c".repeat(64),
+                key: "desc".to_string(),
+                body: "body".to_string(),
+            }),
+        )
+        .await
+        .expect_err("unknown hash must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        drop(db_dir);
+    }
+
+    #[tokio::test]
+    async fn file_notes_delete_removes_note() {
+        let (db_dir, _fdir, db, hash) = seed();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64);
+        file_notes_put_handler(
+            State(state.clone()),
+            Json(SetFileNoteReq {
+                hash: hash.clone(),
+                key: "desc".to_string(),
+                body: "body".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        let del_res = file_notes_delete_handler(
+            State(state.clone()),
+            Json(DeleteFileNoteReq {
+                hash: hash.clone(),
+                key: "desc".to_string(),
+            }),
+        )
+        .await
+        .expect("DELETE must succeed");
+        assert_eq!(del_res, StatusCode::OK);
+        let q = super::FileHashQuery { file: hash.clone() };
+        let Json(notes) = file_notes_get_handler(State(state.clone()), Query(q))
+            .await
+            .unwrap();
+        assert!(notes.is_empty(), "note must be gone after DELETE");
+        // Second DELETE is idempotent.
+        let del2 = file_notes_delete_handler(
+            State(state),
+            Json(DeleteFileNoteReq {
+                hash: hash.clone(),
+                key: "desc".to_string(),
+            }),
+        )
+        .await
+        .expect("second DELETE must return 200");
+        assert_eq!(del2, StatusCode::OK);
+        drop(db_dir);
+    }
+
+    #[tokio::test]
+    async fn file_notes_delete_unknown_hash_returns_400() {
+        let (db_dir, _fdir, db, _hash) = seed();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64);
+        let err = file_notes_delete_handler(
+            State(state),
+            Json(DeleteFileNoteReq {
+                hash: "d".repeat(64),
+                key: "desc".to_string(),
+            }),
+        )
+        .await
+        .expect_err("unknown hash must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        drop(db_dir);
+    }
+
+    #[tokio::test]
+    async fn router_file_notes_get_returns_200() {
+        let (db_dir, _fdir, db, hash) = seed();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64);
+        let req = Request::builder()
+            .uri(format!("/api/files/notes?file={hash}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        drop(db_dir);
+    }
+
+    #[tokio::test]
+    async fn router_file_urls_get_returns_200() {
+        let (db_dir, _fdir, db, hash) = seed();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64);
+        let req = Request::builder()
+            .uri(format!("/api/files/urls?file={hash}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
         drop(db_dir);
     }
 }

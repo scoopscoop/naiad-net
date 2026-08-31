@@ -1,0 +1,59 @@
+# FuzzySearch.net FurAffinity filename-lookup tagger.
+# Ships as reference source in the repo; copy to <db_dir>/plugins/fuzzysearch/ to use.
+
+[plugin]
+id          = "fuzzysearch"
+name        = "FuzzySearch tagger"
+version     = "1.2.0"
+description = "Look up FurAffinity submissions by CDN filename on FuzzySearch.net: keywords, artist, rating, post date, and a `furaffinity id:` tag with the submission id."
+protocol    = 1
+origin      = "fuzzysearch"
+
+needs = ["filename"]
+
+[entry]
+runtime = "python"
+script  = "entry.py"
+env  = { PYTHONUNBUFFERED = "1" }
+
+[capabilities]
+tagger    = true
+processor = false
+source    = false
+
+[[settings]]
+key         = "api_key"
+type        = "string"
+required    = true
+description = "FuzzySearch API key (request one from the developer, see fuzzysearch.net). Sent as the x-api-key header. Stored in plaintext like any other setting; kept out of error envelopes."
+
+[[settings]]
+key         = "rate_limit_per_min"
+type        = "int"
+default     = 30
+min         = 1
+max         = 120
+runtime     = true
+description = "Maximum HTTP requests per minute. FuzzySearch is a free, one-person service - default 30 stays polite. Non-FA filenames never spend a request."
+
+[[settings]]
+key         = "timeout_s"
+type        = "int"
+default     = 30
+min         = 1
+max         = 300
+description = "HTTP request timeout in seconds."
+
+[[settings]]
+key         = "base_url"
+type        = "string"
+required    = false
+description = "Override the FuzzySearch base URL (dev/test only). Leave empty in production."
+
+[[settings]]
+key         = "retry_sleep_s"
+type        = "int"
+default     = 5
+min         = 0
+max         = 60
+description = "Seconds to sleep before retrying on HTTP 429 (dev/test only; default 5)."

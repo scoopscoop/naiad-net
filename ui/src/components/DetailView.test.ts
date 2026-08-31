@@ -23,6 +23,8 @@ vi.mock('../lib/api', async (importOriginal) => {
     report: vi.fn(),
     listRepos: vi.fn(),
     pullFileTagsStream: vi.fn(),
+    fileUrls: vi.fn(),
+    fileNotes: vi.fn(),
   };
 });
 
@@ -80,6 +82,8 @@ describe('DetailView', () => {
     vi.mocked(api.listRejections).mockResolvedValue([]);
     vi.mocked(api.report).mockResolvedValue();
     vi.mocked(api.listRepos).mockResolvedValue([]);
+    vi.mocked(api.fileUrls).mockResolvedValue([]);
+    vi.mocked(api.fileNotes).mockResolvedValue([]);
     vi.mocked(api.pullFileTagsStream).mockImplementation((_hashes, handlers) => {
       handlers.onSummary({ results: [], matched_files: 0, mappings: 0 });
       return () => {};

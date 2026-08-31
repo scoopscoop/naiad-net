@@ -682,6 +682,74 @@ describe('pullFileTagsStream', () => {
   });
 });
 
+// §9.5 test 18 — pullFileTagsStream forwards / omits resume (#270/#274, §7.4).
+describe('pullFileTagsStream resume forwarding', () => {
+  function sseResponse(frames: string[]): Response {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const enc = new TextEncoder();
+        for (const f of frames) controller.enqueue(enc.encode(f));
+        controller.close();
+      },
+    });
+    return new Response(body, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  }
+  const summaryFrame = 'event: summary\ndata: {"results":[],"matched_files":0,"mappings":0}\n\n';
+
+  it('given resume tokens, POSTs them in the body', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(sseResponse([summaryFrame]));
+    const token = {
+      repo: 'ptr',
+      prefix_bits: 16,
+      legs: [{ domain: 'sha256', buckets_done: 5, total: 10, fingerprint: { count: 50, digest: 99999 } }],
+    };
+    await new Promise<void>((resolve) => {
+      api.pullFileTagsStream(['hash1'], {
+        onSummary: () => resolve(),
+        onError: () => resolve(),
+      }, [token]);
+    });
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(init.body as string);
+    expect(body).toHaveProperty('resume');
+    expect(body.resume).toEqual([token]);
+    expect(body.hashes).toEqual(['hash1']);
+  });
+
+  it('without resume tokens, omits the key from the POST body (old-daemon compat)', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(sseResponse([summaryFrame]));
+    await new Promise<void>((resolve) => {
+      api.pullFileTagsStream(['hash1'], {
+        onSummary: () => resolve(),
+        onError: () => resolve(),
+      });
+    });
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(init.body as string);
+    expect(body).not.toHaveProperty('resume');
+    expect(body.hashes).toEqual(['hash1']);
+  });
+
+  it('given an empty resume array, omits the key (same as absent)', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(sseResponse([summaryFrame]));
+    await new Promise<void>((resolve) => {
+      api.pullFileTagsStream(['hash1'], {
+        onSummary: () => resolve(),
+        onError: () => resolve(),
+      }, []);
+    });
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(init.body as string);
+    expect(body).not.toHaveProperty('resume');
+  });
+});
+
 describe('tagSessionStream', () => {
   function sseResponse(frames: string[]): Response {
     const body = new ReadableStream<Uint8Array>({

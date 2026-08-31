@@ -143,6 +143,12 @@ pub const MIN_WINDOW: usize = 32;
 /// rather than hanging.
 const FLOOR_RETRY_LIMIT: usize = 3;
 
+/// Consecutive HTTP 429 responses tolerated on one window before giving up with
+/// a legible error. Set generously so a 120-req/min front-proxy limit is ridden
+/// out without operator intervention, while still bounding a permanently-blocked
+/// client (#270 §5.5).
+const RATE_RETRY_LIMIT: usize = 20;
+
 /// Base backoff between window shrink-retries (#177). A timed-out window has
 /// already burned up to READ_TIMEOUT (30 s) of wall time, so this is negligible
 /// against that; it exists to (a) avoid a tight reconnect loop hammering a
@@ -156,6 +162,15 @@ const RETRY_BACKOFF_BASE: Duration = Duration::from_millis(500);
 /// most a few seconds of deliberate wait on top of the transport timeouts
 /// (#177).
 const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(3);
+
+/// Base for the exponential rate-limit backoff (#270 §5.5). 2 s is aligned to
+/// a 120-req/min limiter window: the first wait already clears one window.
+const RATE_BACKOFF_BASE: Duration = Duration::from_secs(2);
+
+/// Cap on the rate-limit backoff so a single 429 ride-out cannot stall the
+/// pull indefinitely. 60 s means even a conservative 1-req/min limit is ridden
+/// out within a pull session (#270).
+const RATE_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
 /// The largest `end > start` such that serialising `buckets[start..end]` (with
 /// index-aligned `since`) stays under `budget`, capped at `start + max_window`.
@@ -561,6 +576,35 @@ fn read_capped_counted<T: serde::de::DeserializeOwned>(
 /// pass the matching `Some(domain)` here — the two must agree.
 const NO_DOMAIN: Option<HashDomain> = None;
 
+/// Sub-phase of the apply step in [`PullPhase::Applying`] (#270). Mirrors
+/// [`naiad_db::MergeSub`] so the daemon closure can convert without depending
+/// on `db` from `netproto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplySub {
+    /// Pass 1 — resolving file ids and interning tag ids (typically fast).
+    Interning,
+    /// Pass 2 — diffing current vs new and applying inserts/deletes (dominant cost).
+    Writing,
+}
+
+/// Outcome of a resumable bucket fetch (#270 §5.4). On full success `error` is
+/// `None`, `buckets_done == total_buckets`, and `snapshot` is complete. On
+/// give-up, `snapshot` holds every fully-fetched window's data (the partial),
+/// `buckets_done` is the index of the first bucket that was NOT fully fetched,
+/// and `error` is the give-up cause. A failed window's scratch is always
+/// discarded (§3.3 of #177) so `snapshot` contains only complete windows.
+pub struct ResumableFetch {
+    /// The accumulated mapping data for all successfully-fetched windows.
+    pub snapshot: Snapshot,
+    /// First bucket index not included in `snapshot` (== `total_buckets` on
+    /// success). An absolute index into the sorted key list.
+    pub buckets_done: usize,
+    /// Total number of buckets in the key list (== `buckets.len()`).
+    pub total_buckets: usize,
+    /// `Some` iff the fetch gave up before completing all buckets.
+    pub error: Option<anyhow::Error>,
+}
+
 /// Why a window fetch is being retried (#177). `Copy` so [`PullPhase`] stays
 /// `Copy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -571,25 +615,64 @@ pub enum RetryReason {
     Disconnect,
     /// Stream truncated — EOF received without a `done` trailer line.
     Truncation,
+    /// HTTP 429 rate-limit response; the client is waiting before retrying the
+    /// same window. Does not shrink the window (#270 §5.5).
+    RateLimited,
 }
 
 /// Outcome of one window-fetch attempt. `Retryable` carries the [`RetryReason`]
 /// so the outer loop can propagate it to the observer without string-matching;
-/// `Fatal` propagates unchanged (the pull aborts, exactly as today). (#177)
+/// `Fatal` propagates unchanged (the pull aborts); `RateLimited` carries an
+/// optional `Retry-After` delay parsed from the 429 response so the outer loop
+/// can honour it without storing it on the `Copy` [`RetryReason`] (#270 §5.5).
 #[derive(Debug)]
 enum WindowError {
     Retryable(RetryReason, anyhow::Error),
+    /// HTTP 429: do not shrink, do not count floor_failures, sleep `retry_after`
+    /// (or the capped exponential backoff) and retry the same window.
+    RateLimited(anyhow::Error, Option<Duration>),
     Fatal(anyhow::Error),
 }
 
+/// Parse the `Retry-After` header value as a delay. Accepts integer seconds
+/// (`"120"`) or, for now, returns `None` for HTTP-date forms (the capped
+/// exponential backoff is used as fallback; seconds form is preferred in
+/// practice by rate-limiting proxies). (#270)
+fn parse_retry_after(header: Option<&str>) -> Option<Duration> {
+    let s = header?.trim();
+    // Try integer seconds first — the common form from rate-limiting proxies.
+    if let Ok(secs) = s.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    // HTTP-date parsing would require a date library; fall through to None so
+    // the caller uses rate_backoff_rate_limit. No known front-proxy returns a
+    // date for 429; if one does, the capped backoff still converges (#270).
+    None
+}
+
+/// Exponential backoff capped at [`RATE_BACKOFF_MAX`] for rate-limit waits.
+/// `attempt` is 1-based (the first rate-limited retry is attempt 1). (#270)
+fn rate_backoff_rate_limit(attempt: usize) -> Duration {
+    RATE_BACKOFF_BASE
+        .saturating_mul(1u32 << (attempt as u32).min(5)) // 2^attempt, max shift 32×
+        .min(RATE_BACKOFF_MAX)
+}
+
 /// Classify a `ureq::Error` into [`WindowError`]: `Transport` variants are
-/// retryable (the #170 timeout/connection-reset case); `Status` variants are
-/// fatal (a deterministic server refusal — retrying only burns the floor
-/// budget). The error message is produced by [`status_err`] in both arms so
-/// the text is unchanged. The `RetryReason` is determined from the transport
-/// error message: "timed out" / os error 10060 → `Timeout`, otherwise
-/// `Disconnect`. (#177)
+/// retryable (the #170 timeout/connection-reset case); HTTP 429 becomes
+/// `RateLimited` with an optional `Retry-After` delay (#270 §5.5); other
+/// `Status` variants are fatal (a deterministic server refusal — retrying only
+/// burns the floor budget). The error message is produced by [`status_err`] in
+/// all arms so the text is unchanged. The `RetryReason` for transport errors is
+/// determined from the message: "timed out" / os error 10060 → `Timeout`,
+/// otherwise `Disconnect`. (#177)
 fn classify_ureq(what: &str, url: &str, e: ureq::Error) -> WindowError {
+    // Extract the Retry-After header from a 429 before the error is consumed.
+    let retry_after: Option<Duration> = if let ureq::Error::Status(429, ref resp) = e {
+        parse_retry_after(resp.header("Retry-After"))
+    } else {
+        None
+    };
     let reason = if let ureq::Error::Transport(ref t) = e {
         let msg = format!("{t}").to_lowercase();
         if msg.contains("timed out") || msg.contains("10060") {
@@ -598,11 +681,14 @@ fn classify_ureq(what: &str, url: &str, e: ureq::Error) -> WindowError {
             RetryReason::Disconnect
         }
     } else {
-        // Not a transport error — will become Fatal below; reason unused.
+        // Not a transport error — will become Fatal or RateLimited; reason unused.
         RetryReason::Disconnect
     };
     match e {
         ureq::Error::Transport(_) => WindowError::Retryable(reason, status_err(what, url, e)),
+        ureq::Error::Status(429, _) => {
+            WindowError::RateLimited(status_err(what, url, e), retry_after)
+        }
         _ => WindowError::Fatal(status_err(what, url, e)),
     }
 }
@@ -668,6 +754,19 @@ pub enum PullPhase {
     },
     /// Network done for this repo; the local merge is starting (caller-emitted).
     Merging,
+    /// Apply-phase progress (#270): the daemon is merging fetched entries into
+    /// the DB. `done`/`total` are files merged / files in this leg; `mappings`
+    /// is the running mapping count. `sub` distinguishes the interning pass from
+    /// the write pass so the label can name the phase. Emitted every
+    /// `APPLY_PROGRESS_STRIDE` files and once unconditionally at completion.
+    /// `done` is cross-leg-adjusted by the daemon's closure so the UI sees a
+    /// monotonically increasing count across both domain legs.
+    Applying {
+        done: usize,
+        total: usize,
+        mappings: u64,
+        sub: ApplySub,
+    },
     /// This repo is fully done (caller-emitted, after the merge).
     Done,
 }
@@ -951,9 +1050,10 @@ impl RepoClient {
         )
     }
 
-    /// Inner implementation of [`fetch_buckets_in`] with an explicit
-    /// `merged_cap` so unit tests can exercise the aggregate-size guard without
-    /// generating gigabytes of fake response data.
+    /// Inner implementation of [`fetch_buckets_in`]: thin wrapper around
+    /// [`fetch_buckets_resumable_inner`] with `resume_from = 0`. Full-repo
+    /// callers (which always start from bucket 0 and want `Result<Snapshot>`)
+    /// continue to use this unchanged entry point (#270 §5.4).
     #[allow(clippy::too_many_arguments)]
     fn fetch_buckets_inner(
         &self,
@@ -965,6 +1065,41 @@ impl RepoClient {
         observer: &dyn PullObserver,
         stream: bool,
     ) -> Result<Snapshot> {
+        let r = self.fetch_buckets_resumable_inner(
+            prefix_bits,
+            buckets,
+            domain,
+            merged_cap,
+            hint,
+            observer,
+            stream,
+            0,
+        );
+        match r.error {
+            Some(e) => Err(e),
+            None => Ok(r.snapshot),
+        }
+    }
+
+    /// Resume-aware inner implementation: `resume_from` sets the initial
+    /// `start` (completed buckets `[0, resume_from)` are skipped). Returns
+    /// a [`ResumableFetch`] that always carries the accumulated partial even
+    /// on give-up, so the caller can apply what was already fetched (#270).
+    ///
+    /// `merged_cap` is explicit so unit tests can trip the aggregate-size guard
+    /// without generating gigabytes of fake data.
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_buckets_resumable_inner(
+        &self,
+        prefix_bits: u32,
+        buckets: &[String],
+        domain: Option<HashDomain>,
+        merged_cap: usize,
+        hint: Option<f64>,
+        observer: &dyn PullObserver,
+        stream: bool,
+        resume_from: usize,
+    ) -> ResumableFetch {
         let url = format!("{}{}", self.base, REPO_BUCKETS);
         let started = std::time::Instant::now();
         let total = buckets.len();
@@ -987,7 +1122,10 @@ impl RepoClient {
             _ => usize::MAX,
         };
 
-        let mut start = 0usize;
+        // Seed `start` from the resume cursor: buckets [0, resume_from) are
+        // already applied by the daemon and are skipped. Progress `done` fields
+        // stay absolute so a resumed pull's phases count honestly (#270 §5.4).
+        let mut start = resume_from.min(total);
         let mut win_count = 0usize;
 
         // Invariant: loop runs at least once even for an empty key list (#146).
@@ -1003,12 +1141,14 @@ impl RepoClient {
                 (end, end - start)
             };
 
-            // ── Per-window shrink-retry state machine (#177) ─────────────────
+            // ── Per-window retry state machine (#177 + #270) ─────────────────
             // `attempt` = 0-based retry counter for THIS window.
-            // `floor_failures` = consecutive failures at MIN_WINDOW floor.
+            // `floor_failures` = consecutive transport failures at MIN_WINDOW floor.
+            // `rate_limit_attempts` = consecutive 429s on THIS window (§5.5).
             // `end` / `window_size` = range for the current attempt (may shrink).
             let mut attempt: usize = 0;
             let mut floor_failures: usize = 0;
+            let mut rate_limit_attempts: usize = 0;
             let mut end = initial_end;
             let mut window_size = initial_window_size;
 
@@ -1088,8 +1228,55 @@ impl RepoClient {
                         break; // → AIMD update then advance start
                     }
                     Err(WindowError::Fatal(e)) => {
-                        // Fatal error: propagate immediately, abort the pull.
-                        return Err(e);
+                        // Fatal: preserve partial and give up (#270 §5.4).
+                        return ResumableFetch {
+                            snapshot: merged,
+                            buckets_done: start,
+                            total_buckets: total,
+                            error: Some(e),
+                        };
+                    }
+                    Err(WindowError::RateLimited(e, retry_after)) => {
+                        // HTTP 429 ride-out: do NOT shrink, do NOT count toward
+                        // floor_failures. Wait `Retry-After` (or capped backoff)
+                        // then retry the same window (#270 §5.5).
+                        rate_limit_attempts += 1;
+                        observer.on_phase(PullPhase::WindowRetry {
+                            done: start,
+                            total,
+                            old_window: window_size,
+                            new_window: window_size, // no shrink
+                            attempt,
+                            reason: RetryReason::RateLimited,
+                        });
+                        if rate_limit_attempts >= RATE_RETRY_LIMIT {
+                            // Permanently rate-limited client: give up with partial.
+                            return ResumableFetch {
+                                snapshot: merged,
+                                buckets_done: start,
+                                total_buckets: total,
+                                error: Some(anyhow!(
+                                    "rate-limited on window at prefix_bits {prefix_bits}: \
+                                     {RATE_RETRY_LIMIT} consecutive 429s on the same window \
+                                     (pulled {start} of {total} buckets); last error: {e}"
+                                )),
+                            };
+                        }
+                        // Clamp server-supplied Retry-After to RATE_BACKOFF_MAX so
+                        // a rogue `Retry-After: 86400` cannot hold a blocking-pool
+                        // thread for 24h (#270 §5.5).
+                        let wait = retry_after
+                            .unwrap_or_else(|| rate_backoff_rate_limit(rate_limit_attempts))
+                            .min(RATE_BACKOFF_MAX);
+                        tracing::debug!(
+                            target: "sync",
+                            retry_after_ms = wait.as_millis() as u64,
+                            attempt = rate_limit_attempts,
+                            "429 rate-limited; waiting before retry"
+                        );
+                        std::thread::sleep(wait);
+                        attempt += 1;
+                        // continue inner retry loop (same window, no shrink)
                     }
                     Err(WindowError::Retryable(reason, e)) => {
                         if window_size <= MIN_WINDOW {
@@ -1104,15 +1291,19 @@ impl RepoClient {
                                 reason,
                             });
                             if floor_failures >= FLOOR_RETRY_LIMIT {
-                                // Give up: name how far the pull got and the actual
-                                // issued window (may be < MIN_WINDOW if budget-forced).
+                                // Give up: preserve partial and report cursor (#270).
                                 let tags_so_far = merged.tags.len();
-                                return Err(anyhow!(
-                                    "repo bucket window at prefix_bits {prefix_bits}: still \
-                                     failing at the {window_size}-bucket floor after \
-                                     {FLOOR_RETRY_LIMIT} attempts (pulled {start} of {total} \
-                                     buckets, {tags_so_far} hashes so far); last error: {e}"
-                                ));
+                                return ResumableFetch {
+                                    snapshot: merged,
+                                    buckets_done: start,
+                                    total_buckets: total,
+                                    error: Some(anyhow!(
+                                        "repo bucket window at prefix_bits {prefix_bits}: still \
+                                         failing at the {window_size}-bucket floor after \
+                                         {FLOOR_RETRY_LIMIT} attempts (pulled {start} of {total} \
+                                         buckets, {tags_so_far} hashes so far); last error: {e}"
+                                    )),
+                                };
                             }
                             // Retry the same floor-sized window after backoff.
                         } else {
@@ -1207,7 +1398,44 @@ impl RepoClient {
                 "fetched buckets"
             );
         }
-        Ok(merged)
+        ResumableFetch {
+            snapshot: merged,
+            buckets_done: total,
+            total_buckets: total,
+            error: None,
+        }
+    }
+
+    /// Public resume-aware entry point for a per-file pull leg (#270 §5.4).
+    /// `resume_from` is the bucket index to start at (0 = fresh pull); completed
+    /// buckets `[0, resume_from)` are skipped and their data is expected to be
+    /// already applied in the DB. The returned [`ResumableFetch`] always carries
+    /// the accumulated partial on give-up so the daemon can apply it and build a
+    /// resume token for the next attempt.
+    ///
+    /// Progress `done` fields stay absolute, so a resumed pull's phases count
+    /// from `resume_from`, not from 0 — the UI shows honest window numbers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_buckets_resumable(
+        &self,
+        prefix_bits: u32,
+        buckets: &[String],
+        domain: Option<HashDomain>,
+        hint: Option<f64>,
+        observer: &dyn PullObserver,
+        stream: bool,
+        resume_from: usize,
+    ) -> ResumableFetch {
+        self.fetch_buckets_resumable_inner(
+            prefix_bits,
+            buckets,
+            domain,
+            MERGED_RESPONSE_SIZE_CAP,
+            hint,
+            observer,
+            stream,
+            resume_from,
+        )
     }
 
     /// Read one NDJSON line from `reader`, guarded by [`MAX_STREAM_LINE_BYTES`].
@@ -1335,11 +1563,15 @@ impl RepoClient {
                 .send_json(&req)
                 .map_err(|e| {
                     let we = classify_ureq("streaming buckets", url, e);
-                    // Append window context; preserve the RetryReason.
+                    // Append window context; preserve the variant and its payload.
                     match we {
                         WindowError::Retryable(r, e) => WindowError::Retryable(
                             r,
                             anyhow!("{e} (window {}, buckets {lo}..{hi})", win_count + 1),
+                        ),
+                        WindowError::RateLimited(e, retry_after) => WindowError::RateLimited(
+                            anyhow!("{e} (window {}, buckets {lo}..{hi})", win_count + 1),
+                            retry_after,
                         ),
                         WindowError::Fatal(e) => WindowError::Fatal(anyhow!(
                             "{e} (window {}, buckets {lo}..{hi})",
@@ -1620,7 +1852,7 @@ impl RepoClient {
                     merged_cap,
                 )
             }
-            // Non-413 status errors → Fatal; Transport errors → Retryable.
+            // Non-413 status errors → Fatal (or RateLimited for 429); Transport → Retryable.
             Err(e) => {
                 let we = classify_ureq("fetching buckets", url, e);
                 Err(match we {
@@ -1634,6 +1866,16 @@ impl RepoClient {
                             base
                         },
                     ),
+                    WindowError::RateLimited(base, retry_after) => {
+                        let ctx = if total > 1 {
+                            anyhow!("{base} (chunk {} of {})", n + 1, total)
+                        } else if total == 0 {
+                            anyhow!("{base} (window {}, buckets {lo}..{hi})", n + 1)
+                        } else {
+                            base
+                        };
+                        WindowError::RateLimited(ctx, retry_after)
+                    }
                     WindowError::Fatal(base) => WindowError::Fatal(if total > 1 {
                         anyhow!("{base} (chunk {} of {})", n + 1, total)
                     } else if total == 0 {
@@ -4949,5 +5191,422 @@ mod tests {
             msg.contains("bad trailer line"),
             "malformed trailer must say 'bad trailer line'; got: {msg}"
         );
+    }
+
+    // ── #270 Track B: ResumableFetch, 429 ride-out ───────────────────────────
+
+    /// Build an HTTP response string for `stub_status_multi` (status + body,
+    /// with an optional extra header line such as `Retry-After: 0`).
+    fn build_status_response(status: u16, body: &str, extra_header: Option<&str>) -> String {
+        let extra = extra_header.map(|h| format!("{h}\r\n")).unwrap_or_default();
+        format!(
+            "HTTP/1.1 {status} Status\r\ncontent-type: text/plain\r\n\
+             content-length: {}\r\n{extra}connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// Serve a sequence of raw HTTP responses, one per incoming connection.
+    /// Each element of `responses` is sent verbatim after draining the request
+    /// body (so ureq can finish the write before we reply). Returns the base URL.
+    fn stub_status_multi(responses: Vec<String>) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub_status_multi");
+        let addr = listener.local_addr().expect("stub_status_multi local_addr");
+        std::thread::spawn(move || {
+            for resp in responses {
+                let (mut sock, _) = match listener.accept() {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let mut reader = BufReader::new(sock.try_clone().expect("clone socket"));
+                let mut body_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        body_len = v.trim().parse().unwrap_or(0);
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                let mut drain = vec![0u8; body_len];
+                let _ = reader.read_exact(&mut drain);
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// #270 Test 4 — `fetch_buckets_resumable_inner` returns partial + cursor on
+    /// give-up. A stub that exhausts the floor (`FLOOR_RETRY_LIMIT` truncated
+    /// streaming connections on the first window) causes give-up. The returned
+    /// `ResumableFetch` must carry `error: Some`, `buckets_done < total_buckets`,
+    /// and `snapshot` must NOT contain any data from the failed window (§3.3).
+    #[test]
+    fn resumable_fetch_returns_partial_on_give_up() {
+        // Use 64 keys so the first window size = 64 (> MIN_WINDOW), then the
+        // shrink ladder halves to 32 = MIN_WINDOW, and FLOOR_RETRY_LIMIT
+        // truncations at the floor → give-up.
+        let keys = fake_keys(128);
+
+        // Connection 1 (64-key window): truncated → shrinks to 32.
+        let conn1 = vec![(NO_DELAY, stream_header_line(0))]; // no trailer
+
+        // Connections 2..=FLOOR_RETRY_LIMIT+1: truncated at 32-key floor.
+        let floor_truncated: Vec<_> = (0..FLOOR_RETRY_LIMIT)
+            .map(|_| vec![(NO_DELAY, stream_header_line(0))])
+            .collect();
+
+        let mut all_conns = vec![conn1];
+        all_conns.extend(floor_truncated);
+
+        let (url, _rx) = stub_streaming_multi_n(all_conns);
+        let rec = Recorder::default();
+        let result = RepoClient::new(&url).fetch_buckets_resumable_inner(
+            24,
+            &keys,
+            None,
+            usize::MAX,
+            None,
+            &rec,
+            true,
+            0,
+        );
+
+        assert!(result.error.is_some(), "give-up must produce error: Some");
+        assert!(
+            result.buckets_done < result.total_buckets,
+            "buckets_done ({}) must be < total_buckets ({}) on partial give-up",
+            result.buckets_done,
+            result.total_buckets
+        );
+        assert_eq!(
+            result.total_buckets,
+            keys.len(),
+            "total_buckets must equal key count"
+        );
+        // Failed window's scratch must be discarded: snapshot is empty for a
+        // give-up on the very first window.
+        assert!(
+            result.snapshot.tags.is_empty(),
+            "no completed window → snapshot must be empty (§3.3 scratch-discard property)"
+        );
+    }
+
+    /// #270 Test 5 — `resume_from = D` skips completed buckets. A stub that
+    /// serves `keys[D..]` successfully; the first `RequestSent` must carry
+    /// `done == D` and the returned snapshot covers only the resumed range.
+    #[test]
+    fn resumable_fetch_resumes_from_cursor() {
+        let keys = fake_keys(64);
+        let resume_from = 32usize;
+        let h = format!("{:064x}", 7u64); // a hash present in the resumed half
+
+        // One connection: serves keys[32..64] with a row for h.
+        let conn = vec![
+            (NO_DELAY, stream_header_line(0)),
+            (NO_DELAY, stream_row_line(&h, "resume:tag")),
+            (NO_DELAY, stream_done_line()),
+        ];
+        let (url, rx) = stub_streaming_multi_n(vec![conn]);
+        let rec = Recorder::default();
+        let result = RepoClient::new(&url).fetch_buckets_resumable_inner(
+            24,
+            &keys,
+            None,
+            usize::MAX,
+            None,
+            &rec,
+            true,
+            resume_from,
+        );
+
+        assert!(result.error.is_none(), "resumed fetch must succeed");
+        assert_eq!(
+            result.buckets_done, result.total_buckets,
+            "completed fetch: buckets_done must equal total"
+        );
+
+        // The first RequestSent must carry done == resume_from.
+        let first_request = rec
+            .phases
+            .borrow()
+            .iter()
+            .find(|p| matches!(p, PullPhase::RequestSent { .. }))
+            .cloned()
+            .expect("at least one RequestSent");
+        if let PullPhase::RequestSent { done, .. } = first_request {
+            assert_eq!(
+                done, resume_from,
+                "first RequestSent.done must equal resume_from; got {done}"
+            );
+        }
+
+        // The captured request must contain buckets starting at keys[resume_from].
+        let req = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("captured request");
+        assert_eq!(
+            req.buckets.first(),
+            Some(&keys[resume_from]),
+            "first request bucket must be keys[resume_from]"
+        );
+
+        // Snapshot must contain the row for h.
+        assert!(
+            result.snapshot.tags.contains_key(&h),
+            "resumed snapshot must contain h"
+        );
+    }
+
+    /// #270 Test 6 — `fetch_buckets_in` contract preserved. The old entry point
+    /// still returns `Err` on give-up and `Ok(snapshot)` on success.
+    #[test]
+    fn fetch_buckets_in_contract_preserved() {
+        let keys = fake_keys(64);
+
+        // Success path.
+        {
+            let conn = vec![
+                (NO_DELAY, stream_header_line(0)),
+                (NO_DELAY, stream_done_line()),
+            ];
+            let (url, _rx) = stub_streaming_multi_n(vec![conn]);
+            let result =
+                RepoClient::new(&url).fetch_buckets_in(24, &keys, None, None, &NoopObserver, true);
+            assert!(result.is_ok(), "successful fetch must return Ok");
+        }
+
+        // Give-up path (floor exhaustion).
+        {
+            let conn1 = vec![(NO_DELAY, stream_header_line(0))]; // truncated
+            let mut all = vec![conn1];
+            for _ in 0..FLOOR_RETRY_LIMIT {
+                all.push(vec![(NO_DELAY, stream_header_line(0))]);
+            }
+            let (url, _rx) = stub_streaming_multi_n(all);
+            let result =
+                RepoClient::new(&url).fetch_buckets_in(24, &keys, None, None, &NoopObserver, true);
+            assert!(result.is_err(), "give-up must return Err (old contract)");
+        }
+    }
+
+    /// #270 Test 7 — 429 ride-out. A stub that returns N×429 (with Retry-After:
+    /// 0 to avoid actual sleeping) then a successful response: the window must
+    /// NOT be shrunk, a `WindowRetry{reason: RateLimited}` must be recorded per
+    /// wait, and the fetch must ultimately succeed.
+    #[test]
+    fn rate_limited_429_ride_out_succeeds() {
+        let keys = fake_keys(64);
+
+        // Three 429 responses with Retry-After: 0, then one 200 with a valid body.
+        let n_429 = 3usize;
+        let retry_after_hdr = Some("Retry-After: 0");
+        let mut responses: Vec<String> = (0..n_429)
+            .map(|_| build_status_response(429, "rate limited", retry_after_hdr))
+            .collect();
+        // Successful streaming response.
+        let _success_body = format!("{}\n{}\n", stream_header_line(0), stream_done_line());
+        // For non-streaming (chunk-bisect) path, the response is a JSON Snapshot.
+        let snapshot_body = empty_snapshot_json();
+        responses.push(build_status_response(200, &snapshot_body, None));
+
+        let url = stub_status_multi(responses);
+        let rec = Recorder::default();
+        let result = RepoClient::new(&url).fetch_buckets_resumable_inner(
+            24,
+            &keys,
+            None,
+            usize::MAX,
+            None,
+            &rec,
+            false,
+            0,
+        );
+
+        assert!(
+            result.error.is_none(),
+            "429 ride-out must succeed after retries; got error: {:?}",
+            result.error.as_ref().map(|e| e.to_string())
+        );
+
+        let phases = rec.phases.borrow();
+        let rate_retries: Vec<_> = phases
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p,
+                    PullPhase::WindowRetry {
+                        reason: RetryReason::RateLimited,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(
+            rate_retries.len(),
+            n_429,
+            "must record one WindowRetry{{RateLimited}} per 429; got {}",
+            rate_retries.len()
+        );
+
+        // Window must NOT have been shrunk (old_window == new_window).
+        for r in &rate_retries {
+            if let PullPhase::WindowRetry {
+                old_window,
+                new_window,
+                ..
+            } = r
+            {
+                assert_eq!(
+                    old_window, new_window,
+                    "RateLimited retry must not shrink window: old={old_window} new={new_window}"
+                );
+            }
+        }
+    }
+
+    /// #270 Test 7b — 429 exhaustion. A stub that returns 429 more than
+    /// `RATE_RETRY_LIMIT` times causes a give-up with the partial snapshot.
+    #[test]
+    fn rate_limited_429_exhaustion_gives_up() {
+        let keys = fake_keys(64);
+
+        // RATE_RETRY_LIMIT + 1 429 responses (no success).
+        let responses: Vec<String> = (0..=RATE_RETRY_LIMIT)
+            .map(|_| build_status_response(429, "rate limited", Some("Retry-After: 0")))
+            .collect();
+        let url = stub_status_multi(responses);
+        let rec = Recorder::default();
+        let result = RepoClient::new(&url).fetch_buckets_resumable_inner(
+            24,
+            &keys,
+            None,
+            usize::MAX,
+            None,
+            &rec,
+            false,
+            0,
+        );
+
+        assert!(
+            result.error.is_some(),
+            "RATE_RETRY_LIMIT exhaustion must give up with error"
+        );
+        let msg = result.error.unwrap().to_string();
+        assert!(
+            msg.contains("429") || msg.contains("rate"),
+            "error message must mention rate limiting; got: {msg}"
+        );
+        let rate_retries = rec
+            .phases
+            .borrow()
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p,
+                    PullPhase::WindowRetry {
+                        reason: RetryReason::RateLimited,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            rate_retries, RATE_RETRY_LIMIT,
+            "must record exactly RATE_RETRY_LIMIT WindowRetry{{RateLimited}} events; got {rate_retries}"
+        );
+    }
+
+    /// #270 Test 8 — 429 is no longer Fatal; 500 and 401 are still Fatal.
+    /// The existing `shrink_retry_fatal_status_no_retry` covers 500; this
+    /// companion test pins the updated 429 behaviour and confirms the others.
+    #[test]
+    fn status_429_retries_others_fatal() {
+        let keys = fake_keys(64);
+
+        // 429 followed by a successful response: must NOT be Fatal (zero retries
+        // would mean Fatal; we expect at least one WindowRetry{RateLimited}).
+        {
+            let responses = vec![
+                build_status_response(429, "rate limited", Some("Retry-After: 0")),
+                build_status_response(200, &empty_snapshot_json(), None),
+            ];
+            let url = stub_status_multi(responses);
+            let rec = Recorder::default();
+            let result = RepoClient::new(&url).fetch_buckets_resumable_inner(
+                24,
+                &keys,
+                None,
+                usize::MAX,
+                None,
+                &rec,
+                false,
+                0,
+            );
+            let rate_retry_count = rec
+                .phases
+                .borrow()
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        p,
+                        PullPhase::WindowRetry {
+                            reason: RetryReason::RateLimited,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(
+                rate_retry_count, 1,
+                "429 must produce a WindowRetry{{RateLimited}}; got {rate_retry_count}"
+            );
+            assert!(
+                result.error.is_none(),
+                "429 then 200 must succeed; got: {:?}",
+                result.error.as_ref().map(|e| e.to_string())
+            );
+        }
+
+        // 500 must still be Fatal (zero retries).
+        {
+            let url = stub_status(500, "Internal Server Error", "server error".to_string());
+            let rec = Recorder::default();
+            let err = RepoClient::new(&url)
+                .fetch_buckets_inner(24, &keys, None, usize::MAX, None, &rec, true)
+                .expect_err("HTTP 500 must fail");
+            assert!(!err.to_string().is_empty(), "500 must produce error: {err}");
+            let retry_count = rec
+                .phases
+                .borrow()
+                .iter()
+                .filter(|p| matches!(p, PullPhase::WindowRetry { .. }))
+                .count();
+            assert_eq!(retry_count, 0, "HTTP 500 must not retry; got {retry_count}");
+        }
+
+        // 401 must be Fatal (zero retries).
+        {
+            let url = stub_status(401, "Unauthorized", "bad key".to_string());
+            let rec = Recorder::default();
+            let err = RepoClient::new(&url)
+                .fetch_buckets_inner(24, &keys, None, usize::MAX, None, &rec, true)
+                .expect_err("HTTP 401 must fail");
+            assert!(!err.to_string().is_empty(), "401 must produce error: {err}");
+            let retry_count = rec
+                .phases
+                .borrow()
+                .iter()
+                .filter(|p| matches!(p, PullPhase::WindowRetry { .. }))
+                .count();
+            assert_eq!(retry_count, 0, "HTTP 401 must not retry; got {retry_count}");
+        }
     }
 }

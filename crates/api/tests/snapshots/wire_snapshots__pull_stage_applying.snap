@@ -1,0 +1,18 @@
+---
+source: crates/api/tests/wire_snapshots.rs
+expression: "PullStage\n{\n    repo: \"ptr\".into(), index: 1, total: 2, phase: \"applying\".into(), chunk:\n    512, chunk_total: 1024, bytes: 4_567_890, domain: None, hashes: 50_000,\n    tags: 42_000, elapsed_ms: 5_000, window: 0, retries: 0,\n}"
+---
+{
+  "repo": "ptr",
+  "index": 1,
+  "total": 2,
+  "phase": "applying",
+  "chunk": 512,
+  "chunk_total": 1024,
+  "bytes": 4567890,
+  "hashes": 50000,
+  "tags": 42000,
+  "elapsed_ms": 5000,
+  "window": 0,
+  "retries": 0
+}

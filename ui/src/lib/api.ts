@@ -1,5 +1,5 @@
 import type { GallerySort } from './gallery-sort';
-import type { BackupSummary, CatchupStatus, Completions, FileDto, FilePullRepoResult, HealthStatus, ImportProgress, NamespaceSuggestion, PluginConfigResponse, PluginDto, PullConnecting, PullError, PullProgress, PullStage, PullSummary, RawTagRow, Rejection, RejectResponse, RelationsImportSummary, RelationsProgress, RepoDto, ScanProgress, ScanSummary, SourceImportSummary, TagDetail, TagRelations, TaggerLookupItem, TagSessionApplyFile, TagSessionApplySummary, TagSessionFileError, TagSessionGetResp, TagSessionListResp, TagSessionCreateResp, TagSessionResult, TagSessionRunSummary, TagSessionUnapplySummary, TagSessionVeto, TaggerMethod, WarmupStatus, WatchStatus } from './types';
+import type { BackupSummary, CatchupStatus, Completions, FileDto, FileNoteItem, FilePullRepoResult, FileUrlItem, HealthStatus, ImportProgress, NamespaceSuggestion, NoteUndoFile, PluginConfigResponse, PluginDto, PullConnecting, PullError, PullProgress, PullResumeToken, PullStage, PullSummary, RawTagRow, Rejection, RejectResponse, RelationsImportSummary, RelationsProgress, RepoDto, ScanProgress, ScanSummary, SourceImportSummary, TagDetail, TagRelations, TaggerLookupItem, TagSessionApplyFile, TagSessionApplySummary, TagSessionFileError, TagSessionGetResp, TagSessionListResp, TagSessionCreateResp, TagSessionResult, TagSessionRunSummary, TagSessionUnapplySummary, TagSessionVeto, TaggerMethod, UrlUndoFile, WarmupStatus, WatchStatus } from './types';
 export type { CatchupStatus, HealthStatus, WarmupPhase, WarmupStatus, WatchStatus } from './types';
 
 /**
@@ -433,7 +433,11 @@ export interface PullStreamHandlers {
  * semantics as `hydrusRelationsStream`. Returns a function that aborts the
  * request; `onSummary`/`onError` are terminal.
  */
-export function pullFileTagsStream(hashes: string[], handlers: PullStreamHandlers): () => void {
+/** Start a streaming tag pull. `resume` carries per-repo resume tokens from a
+ *  prior failed pull (#270/#274); when present the daemon skips already-applied
+ *  buckets. Omit (or pass undefined/empty) for a fresh pull — the key is not
+ *  serialised into the request body when absent, preserving old-daemon compat. */
+export function pullFileTagsStream(hashes: string[], handlers: PullStreamHandlers, resume?: PullResumeToken[]): () => void {
   const controller = new AbortController();
   let settled = false;
   const fail = (m: string) => {
@@ -441,6 +445,10 @@ export function pullFileTagsStream(hashes: string[], handlers: PullStreamHandler
     settled = true;
     handlers.onError(m);
   };
+  // Append the real exception message so transport failures (413 aborts,
+  // resets) don't all collapse into a bare "pull connection lost" (#275).
+  const withCause = (m: string, e: unknown) =>
+    e instanceof Error && e.message ? `${m}: ${e.message}` : m;
 
   const handleFrame = (frame: string) => {
     if (settled) return;
@@ -478,19 +486,23 @@ export function pullFileTagsStream(hashes: string[], handlers: PullStreamHandler
   (async () => {
     let res: Response;
     try {
+      // Omit `resume` key when absent/empty for old-daemon compat (#270/#274).
+      const body = resume?.length
+        ? JSON.stringify({ hashes, resume })
+        : JSON.stringify({ hashes });
       res = await fetch('/api/files/pull-tags/stream', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ hashes }),
+        body,
         signal: controller.signal,
       });
-    } catch {
-      fail('pull connection lost');
+    } catch (e) {
+      fail(withCause('pull connection lost', e));
       return;
     }
     if (!res.ok || !res.body) {
       const body = (await res.text().catch(() => '')).trim();
-      fail(body || 'pull failed');
+      fail(body ? `HTTP ${res.status}: ${body}` : `pull failed (HTTP ${res.status})`);
       return;
     }
     const reader = res.body.getReader();
@@ -512,8 +524,8 @@ export function pullFileTagsStream(hashes: string[], handlers: PullStreamHandler
           }
         }
       }
-    } catch {
-      fail('pull connection lost');
+    } catch (e) {
+      fail(withCause('pull connection lost', e));
       return;
     }
     // Stream ended without a terminal event → treat as a dropped connection.
@@ -749,11 +761,15 @@ export async function applyTagSession(
 
 /** Undo a tag-session apply: remove the exact tags that apply inserted.
  *  When `sessionId` is non-null the daemon reads `applied=1` rows from the DB
- *  (durable unapply, spec §7.4). */
+ *  (durable unapply, spec §7.4). `urlsInserted` and `notesTouched` are the
+ *  undo ledgers echoed back from the prior apply response; an older daemon
+ *  ignores them (all fields `#[serde(default)]`). */
 export async function unapplyTagSession(
   pluginId: string,
   files: TagSessionApplyFile[],
   sessionId?: number | null,
+  urlsInserted: UrlUndoFile[] = [],
+  notesTouched: NoteUndoFile[] = [],
 ): Promise<TagSessionUnapplySummary> {
   const res = await ensureOk(
     await fetch('/api/tagger/session/unapply', {
@@ -762,6 +778,8 @@ export async function unapplyTagSession(
       body: JSON.stringify({
         plugin_id: pluginId,
         files,
+        urls_inserted: urlsInserted,
+        notes_touched: notesTouched,
         ...(sessionId != null ? { session_id: sessionId } : {}),
       }),
     }),
@@ -929,4 +947,44 @@ export async function getAppVersion(): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+// ── Known URLs and File Notes (spec 2026-08-28-known-urls-and-file-notes, M6) ──
+
+/** List known URLs for a file. Returns an empty array if the file has none. */
+export async function fileUrls(hash: string): Promise<FileUrlItem[]> {
+  const res = await ensureOk(
+    await fetch(`/api/files/urls?file=${encodeURIComponent(hash)}`),
+  );
+  return (await res.json()) as FileUrlItem[];
+}
+
+/** List notes for a file. Returns an empty array if the file has none. */
+export async function fileNotes(hash: string): Promise<FileNoteItem[]> {
+  const res = await ensureOk(
+    await fetch(`/api/files/notes?file=${encodeURIComponent(hash)}`),
+  );
+  return (await res.json()) as FileNoteItem[];
+}
+
+/** Upsert a manual note for a file. Replaces the body if the key already exists. */
+export async function setFileNote(hash: string, key: string, body: string): Promise<void> {
+  await ensureOk(
+    await fetch('/api/files/notes', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ hash, key, body }),
+    }),
+  );
+}
+
+/** Delete a manual note for a file by key. Idempotent — succeeds even if the note is absent. */
+export async function deleteFileNote(hash: string, key: string): Promise<void> {
+  await ensureOk(
+    await fetch('/api/files/notes', {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ hash, key }),
+    }),
+  );
 }

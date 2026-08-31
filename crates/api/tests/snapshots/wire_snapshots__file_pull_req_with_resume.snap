@@ -1,0 +1,35 @@
+---
+source: crates/api/tests/wire_snapshots.rs
+expression: "FilePullReq { hashes: vec![\"a\".repeat(64)], resume: vec![token], }"
+---
+{
+  "hashes": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  ],
+  "resume": [
+    {
+      "repo": "ptr",
+      "prefix_bits": 24,
+      "legs": [
+        {
+          "domain": "blake3",
+          "buckets_done": 512,
+          "total": 512,
+          "fingerprint": {
+            "count": 71011,
+            "digest": 3869111809404941
+          }
+        },
+        {
+          "domain": "sha256",
+          "buckets_done": 925,
+          "total": 3262,
+          "fingerprint": {
+            "count": 71011,
+            "digest": 3934940499406861
+          }
+        }
+      ]
+    }
+  ]
+}

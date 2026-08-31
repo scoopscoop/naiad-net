@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { trapFocus } from '../lib/focus-trap';
+  import type { PullPartial } from '../lib/pull-failure.svelte';
 
   interface Props {
     kind: 'repo' | 'fatal';
@@ -10,8 +11,11 @@
     /** A6: re-run the failed pull. When present, a "Retry pull" CTA is shown and
      *  becomes the primary/autofocused action. Absent → dismiss-only (old flow). */
     onretry?: () => void;
+    /** Partial-apply outcome (#270/#274). When present, the modal body reflects
+     *  how many mappings/files were applied before the failure. */
+    partial?: PullPartial;
   }
-  let { kind, repos = [], message, ondismiss, onretry }: Props = $props();
+  let { kind, repos = [], message, ondismiss, onretry, partial }: Props = $props();
 
   let dismissEl = $state<HTMLButtonElement | undefined>();
   let retryEl = $state<HTMLButtonElement | undefined>();
@@ -81,9 +85,17 @@
 
   <p class="body-copy" id="pull-failure-body">
     {#if kind === 'repo'}
-      Could not pull from <span class="em">{names}</span>. The repo{plural} still configured, but this pull returned nothing from it.
+      {#if partial}
+        Pulled partially from <span class="em">{names}</span>: applied {partial.appliedMappings.toLocaleString('en-US')} mappings from {partial.appliedFiles.toLocaleString('en-US')} files, then failed after {partial.windowsDone}/{partial.windowsTotal} windows. Retry to resume from where it stopped.
+      {:else}
+        Could not pull from <span class="em">{names}</span>. The repo{plural} still configured, but this pull returned nothing from it.
+      {/if}
     {:else}
-      The pull did not complete. No tags were applied.
+      {#if partial}
+        The connection was lost after applying {partial.appliedMappings.toLocaleString('en-US')} mappings from {partial.appliedFiles.toLocaleString('en-US')} files.
+      {:else}
+        The connection was lost before the pull finished.
+      {/if}
     {/if}
   </p>
 

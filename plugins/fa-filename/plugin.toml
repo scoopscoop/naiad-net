@@ -1,0 +1,23 @@
+# FurAffinity filename → artist tagger (fully offline).
+# Ships as reference source in the repo; copy to <db_dir>/plugins/fa-filename/ to use.
+
+[plugin]
+id          = "fa-filename"
+name        = "FurAffinity filename tagger"
+version     = "1.1.0"
+description = "Recognize FurAffinity CDN filenames (<unix-ts>.<artist>_<name>) and tag artist:<name>. Offline — no network, no rate limits."
+protocol    = 1
+origin      = "fa-filename"
+
+# The daemon supplies the basenames of the file's present on-disk locations.
+needs = ["filename"]
+
+[entry]
+runtime = "python"
+script  = "entry.py"
+env  = { PYTHONUNBUFFERED = "1" }
+
+[capabilities]
+tagger    = true
+processor = false
+source    = false

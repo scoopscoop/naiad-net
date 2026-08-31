@@ -230,7 +230,11 @@ mod tests {
         uc.observe(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
         uc.observe(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
         uc.observe(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))); // duplicate
-        assert_eq!(uc.snapshot(), (2, 2), "distinct count, live, no roll needed");
+        assert_eq!(
+            uc.snapshot(),
+            (2, 2),
+            "distinct count, live, no roll needed"
+        );
         // Roll the hour only: hour set resets, day set persists.
         uc.roll(3600);
         assert_eq!(uc.snapshot(), (0, 2), "hour window reset, day window kept");

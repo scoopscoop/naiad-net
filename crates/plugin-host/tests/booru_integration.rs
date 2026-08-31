@@ -187,6 +187,42 @@ const DANBOORU_POST: &str = r#"[{
   "tag_string_general": "blue_sky"
 }]"#;
 
+/// Danbooru post with a non-empty `source` field.
+const DANBOORU_POST_WITH_SOURCE: &str = r#"[{
+  "id": 12346,
+  "score": 42,
+  "tag_string_artist": "wlop",
+  "tag_string_general": "blue_sky",
+  "source": "https://twitter.com/wlop/status/999"
+}]"#;
+
+/// Danbooru post with an empty `source` field — the most common case.
+const DANBOORU_POST_EMPTY_SOURCE: &str = r#"[{
+  "id": 12347,
+  "score": 42,
+  "tag_string_general": "blue_sky",
+  "source": ""
+}]"#;
+
+/// Danbooru post where `source` is an array (some proxy mirrors return this).
+const DANBOORU_POST_SOURCE_AS_ARRAY: &str = r#"[{
+  "id": 12348,
+  "score": 42,
+  "tag_string_general": "blue_sky",
+  "source": ["https://twitter.com/wlop/status/777", "https://pixiv.net/artworks/888"]
+}]"#;
+
+/// Gelbooru post with a non-empty `source` field.
+const GELBOORU_POST_WITH_SOURCE: &str = r#"{
+  "post": [{
+    "id": 99998,
+    "score": "5",
+    "tags": "wlop samus_aran",
+    "source": "https://danbooru.donmai.us/posts/12345"
+  }],
+  "@attributes": {"limit": 1, "offset": 0, "count": 1}
+}"#;
+
 /// Danbooru API response: empty array (no matching post).
 const DANBOORU_EMPTY: &str = r#"[]"#;
 
@@ -728,5 +764,189 @@ fn booru_scheme_less_base_url_does_not_leak_api_key() {
     assert!(
         !msg.contains(encoded),
         "percent-encoded api_key must not appear in error message, got: {msg}"
+    );
+}
+
+// ── M3: URL extraction tests ──────────────────────────────────────────────────
+
+/// M3 danbooru: a post with a non-empty `source` emits it in `urls` with origin "danbooru".
+#[test]
+fn booru_danbooru_emits_url_from_source() {
+    if !python3_available() {
+        eprintln!("skip: python3 not available");
+        return;
+    }
+
+    let (port, _requests) = start_stub(200, DANBOORU_POST_WITH_SOURCE, 4);
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    let mut settings = HashMap::new();
+    settings.insert("site".into(), serde_json::json!("danbooru"));
+    settings.insert("base_url".into(), serde_json::json!(base_url));
+    settings.insert("rate_limit_per_min".into(), serde_json::json!(600));
+    settings.insert("timeout_s".into(), serde_json::json!(10));
+
+    let host = make_booru_host(settings);
+
+    let val = host
+        .call(
+            "tags_for",
+            serde_json::json!({
+                "file": {"blake3": "00", "sha256": SHA256_HEX},
+                "runtime": {}
+            }),
+        )
+        .expect("tags_for failed");
+
+    let urls = val["urls"].as_array().expect("urls must be an array");
+    assert_eq!(urls.len(), 1, "expected 1 url, got: {urls:?}");
+
+    let url_obj = &urls[0];
+    assert_eq!(
+        url_obj["url"].as_str(),
+        Some("https://twitter.com/wlop/status/999"),
+        "url must match the source field"
+    );
+    assert_eq!(
+        url_obj["origin"].as_str(),
+        Some("danbooru"),
+        "origin hint must be 'danbooru'"
+    );
+}
+
+/// M3 danbooru: an empty `source` must produce no `urls` key.
+#[test]
+fn booru_danbooru_empty_source_emits_no_urls() {
+    if !python3_available() {
+        eprintln!("skip: python3 not available");
+        return;
+    }
+
+    let (port, _requests) = start_stub(200, DANBOORU_POST_EMPTY_SOURCE, 4);
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    let mut settings = HashMap::new();
+    settings.insert("site".into(), serde_json::json!("danbooru"));
+    settings.insert("base_url".into(), serde_json::json!(base_url));
+    settings.insert("rate_limit_per_min".into(), serde_json::json!(600));
+    settings.insert("timeout_s".into(), serde_json::json!(10));
+
+    let host = make_booru_host(settings);
+
+    let val = host
+        .call(
+            "tags_for",
+            serde_json::json!({
+                "file": {"blake3": "00", "sha256": SHA256_HEX},
+                "runtime": {}
+            }),
+        )
+        .expect("tags_for failed");
+
+    let urls = &val["urls"];
+    let is_absent_or_empty = urls.is_null() || urls.as_array().is_some_and(|a| a.is_empty());
+    assert!(
+        is_absent_or_empty,
+        "empty source must yield no urls, got: {urls:?}"
+    );
+}
+
+/// M3 danbooru: when `source` is an array (some proxy mirrors), all non-empty
+/// entries are emitted.
+#[test]
+fn booru_danbooru_source_as_array_emits_each_entry() {
+    if !python3_available() {
+        eprintln!("skip: python3 not available");
+        return;
+    }
+
+    let (port, _requests) = start_stub(200, DANBOORU_POST_SOURCE_AS_ARRAY, 4);
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    let mut settings = HashMap::new();
+    settings.insert("site".into(), serde_json::json!("danbooru"));
+    settings.insert("base_url".into(), serde_json::json!(base_url));
+    settings.insert("rate_limit_per_min".into(), serde_json::json!(600));
+    settings.insert("timeout_s".into(), serde_json::json!(10));
+
+    let host = make_booru_host(settings);
+
+    let val = host
+        .call(
+            "tags_for",
+            serde_json::json!({
+                "file": {"blake3": "00", "sha256": SHA256_HEX},
+                "runtime": {}
+            }),
+        )
+        .expect("tags_for failed");
+
+    let urls = val["urls"].as_array().expect("urls must be an array");
+    assert_eq!(
+        urls.len(),
+        2,
+        "expected 2 urls from source array, got: {urls:?}"
+    );
+    for u in urls {
+        assert_eq!(
+            u["origin"].as_str(),
+            Some("danbooru"),
+            "origin hint must be 'danbooru'"
+        );
+    }
+    let url_strs: Vec<&str> = urls
+        .iter()
+        .map(|u| u["url"].as_str().unwrap_or(""))
+        .collect();
+    assert!(
+        url_strs.contains(&"https://twitter.com/wlop/status/777"),
+        "first source url expected, got: {url_strs:?}"
+    );
+    assert!(
+        url_strs.contains(&"https://pixiv.net/artworks/888"),
+        "second source url expected, got: {url_strs:?}"
+    );
+}
+
+/// M3 gelbooru: a post with a non-empty `source` emits it with origin "gelbooru".
+#[test]
+fn booru_gelbooru_emits_url_from_source() {
+    if !python3_available() {
+        eprintln!("skip: python3 not available");
+        return;
+    }
+
+    let (port, _requests) = start_stub(200, GELBOORU_POST_WITH_SOURCE, 4);
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    let mut settings = HashMap::new();
+    settings.insert("site".into(), serde_json::json!("gelbooru"));
+    settings.insert("base_url".into(), serde_json::json!(base_url));
+    settings.insert("rate_limit_per_min".into(), serde_json::json!(600));
+    settings.insert("timeout_s".into(), serde_json::json!(10));
+
+    let host = make_booru_host(settings);
+
+    let val = host
+        .call(
+            "tags_for",
+            serde_json::json!({
+                "file": {"blake3": "00", "sha256": SHA256_HEX},
+                "runtime": {}
+            }),
+        )
+        .expect("tags_for gelbooru with source failed");
+
+    let urls = val["urls"].as_array().expect("urls must be an array");
+    assert_eq!(urls.len(), 1, "expected 1 url, got: {urls:?}");
+    assert_eq!(
+        urls[0]["url"].as_str(),
+        Some("https://danbooru.donmai.us/posts/12345"),
+        "url must match the source field"
+    );
+    assert_eq!(
+        urls[0]["origin"].as_str(),
+        Some("gelbooru"),
+        "origin hint must be 'gelbooru'"
     );
 }

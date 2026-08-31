@@ -376,6 +376,19 @@ impl DaemonRegistry {
         Some(ep.tags_for_with_origins_and_runtime(file, runtime_overrides))
     }
 
+    /// Full protocol v1.1 `tags_for` — returns tags, URLs, and notes.
+    ///
+    /// Returns `None` if `plugin_id` is not a known external tagger.
+    pub fn external_tags_for_full(
+        &self,
+        plugin_id: &str,
+        file: &FileRef,
+        runtime_overrides: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> Option<naiad_plugin::Result<naiad_plugin_host::adapter::TagsForResult>> {
+        let ep = self.externals.iter().find(|ep| ep.id() == plugin_id)?;
+        Some(ep.tags_for_full(file, runtime_overrides))
+    }
+
     /// Run `bulk_import` on the named external source plugin, streaming records
     /// into `sink` and relaying progress via `on_progress`.
     ///
@@ -504,6 +517,22 @@ impl RegistryHandle {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .external_tags_for(plugin_id, file, runtime_overrides)
+    }
+
+    /// Full protocol v1.1 `tags_for` — returns tags, URLs, and notes.
+    ///
+    /// Returns `None` if `plugin_id` is not a known external tagger.
+    #[must_use]
+    pub fn external_tags_for_full(
+        &self,
+        plugin_id: &str,
+        file: &FileRef,
+        runtime_overrides: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> Option<naiad_plugin::Result<naiad_plugin_host::adapter::TagsForResult>> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .external_tags_for_full(plugin_id, file, runtime_overrides)
     }
 
     /// Shut down the named external plugin's child (if running) so its next use
@@ -867,6 +896,223 @@ pub fn apply_plugin_tags(
     Ok(())
 }
 
+// ── URL normalization (#266, M2) ─────────────────────────────────────────────
+
+/// Normalize a raw URL string per the conservative policy (spec §URL normalization):
+///
+/// 1. Trim ASCII whitespace.
+/// 2. Require an `http` or `https` scheme (case-insensitive) and a non-empty
+///    host; reject others.
+/// 3. Lowercase scheme and host only; userinfo, port, path, and query are left
+///    byte-for-byte.
+/// 4. Strip the fragment (`#…`).
+/// 5. Enforce a 2048-byte length cap.
+///
+/// Returns the normalized URL on success, or `None` if the input is rejected.
+pub fn normalize_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    // Basic parse: find "://" and split into scheme, rest.
+    let sep = s.find("://")?;
+    let scheme_raw = &s[..sep];
+    let scheme_lower = scheme_raw.to_ascii_lowercase();
+    if scheme_lower != "http" && scheme_lower != "https" {
+        return None;
+    }
+    // Everything after "://": host + path + query + optional fragment.
+    let after_scheme = &s[sep + 3..]; // skip "://"
+    // Strip fragment: find '#' and drop from there.
+    let no_frag = match after_scheme.find('#') {
+        Some(pos) => &after_scheme[..pos],
+        None => after_scheme,
+    };
+    // Split the authority (userinfo@host:port) from the path/query. The
+    // authority ends at the first '/' or '?'.
+    let auth_end = no_frag.find(['/', '?']).unwrap_or(no_frag.len());
+    let authority = &no_frag[..auth_end];
+    let rest = &no_frag[auth_end..];
+    // Isolate the host: strip any userinfo (up to and including the last '@',
+    // case-preserved — it may be credentials) and any ':port' suffix. Only the
+    // host is lowercased; userinfo and port are left byte-for-byte.
+    let (userinfo, host_port) = match authority.rfind('@') {
+        Some(at) => (&authority[..=at], &authority[at + 1..]),
+        None => ("", authority),
+    };
+    let (host, port) = match host_port.find(':') {
+        Some(colon) => (&host_port[..colon], &host_port[colon..]),
+        None => (host_port, ""),
+    };
+    // An absolute http(s) URL must carry a host; reject an empty authority
+    // (`https:///path`, `https://`, `https://#frag`) rather than store junk.
+    if host.is_empty() {
+        return None;
+    }
+    let host_lower = host.to_ascii_lowercase();
+    let normalized = format!("{scheme_lower}://{userinfo}{host_lower}{port}{rest}");
+    if normalized.len() > 2048 {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Persist the URLs returned by a `tags_for_full` result into `file_urls`.
+///
+/// Applies the same origin-hint validation rule as `apply_plugin_tags`: a hint
+/// is honoured only if it appears in `declared_origins`; otherwise the manifest
+/// default is used and a `warn` is logged.  Each raw URL is normalized first;
+/// URLs that fail normalization are dropped with a `debug` log.  Over-long URLs
+/// (post-normalization > 2048 bytes) are dropped with a `warn`.
+///
+/// Returns `(inserted, survived)` where `inserted` is the count of new rows
+/// added and `survived` is the count of URLs that passed normalization
+/// (persisted OR already-present).
+///
+/// When `ledger` is `Some((blake3_hex, vec))` (session apply path), every
+/// genuinely-inserted URL is appended to `vec` as `(blake3_hex, normalized_url)`
+/// for use as an undo ledger.  Live callers pass `None`.
+///
+/// # Errors
+/// Returns an error if any DB statement fails.
+pub fn apply_plugin_urls(
+    db: &Db,
+    plugin_id: &str,
+    manifest_origin: &str,
+    declared_origins: &[String],
+    file_id: i64,
+    urls: &[(String, Option<String>)],
+    ledger: Option<(&str, &mut Vec<(String, String)>)>,
+) -> Result<(usize, usize), PluginError> {
+    let mut inserted = 0usize;
+    let mut survived = 0usize;
+    let (session_hash, mut session_vec) = match ledger {
+        Some((h, v)) => (h, Some(v)),
+        None => ("", None),
+    };
+    for (raw_url, hint) in urls {
+        // Normalize — drops non-http(s), fragments, over-long.
+        let Some(normalized) = normalize_url(raw_url) else {
+            tracing::debug!(
+                target: "plugin",
+                plugin = %plugin_id,
+                url = %raw_url,
+                "URL dropped: failed normalization (non-http/https, or over-length)"
+            );
+            continue;
+        };
+        survived += 1;
+        // Resolve origin: same hint-validation logic as apply_plugin_tags.
+        let resolved_origin = match hint {
+            None => manifest_origin,
+            Some(h) if declared_origins.iter().any(|o| o == h) => h.as_str(),
+            Some(h) => {
+                tracing::warn!(
+                    target: "plugin",
+                    plugin = %plugin_id,
+                    hint = %h,
+                    "URL origin hint outside declared set; using manifest default"
+                );
+                manifest_origin
+            }
+        };
+        let origin_id = db
+            .intern_origin(resolved_origin)
+            .map_err(|e| PluginError(format!("intern origin for url: {e}")))?;
+        let url_id = db
+            .intern_url(&normalized)
+            .map_err(|e| PluginError(format!("intern url: {e}")))?;
+        let new = db
+            .add_file_url_with_origin(file_id, url_id, Some(origin_id))
+            .map_err(|e| PluginError(format!("add file url: {e}")))?;
+        if new {
+            inserted += 1;
+            if let Some(ref mut v) = session_vec {
+                v.push((session_hash.to_string(), normalized));
+            }
+        }
+    }
+    Ok((inserted, survived))
+}
+
+/// Persist the notes returned by a `tags_for_full` result into `file_notes`.
+///
+/// Each note's key is trimmed; notes with an empty key or a key exceeding 128
+/// bytes are skipped with a `warn`.  The note is stamped with the plugin's
+/// manifest default origin (no per-note hint in v1).
+///
+/// Returns the count of notes upserted (insert or replace).
+///
+/// When `ledger` is `Some((blake3_hex, vec))` (session apply path), the prior
+/// state of every touched note is snapshotted BEFORE the upsert and appended
+/// to `vec` as `(blake3_hex, key, prior_body, prior_origin)` for undo.  Live
+/// callers pass `None`.
+///
+/// # Errors
+/// Returns an error if any DB statement fails.
+#[allow(clippy::type_complexity)]
+pub fn apply_plugin_notes(
+    db: &Db,
+    plugin_id: &str,
+    manifest_origin: &str,
+    file_id: i64,
+    notes: &[naiad_plugin_host::adapter::NoteRecord],
+    ledger: Option<(
+        &str,
+        &mut Vec<(String, String, Option<String>, Option<String>)>,
+    )>,
+) -> Result<usize, PluginError> {
+    let origin_id = db
+        .intern_origin(manifest_origin)
+        .map_err(|e| PluginError(format!("intern origin for note: {e}")))?;
+    let mut count = 0usize;
+    let (session_hash, mut session_vec) = match ledger {
+        Some((h, v)) => (h, Some(v)),
+        None => ("", None),
+    };
+    for note in notes {
+        let key = note.key.trim();
+        if key.is_empty() {
+            tracing::warn!(
+                target: "plugin",
+                plugin = %plugin_id,
+                "note skipped: key is empty after trim"
+            );
+            continue;
+        }
+        if key.len() > 128 {
+            tracing::warn!(
+                target: "plugin",
+                plugin = %plugin_id,
+                key_len = key.len(),
+                "note skipped: key exceeds 128 bytes"
+            );
+            continue;
+        }
+        // Session mode: snapshot the prior state before the upsert so the
+        // undo ledger can restore exactly what was there before this apply.
+        if let Some(ref mut v) = session_vec {
+            let prior = db
+                .file_note_raw(file_id, key)
+                .map_err(|e| PluginError(format!("read prior note: {e}")))?;
+            let (prior_body, prior_origin) = match prior {
+                Some((b, o)) => (Some(b), o),
+                None => (None, None),
+            };
+            db.upsert_file_note(file_id, key, &note.body, Some(origin_id))
+                .map_err(|e| PluginError(format!("upsert note: {e}")))?;
+            v.push((
+                session_hash.to_string(),
+                key.to_string(),
+                prior_body,
+                prior_origin,
+            ));
+        } else {
+            db.upsert_file_note(file_id, key, &note.body, Some(origin_id))
+                .map_err(|e| PluginError(format!("upsert note: {e}")))?;
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
 /// Compute the MD5 hex digest of the first present on-disk path for `hash`.
 ///
 /// Returns `Some(hex_string)` on success or `None` if:
@@ -1017,6 +1263,102 @@ pub fn lookup_any(
     }
 
     // External plugin path — DB lock held only in brief read/write bursts.
+    let (hash, manifest, result) =
+        external_file_lookup(db, registry, plugin_id, blake3_hex, runtime_overrides)?;
+
+    if apply && (!result.tags.is_empty() || !result.urls.is_empty() || !result.notes.is_empty()) {
+        // Manifest already loaded above.
+
+        // Apply burst: read file_id + write tags/urls/notes in one transaction.
+        let guard = db.lock_recover();
+        let file_id = guard
+            .file_id_by_hash(&hash)
+            .map_err(|e| PluginError(format!("db: {e}")))?
+            .ok_or_else(|| PluginError("unknown file".into()))?;
+        let (mut url_count, mut note_count) = (0usize, 0usize);
+        guard
+            .with_tx(|db| {
+                if !result.tags.is_empty() {
+                    apply_plugin_tags(
+                        db,
+                        plugin_id,
+                        &manifest.origin,
+                        &manifest.origins,
+                        file_id,
+                        &result.tags,
+                    )
+                    .map_err(|e| naiad_db::Error::Invalid(e.0))?;
+                }
+                let (inserted, _survived) = apply_plugin_urls(
+                    db,
+                    plugin_id,
+                    &manifest.origin,
+                    &manifest.origins,
+                    file_id,
+                    &result.urls,
+                    None,
+                )
+                .map_err(|e| naiad_db::Error::Invalid(e.0))?;
+                url_count = inserted;
+                note_count = apply_plugin_notes(
+                    db,
+                    plugin_id,
+                    &manifest.origin,
+                    file_id,
+                    &result.notes,
+                    None,
+                )
+                .map_err(|e| naiad_db::Error::Invalid(e.0))?;
+                Ok(())
+            })
+            .map_err(|e| PluginError(format!("apply transaction: {e}")))?;
+        tracing::debug!(
+            target: "plugin",
+            plugin = %plugin_id,
+            file = %blake3_hex,
+            tags = result.tags.len(),
+            urls = url_count,
+            notes = note_count,
+            "applied tags, urls, and notes"
+        );
+    }
+    Ok(result.tags.into_iter().map(|(t, _)| t).collect())
+}
+
+/// Shared external-plugin file-assembly and child call used by both
+/// [`lookup_any`] (external branch) and [`lookup_any_preview`].
+///
+/// Resolves the file's sha256, md5, and filenames from the DB in brief lock
+/// bursts, then invokes the plugin child process outside any DB lock.
+///
+/// Returns `(hash, manifest, TagsForResult)`.  The caller decides whether to
+/// persist the result (apply path) or merely return it (preview path).
+///
+/// # Lock discipline
+///
+/// * **Burst 1** — read sha256.
+/// * **Burst 2 (optional)** — read md5 when `manifest.needs_md5()`.
+/// * **Burst 3 (optional)** — read filenames when `manifest.needs_filename()`.
+///   One brief DB-lock burst; no file I/O.
+/// * **Child call** — outside any DB lock (may block up to 30 s per file).
+///
+/// # Errors
+/// Returns an error for a bad hash, an unknown/incapable plugin, or a db/lookup
+/// failure.
+fn external_file_lookup(
+    db: &Mutex<Db>,
+    registry: &RegistryHandle,
+    plugin_id: &str,
+    blake3_hex: &str,
+    runtime_overrides: &std::collections::HashMap<String, serde_json::Value>,
+) -> Result<
+    (
+        Hash,
+        naiad_plugin_host::manifest::Manifest,
+        naiad_plugin_host::adapter::TagsForResult,
+    ),
+    PluginError,
+> {
     let hash: Hash = blake3_hex
         .parse()
         .map_err(|_| PluginError("bad blake3 hex".into()))?;
@@ -1059,29 +1401,36 @@ pub fn lookup_any(
     };
 
     // Child call — outside any DB lock (may block up to 30 s per file).
-    let tagged = registry
-        .external_tags_for(plugin_id, &file, runtime_overrides)
+    let result = registry
+        .external_tags_for_full(plugin_id, &file, runtime_overrides)
         .ok_or_else(|| PluginError(format!("plugin {plugin_id:?} not found or not a tagger")))??;
 
-    if apply && !tagged.is_empty() {
-        // Manifest already loaded above.
+    Ok((hash, manifest, result))
+}
 
-        // Burst 2: read file_id + write apply_plugin_tags.
-        let guard = db.lock_recover();
-        let file_id = guard
-            .file_id_by_hash(&hash)
-            .map_err(|e| PluginError(format!("db: {e}")))?
-            .ok_or_else(|| PluginError("unknown file".into()))?;
-        apply_plugin_tags(
-            &guard,
-            plugin_id,
-            &manifest.origin,
-            &manifest.origins,
-            file_id,
-            &tagged,
-        )?;
-    }
-    Ok(tagged.into_iter().map(|(t, _)| t).collect())
+/// Preview-only external-tagger lookup returning the full `{tags, urls, notes}`.
+/// No writes (the `Tagger` contract). Hydrus routes through the reader backend,
+/// so this rejects the hydrus id; the session handler never calls it for hydrus.
+///
+/// # Errors
+/// Returns an error for a bad hash, an unknown/incapable plugin, or a db/lookup
+/// failure.
+pub fn lookup_any_preview(
+    db: &Mutex<Db>,
+    registry: &RegistryHandle,
+    // Kept for call-site symmetry with `lookup_any`; unused (no hydrus branch here).
+    _cfg: &HydrusConfig,
+    plugin_id: &str,
+    blake3_hex: &str,
+    runtime_overrides: &std::collections::HashMap<String, serde_json::Value>,
+) -> Result<SessionPreview, PluginError> {
+    let (_hash, _manifest, result) =
+        external_file_lookup(db, registry, plugin_id, blake3_hex, runtime_overrides)?;
+    Ok(SessionPreview {
+        tags: result.tags.into_iter().map(|(t, _)| t).collect(),
+        urls: result.urls,
+        notes: result.notes,
+    })
 }
 
 /// Run a bulk import for any registered source plugin.
@@ -1515,6 +1864,24 @@ pub fn session_tags_for_with_reader(
     reader.tags_for_sha(&sha)
 }
 
+/// A session preview's captured extras for one file. `tags` as today; `urls`
+/// and `notes` are empty for backends that don't produce them (hydrus, repo).
+#[derive(Debug)]
+pub struct SessionPreview {
+    pub tags: Vec<naiad_core::Tag>,
+    pub urls: Vec<(String, Option<String>)>, // (raw_url, origin_hint)
+    pub notes: Vec<naiad_plugin_host::adapter::NoteRecord>,
+}
+
+/// One curated file to apply: hash + curated tags + preview-captured extras.
+#[derive(Debug, Clone)]
+pub struct SessionApplyFile {
+    pub hash: String,
+    pub tags: Vec<String>,
+    pub urls: Vec<(String, Option<String>)>, // (raw_url, origin_hint)
+    pub notes: Vec<naiad_plugin_host::adapter::NoteRecord>,
+}
+
 /// Result of `apply_session`: what a curated tag-session write landed.
 #[derive(Debug)]
 pub struct ApplyOutcome {
@@ -1533,6 +1900,13 @@ pub struct ApplyOutcome {
     /// (excludes rows that already existed / were deduped). This is what an
     /// Undo removes, so it never deletes a tag that predated the session.
     pub inserted: Vec<(String, String)>,
+    /// URL rows this apply genuinely inserted, as (blake3_hex, normalized_url).
+    /// Undo deletes exactly these; a re-captured (already-present) URL is absent.
+    pub urls_inserted: Vec<(String, String)>,
+    /// Notes this apply wrote: (blake3_hex, key, prior_body, prior_origin_name).
+    /// prior_body = None → session created the note (Undo deletes it);
+    /// Some(body) → Undo restores that body + prior_origin.
+    pub notes_touched: Vec<(String, String, Option<String>, Option<String>)>,
 }
 
 /// Write a curated `(blake3_hex, tags)` map into `plugin_id`'s local service,
@@ -1568,7 +1942,7 @@ pub fn apply_session(
     registry: &RegistryHandle,
     _cfg: &HydrusConfig,
     plugin_id: &str,
-    files: &[(String, Vec<String>)],
+    files: &[SessionApplyFile],
     session_id: Option<i64>,
 ) -> Result<ApplyOutcome, PluginError> {
     // Builtins (hydrus/repo) keep their fixed service binding. Any other id
@@ -1577,8 +1951,13 @@ pub fn apply_session(
     // provenance the live `lookup_any(apply=true)` path records. Session tags
     // are curated strings (per-tag origin hints were dropped at preview), so
     // the manifest default origin is the resolved origin for every tag.
-    let (service_id, origin, origin_id) = match plugin_service_binding(plugin_id) {
-        Ok((_, origin)) => (ensure_service(db, plugin_id)?, origin.to_string(), None),
+    let (service_id, origin, origin_id, declared) = match plugin_service_binding(plugin_id) {
+        Ok((_, origin)) => (
+            ensure_service(db, plugin_id)?,
+            origin.to_string(),
+            None,
+            Vec::new(),
+        ),
         Err(_) => {
             let manifest = registry
                 .manifest_for(plugin_id)
@@ -1587,7 +1966,12 @@ pub fn apply_session(
             let oid = db
                 .intern_origin(&manifest.origin)
                 .map_err(|e| PluginError(format!("intern origin: {e}")))?;
-            (sid, manifest.origin.clone(), Some(oid))
+            (
+                sid,
+                manifest.origin.clone(),
+                Some(oid),
+                manifest.origins.clone(),
+            )
         }
     };
 
@@ -1595,13 +1979,16 @@ pub fn apply_session(
     let mut applied = 0u64;
     let mut skipped = 0u64;
     let mut inserted: Vec<(String, String)> = Vec::new();
+    let mut urls_inserted: Vec<(String, String)> = Vec::new();
+    let mut notes_touched: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
 
     // Wrap all tag writes in a single transaction so a mid-apply db error
     // rolls the whole batch back — no partial state survives.
     // When session_id is Some, also flip applied=1 on inserted proposal rows and
     // update session status — all inside this same transaction (spec §2.2/§6.4).
     db.with_tx(|db| {
-        for (blake3_hex, tags) in files {
+        for f in files {
+            let blake3_hex = &f.hash;
             let Ok(hash) = blake3_hex.parse::<Hash>() else {
                 skipped += 1;
                 continue;
@@ -1613,22 +2000,19 @@ pub fn apply_session(
                     continue;
                 }
             };
-            // Store (file_id, parsed Tag, original tag string) so the original
+            // Store (parsed Tag, original tag string) so the original
             // stored string is available in the write loop for mark_applied
             // (finding 6: pass the raw string, not a re-canonicalized one).
-            let mut batch: Vec<(i64, Tag, &str)> = Vec::with_capacity(tags.len());
-            for t in tags {
+            let mut batch: Vec<(Tag, &str)> = Vec::with_capacity(f.tags.len());
+            for t in &f.tags {
                 let tag = Tag::parse(t)
                     .map_err(|e| naiad_db::Error::Invalid(format!("bad tag {t:?}: {e}")))?;
-                batch.push((file_id, tag, t.as_str()));
+                batch.push((tag, t.as_str()));
             }
-            if batch.is_empty() {
-                continue;
-            }
-            resolved_files += 1;
-            for (fid, tag, raw_t) in &batch {
+            let mut wrote_any = false;
+            for (tag, raw_t) in &batch {
                 let tag_id = db.intern_tag(tag)?;
-                let n = db.add_mapping_with_origin(*fid, tag_id, service_id, origin_id)?;
+                let n = db.add_mapping_with_origin(file_id, tag_id, service_id, origin_id)?;
                 if n == 1 {
                     applied += 1;
                     inserted.push((blake3_hex.clone(), tag.to_string()));
@@ -1641,6 +2025,43 @@ pub fn apply_session(
                         db.mark_applied(sid, blake3_hex, plugin_id, raw_t)?;
                     }
                 }
+                wrote_any = true;
+            }
+            // Persist captured extras in the same tx, recording undo ledgers.
+            if !f.urls.is_empty() {
+                let (_inserted, survived) = apply_plugin_urls(
+                    db,
+                    plugin_id,
+                    &origin,
+                    &declared,
+                    file_id,
+                    &f.urls,
+                    Some((blake3_hex, &mut urls_inserted)),
+                )
+                .map_err(|e| naiad_db::Error::Invalid(e.0))?;
+                // Count as resolved only when at least one URL survived normalization
+                // (persisted or already-present). An all-dropped-URLs file (all bad
+                // schemes etc.) does not contribute to resolved_files.
+                if survived > 0 {
+                    wrote_any = true;
+                }
+            }
+            if !f.notes.is_empty() {
+                let k = apply_plugin_notes(
+                    db,
+                    plugin_id,
+                    &origin,
+                    file_id,
+                    &f.notes,
+                    Some((blake3_hex, &mut notes_touched)),
+                )
+                .map_err(|e| naiad_db::Error::Invalid(e.0))?;
+                if k > 0 {
+                    wrote_any = true;
+                }
+            }
+            if wrote_any {
+                resolved_files += 1;
             }
         }
         // Session status: promote to 'applied' only when BOTH conditions hold
@@ -1668,6 +2089,8 @@ pub fn apply_session(
         service_id,
         origin: Some(origin),
         inserted,
+        urls_inserted,
+        notes_touched,
     })
 }
 
@@ -1811,6 +2234,8 @@ pub fn unapply_session(
     registry: &RegistryHandle,
     plugin_id: &str,
     files: &[(String, Vec<String>)],
+    urls_inserted: &[(String, String)],
+    notes_touched: &[(String, String, Option<String>, Option<String>)],
     session_id: Option<i64>,
 ) -> Result<UnapplyOutcome, PluginError> {
     let service_id = match plugin_service_binding(plugin_id) {
@@ -1856,6 +2281,43 @@ pub fn unapply_session(
                 }
                 removed += file_removed;
             }
+            // Reverse session-inserted URL rows (delete only what this apply added).
+            for (blake3_hex, normalized) in urls_inserted {
+                let Ok(hash) = blake3_hex.parse::<Hash>() else {
+                    continue;
+                };
+                let Some(file_id) = db.file_id_by_hash(&hash)? else {
+                    continue;
+                };
+                let url_id = db.intern_url(normalized)?; // idempotent; row already exists
+                db.remove_file_url(file_id, url_id)?;
+            }
+            // Reverse notes in LIFO order: if the same (file, key) was touched
+            // multiple times in one apply (two NoteRecords with the same key),
+            // the ledger holds [(hash, key, prior=original, …), (hash, key,
+            // prior=intermediate, …)].  Forward replay would leave the note at
+            // "intermediate"; reverse replay restores "original" first (last
+            // entry processed) as required.
+            for (blake3_hex, key, prior_body, prior_origin) in notes_touched.iter().rev() {
+                let Ok(hash) = blake3_hex.parse::<Hash>() else {
+                    continue;
+                };
+                let Some(file_id) = db.file_id_by_hash(&hash)? else {
+                    continue;
+                };
+                match prior_body {
+                    Some(body) => {
+                        let oid = match prior_origin {
+                            Some(name) => Some(db.intern_origin(name)?),
+                            None => None,
+                        };
+                        db.upsert_file_note(file_id, key, body, oid)?;
+                    }
+                    None => {
+                        db.delete_file_note(file_id, key)?;
+                    }
+                }
+            }
             // Clear applied flags for this plugin — inside the same tx.
             db.clear_applied_for_plugin(sid, plugin_id)?;
             // Revert session status to 'active' if it was 'applied'.
@@ -1897,6 +2359,141 @@ pub fn unapply_session(
                 resolved_files += 1;
             }
             removed += file_removed;
+        }
+        // Reverse session-inserted URL rows (stateless path).
+        for (blake3_hex, normalized) in urls_inserted {
+            let Ok(hash) = blake3_hex.parse::<Hash>() else {
+                tracing::warn!(
+                    target: "plugin",
+                    plugin = %plugin_id,
+                    hash = %blake3_hex,
+                    "unapply url: invalid blake3 hex in ledger — skipping"
+                );
+                continue;
+            };
+            let file_id = match db.file_id_by_hash(&hash) {
+                Ok(Some(id)) => id,
+                Ok(None) => {
+                    tracing::warn!(
+                        target: "plugin",
+                        plugin = %plugin_id,
+                        hash = %blake3_hex,
+                        "unapply url: file not found — ledger row cannot be reversed"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "plugin",
+                        plugin = %plugin_id,
+                        hash = %blake3_hex,
+                        error = %e,
+                        "unapply url: db error resolving file — skipping"
+                    );
+                    continue;
+                }
+            };
+            let url_id = match db.intern_url(normalized) {
+                Ok(id) => id,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "plugin",
+                        plugin = %plugin_id,
+                        url = %normalized,
+                        error = %e,
+                        "unapply url: failed to intern URL — skipping"
+                    );
+                    continue;
+                }
+            };
+            if let Err(e) = db.remove_file_url(file_id, url_id) {
+                tracing::warn!(
+                    target: "plugin",
+                    plugin = %plugin_id,
+                    url = %normalized,
+                    error = %e,
+                    "unapply url: remove_file_url failed — url may remain"
+                );
+            }
+        }
+        // Reverse notes in LIFO order (stateless path).
+        // See durable path comment for the LIFO rationale.
+        for (blake3_hex, key, prior_body, prior_origin) in notes_touched.iter().rev() {
+            let Ok(hash) = blake3_hex.parse::<Hash>() else {
+                tracing::warn!(
+                    target: "plugin",
+                    plugin = %plugin_id,
+                    hash = %blake3_hex,
+                    key = %key,
+                    "unapply note: invalid blake3 hex in ledger — skipping"
+                );
+                continue;
+            };
+            let file_id = match db.file_id_by_hash(&hash) {
+                Ok(Some(id)) => id,
+                Ok(None) => {
+                    tracing::warn!(
+                        target: "plugin",
+                        plugin = %plugin_id,
+                        hash = %blake3_hex,
+                        key = %key,
+                        "unapply note: file not found — ledger row cannot be reversed"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "plugin",
+                        plugin = %plugin_id,
+                        hash = %blake3_hex,
+                        key = %key,
+                        error = %e,
+                        "unapply note: db error resolving file — skipping"
+                    );
+                    continue;
+                }
+            };
+            match prior_body {
+                Some(body) => {
+                    let oid = match prior_origin.as_deref() {
+                        Some(name) => match db.intern_origin(name) {
+                            Ok(id) => Some(id),
+                            Err(e) => {
+                                tracing::warn!(
+                                    target: "plugin",
+                                    plugin = %plugin_id,
+                                    key = %key,
+                                    origin = %name,
+                                    error = %e,
+                                    "unapply note: intern_origin failed; restoring without origin"
+                                );
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    if let Err(e) = db.upsert_file_note(file_id, key, body, oid) {
+                        tracing::warn!(
+                            target: "plugin",
+                            plugin = %plugin_id,
+                            key = %key,
+                            error = %e,
+                            "unapply note: upsert_file_note failed — prior note not restored"
+                        );
+                    }
+                }
+                None => {
+                    if let Err(e) = db.delete_file_note(file_id, key) {
+                        tracing::warn!(
+                            target: "plugin",
+                            plugin = %plugin_id,
+                            key = %key,
+                            error = %e,
+                            "unapply note: delete_file_note failed — session-created note not removed"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1956,6 +2553,134 @@ mod tests {
     use naiad_db::Db;
     use rusqlite::Connection;
     use std::sync::Mutex;
+
+    // ── URL normalization tests (#266, M2) ────────────────────────────────────
+
+    #[test]
+    fn normalize_url_lowercases_scheme_and_host() {
+        let out = normalize_url("HTTPS://Example.COM/posts/1?a=B").unwrap();
+        assert_eq!(out, "https://example.com/posts/1?a=B");
+    }
+
+    #[test]
+    fn normalize_url_strips_fragment() {
+        let out = normalize_url("https://example.com/posts/1#section").unwrap();
+        assert_eq!(out, "https://example.com/posts/1");
+    }
+
+    #[test]
+    fn normalize_url_rejects_non_http_scheme() {
+        assert!(normalize_url("ftp://example.com/file").is_none());
+        assert!(normalize_url("file:///etc/passwd").is_none());
+        assert!(normalize_url("pixiv 12345").is_none());
+        assert!(normalize_url("data:text/plain,foo").is_none());
+    }
+
+    #[test]
+    fn normalize_url_rejects_over_length() {
+        let long = format!("https://example.com/{}", "a".repeat(2100));
+        assert!(normalize_url(&long).is_none());
+    }
+
+    #[test]
+    fn normalize_url_trims_whitespace() {
+        let out = normalize_url("  https://example.com/  ").unwrap();
+        assert_eq!(out, "https://example.com/");
+    }
+
+    #[test]
+    fn normalize_url_preserves_path_query_case() {
+        let raw = "https://Example.COM/Path/To?Key=Value";
+        let out = normalize_url(raw).unwrap();
+        assert_eq!(out, "https://example.com/Path/To?Key=Value");
+    }
+
+    #[test]
+    fn normalize_url_empty_string_rejected() {
+        assert!(normalize_url("").is_none());
+        assert!(normalize_url("   ").is_none());
+    }
+
+    #[test]
+    fn normalize_url_rejects_empty_host() {
+        // An absolute http(s) URL must carry a host; hostless junk is dropped
+        // rather than stored.
+        assert!(normalize_url("https:///path").is_none());
+        assert!(normalize_url("https://").is_none());
+        assert!(normalize_url("https://#frag").is_none());
+        assert!(normalize_url("https://:8080/p").is_none());
+    }
+
+    #[test]
+    fn normalize_url_lowercases_host_with_userinfo_and_port() {
+        // The host is lowercased even past userinfo and before a port; userinfo
+        // case and the port are preserved byte-for-byte.
+        let out = normalize_url("https://User:Pass@Host.COM:8080/P").unwrap();
+        assert_eq!(out, "https://User:Pass@host.com:8080/P");
+    }
+
+    // ── apply_plugin_urls tests (#266, M2) ────────────────────────────────────
+
+    #[test]
+    fn apply_plugin_urls_persists_with_correct_origin() {
+        let db = Db::open_in_memory().unwrap();
+        let (blake, _) = naiad_core::hash_reader_dual(&b"urlapply"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("u.jpg"), 1, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        let urls = vec![
+            ("https://Example.com/Posts/1".to_string(), None),
+            ("ftp://bad.com/file".to_string(), None), // rejected
+        ];
+        let (inserted, survived) = apply_plugin_urls(
+            &db,
+            "test-plugin",
+            "test-origin",
+            &["test-origin".to_string()],
+            file_id,
+            &urls,
+            None,
+        )
+        .unwrap();
+        assert_eq!(inserted, 1, "only the http(s) URL should be inserted");
+        assert_eq!(
+            survived, 1,
+            "only the http(s) URL should survive normalization"
+        );
+
+        let rows = db.list_file_urls(file_id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "https://example.com/Posts/1");
+        assert_eq!(rows[0].1.as_deref(), Some("test-origin"));
+    }
+
+    #[test]
+    fn apply_plugin_urls_invalid_hint_falls_back_to_manifest_origin() {
+        let db = Db::open_in_memory().unwrap();
+        let (blake, _) = naiad_core::hash_reader_dual(&b"urlhint"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("h.jpg"), 1, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        let urls = vec![(
+            "https://example.com/post/99".to_string(),
+            Some("evil-origin".to_string()), // not in declared set
+        )];
+        apply_plugin_urls(
+            &db,
+            "test-plugin",
+            "manifest-origin",
+            &["manifest-origin".to_string()],
+            file_id,
+            &urls,
+            None,
+        )
+        .unwrap();
+
+        let rows = db.list_file_urls(file_id).unwrap();
+        assert_eq!(rows[0].1.as_deref(), Some("manifest-origin"));
+    }
 
     const SHA_HEX: &str = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
 
@@ -2234,10 +2959,12 @@ mod tests {
         db.insert_file(&rec, 1).unwrap();
         let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
 
-        let files = vec![(
-            blake.to_hex(),
-            vec!["character:samus".to_string(), "maid".to_string()],
-        )];
+        let files = vec![SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec!["character:samus".to_string(), "maid".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         let out = apply_session(
             &db,
             &RegistryHandle::default(),
@@ -2274,7 +3001,12 @@ mod tests {
         db.insert_file(&rec, 1).unwrap();
         let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
 
-        let files = vec![(blake.to_hex(), vec!["creator:nilmi".to_string()])];
+        let files = vec![SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec!["creator:nilmi".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         let out =
             apply_session(&db, &RegistryHandle::default(), &cfg, "repo", &files, None).unwrap();
         assert_eq!(out.files, 1);
@@ -2318,7 +3050,12 @@ mod tests {
         let rec = FileRecord::new(blake, std::path::PathBuf::from("b.jpg"), 3, None);
         db.insert_file(&rec, 1).unwrap();
 
-        let files = vec![(blake.to_hex(), vec!["maid".to_string()])];
+        let files = vec![SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec!["maid".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         let first = apply_session(
             &db,
             &RegistryHandle::default(),
@@ -2353,10 +3090,12 @@ mod tests {
         let rec = FileRecord::new(blake, std::path::PathBuf::from("ins.jpg"), 3, None);
         db.insert_file(&rec, 1).unwrap();
 
-        let files = vec![(
-            blake.to_hex(),
-            vec!["character:samus".to_string(), "maid".to_string()],
-        )];
+        let files = vec![SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec!["character:samus".to_string(), "maid".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         let out = apply_session(
             &db,
             &RegistryHandle::default(),
@@ -2386,13 +3125,20 @@ mod tests {
         db.insert_file(&rec, 1).unwrap();
 
         // Pre-add "maid" so the apply below dedups it.
-        let pre = vec![(blake.to_hex(), vec!["maid".to_string()])];
+        let pre = vec![SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec!["maid".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         apply_session(&db, &RegistryHandle::default(), &cfg, "hydrus", &pre, None).unwrap();
 
-        let files = vec![(
-            blake.to_hex(),
-            vec!["maid".to_string(), "character:samus".to_string()],
-        )];
+        let files = vec![SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec!["maid".to_string(), "character:samus".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         let out = apply_session(
             &db,
             &RegistryHandle::default(),
@@ -2419,10 +3165,12 @@ mod tests {
         db.insert_file(&rec, 1).unwrap();
         let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
 
-        let files = vec![(
-            blake.to_hex(),
-            vec!["character:samus".to_string(), "maid".to_string()],
-        )];
+        let files = vec![SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec!["character:samus".to_string(), "maid".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         let applied = apply_session(
             &db,
             &RegistryHandle::default(),
@@ -2444,8 +3192,16 @@ mod tests {
             }
         }
 
-        let undone =
-            unapply_session(&db, &RegistryHandle::default(), "hydrus", &undo_files, None).unwrap();
+        let undone = unapply_session(
+            &db,
+            &RegistryHandle::default(),
+            "hydrus",
+            &undo_files,
+            &[],
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(undone.files, 1);
         assert_eq!(undone.mappings_removed, 2);
         assert_eq!(undone.skipped, 0);
@@ -2459,7 +3215,16 @@ mod tests {
     fn unapply_session_skips_unknown_hash() {
         let db = Db::open_in_memory().unwrap();
         let files = vec![("ab".repeat(32), vec!["maid".to_string()])];
-        let out = unapply_session(&db, &RegistryHandle::default(), "hydrus", &files, None).unwrap();
+        let out = unapply_session(
+            &db,
+            &RegistryHandle::default(),
+            "hydrus",
+            &files,
+            &[],
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(out.files, 0);
         assert_eq!(out.mappings_removed, 0);
         assert_eq!(out.skipped, 1);
@@ -2470,7 +3235,12 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let cfg = HydrusConfig::default();
         // A valid-looking blake3 hex that is not in the library.
-        let files = vec![("ab".repeat(32), vec!["maid".to_string()])];
+        let files = vec![SessionApplyFile {
+            hash: "ab".repeat(32),
+            tags: vec!["maid".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         let out = apply_session(
             &db,
             &RegistryHandle::default(),
@@ -2491,7 +3261,12 @@ mod tests {
         let cfg = HydrusConfig::default();
         // "zz-not-hex" is not valid blake3 hex — exercises the parse-failure branch,
         // distinct from the valid-hex-but-absent case above.
-        let files = vec![("zz-not-hex".to_string(), vec!["maid".to_string()])];
+        let files = vec![SessionApplyFile {
+            hash: "zz-not-hex".to_string(),
+            tags: vec!["maid".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         let out = apply_session(
             &db,
             &RegistryHandle::default(),
@@ -2516,7 +3291,12 @@ mod tests {
         db.insert_file(&rec, 1).unwrap();
 
         // An empty string produces Error::EmptyTag from Tag::parse — hard error.
-        let files = vec![(blake.to_hex(), vec!["".to_string()])];
+        let files = vec![SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec!["".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         let err = apply_session(
             &db,
             &RegistryHandle::default(),
@@ -2556,9 +3336,19 @@ mod tests {
 
         let files = vec![
             // file a: valid tag — would be written first
-            (hash_a.to_hex(), vec!["maid".to_string()]),
+            SessionApplyFile {
+                hash: hash_a.to_hex(),
+                tags: vec!["maid".to_string()],
+                urls: vec![],
+                notes: vec![],
+            },
             // file b: invalid tag — triggers the error; should roll back file a's write
-            (hash_b.to_hex(), vec!["".to_string()]),
+            SessionApplyFile {
+                hash: hash_b.to_hex(),
+                tags: vec!["".to_string()],
+                urls: vec![],
+                notes: vec![],
+            },
         ];
         let err = apply_session(
             &db,
@@ -2628,7 +3418,12 @@ source    = false
         db.insert_file(&rec, 1).unwrap();
         let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
 
-        let files = vec![(blake.to_hex(), vec!["character:samus".to_string()])];
+        let files = vec![SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec!["character:samus".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         let out = apply_session(&db, &registry, &cfg, "ext-tagger", &files, None).unwrap();
         assert_eq!(out.files, 1);
         assert_eq!(out.mappings_applied, 1);
@@ -2661,7 +3456,12 @@ source    = false
     fn apply_session_unknown_plugin_errors() {
         let db = Db::open_in_memory().unwrap();
         let cfg = HydrusConfig::default();
-        let files = vec![("ab".repeat(32), vec!["maid".to_string()])];
+        let files = vec![SessionApplyFile {
+            hash: "ab".repeat(32),
+            tags: vec!["maid".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         let err = apply_session(
             &db,
             &RegistryHandle::default(),
@@ -3756,6 +4556,722 @@ source    = false
         );
     }
 
+    // ── M2: lookup_any apply-path URL persistence (python3-gated) ────────────
+
+    /// lookup_any with apply=true must persist URLs returned by tags_for_full.
+    /// Uses the fixture plugin which emits a canned urls array for the known sha.
+    #[test]
+    fn lookup_any_apply_persists_urls() {
+        if !python3_available() {
+            return;
+        }
+        let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/plugin-host/testdata/fixture");
+
+        let db_inner = naiad_db::Db::open_in_memory().unwrap();
+        let known_sha = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+        let seed = known_sha.as_bytes();
+        let (blake, _) = naiad_core::hash_reader_dual(seed).unwrap();
+        let rec = naiad_core::FileRecord::new(
+            blake,
+            std::path::PathBuf::from("fixture_url.jpg"),
+            42,
+            None,
+        );
+        db_inner.insert_file(&rec, 1).unwrap();
+        let file_id = db_inner.file_id_by_hash(&blake).unwrap().unwrap();
+        db_inner.set_sha256(file_id, known_sha).unwrap();
+
+        let db = Mutex::new(db_inner);
+        let registry = fixture_registry(&fixture_dir);
+        let cfg = HydrusConfig::default();
+
+        let tags = lookup_any(
+            &db,
+            &registry,
+            &cfg,
+            "fixture",
+            &blake.to_hex(),
+            true,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+
+        assert!(
+            !tags.is_empty(),
+            "fixture must return tags for the known sha"
+        );
+
+        // Verify the URL landed in file_urls with the fixture's manifest origin.
+        let guard = db.lock_recover();
+        let rows = guard.list_file_urls(file_id).unwrap();
+        assert_eq!(rows.len(), 1, "exactly one URL must be persisted");
+        assert_eq!(
+            rows[0].0, "https://fixture.example.com/posts/1",
+            "URL must be normalized and stored"
+        );
+        // The fixture manifest origin is "fixture".
+        assert_eq!(
+            rows[0].1.as_deref(),
+            Some("fixture"),
+            "URL must carry the fixture manifest origin"
+        );
+    }
+
+    // ── M4 (notes): lookup_any apply-path note persistence (python3-gated) ────
+
+    /// lookup_any with apply=true must persist notes returned by tags_for_full.
+    /// Uses the fixture plugin which emits a canned notes array for the known sha.
+    #[test]
+    fn lookup_any_apply_persists_notes() {
+        if !python3_available() {
+            return;
+        }
+        let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/plugin-host/testdata/fixture");
+
+        let db_inner = naiad_db::Db::open_in_memory().unwrap();
+        let known_sha = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+        let seed = known_sha.as_bytes();
+        let (blake, _) = naiad_core::hash_reader_dual(seed).unwrap();
+        let rec = naiad_core::FileRecord::new(
+            blake,
+            std::path::PathBuf::from("fixture_notes.jpg"),
+            42,
+            None,
+        );
+        db_inner.insert_file(&rec, 1).unwrap();
+        let file_id = db_inner.file_id_by_hash(&blake).unwrap().unwrap();
+        db_inner.set_sha256(file_id, known_sha).unwrap();
+
+        let db = Mutex::new(db_inner);
+        let registry = fixture_registry(&fixture_dir);
+        let cfg = HydrusConfig::default();
+
+        lookup_any(
+            &db,
+            &registry,
+            &cfg,
+            "fixture",
+            &blake.to_hex(),
+            true,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+
+        let guard = db.lock_recover();
+        let notes = guard.list_file_notes(file_id).unwrap();
+        assert_eq!(notes.len(), 1, "exactly one note must be persisted");
+        assert_eq!(notes[0].0, "description", "note key must match");
+        assert_eq!(
+            notes[0].1, "Fixture file description for testing.",
+            "note body must match"
+        );
+        // The fixture manifest origin is "fixture".
+        assert_eq!(
+            notes[0].2.as_deref(),
+            Some("fixture"),
+            "note must carry the fixture manifest origin"
+        );
+    }
+
+    // ── M1 (#268): lookup_any_preview ────────────────────────────────────────
+
+    /// lookup_any_preview must return the full {tags, urls, notes} that the
+    /// fixture plugin emits, with no writes to the DB (preview-only contract).
+    #[test]
+    fn lookup_any_preview_surfaces_urls_and_notes() {
+        if !python3_available() {
+            return;
+        }
+        let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/plugin-host/testdata/fixture");
+
+        let db_inner = naiad_db::Db::open_in_memory().unwrap();
+        let known_sha = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+        let seed = known_sha.as_bytes();
+        let (blake, _) = naiad_core::hash_reader_dual(seed).unwrap();
+        let rec = naiad_core::FileRecord::new(
+            blake,
+            std::path::PathBuf::from("preview_urls_notes.jpg"),
+            42,
+            None,
+        );
+        db_inner.insert_file(&rec, 1).unwrap();
+        let file_id = db_inner.file_id_by_hash(&blake).unwrap().unwrap();
+        db_inner.set_sha256(file_id, known_sha).unwrap();
+
+        let db = Mutex::new(db_inner);
+        let registry = fixture_registry(&fixture_dir);
+        let cfg = HydrusConfig::default();
+
+        let preview = lookup_any_preview(
+            &db,
+            &registry,
+            &cfg,
+            "fixture",
+            &blake.to_hex(),
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+
+        assert!(!preview.tags.is_empty(), "fixture emits tags");
+        assert!(!preview.urls.is_empty(), "fixture emits urls");
+        assert!(!preview.notes.is_empty(), "fixture emits notes");
+
+        // Preview-only: no rows must have been written.
+        let guard = db.lock_recover();
+        let file_id = guard.file_id_by_hash(&blake).unwrap().unwrap();
+        assert!(
+            guard.list_file_urls(file_id).unwrap().is_empty(),
+            "preview must not write urls"
+        );
+        assert!(
+            guard.list_file_notes(file_id).unwrap().is_empty(),
+            "preview must not write notes"
+        );
+    }
+
+    // ── M2 (#268): apply_session extras + undo ledgers ───────────────────────
+
+    /// apply_session with a URL and note persists them in the same tx and records
+    /// undo ledgers; a re-apply of the same URL inserts nothing (idempotent).
+    #[test]
+    fn apply_session_persists_urls_and_notes_with_ledgers() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+        let (blake, _) = naiad_core::hash_reader_dual(&b"m2-apply-extras"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("m2.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        let f = SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec!["character:samus".to_string()],
+            urls: vec![("https://e621.net/posts/1".to_string(), None)],
+            notes: vec![naiad_plugin_host::adapter::NoteRecord {
+                key: "ocr".to_string(),
+                body: "hi".to_string(),
+            }],
+        };
+        let out = apply_session(
+            &db,
+            &RegistryHandle::default(),
+            &cfg,
+            "hydrus",
+            std::slice::from_ref(&f),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.urls_inserted.len(), 1, "URL must appear in ledger");
+        assert_eq!(out.notes_touched.len(), 1, "note must appear in ledger");
+        // prior_body = None → session created the note
+        assert_eq!(
+            out.notes_touched[0].2, None,
+            "note was created, prior_body must be None"
+        );
+
+        // URL landed in file_urls with the manifest default origin.
+        let urls = db.list_file_urls(file_id).unwrap();
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].0, "https://e621.net/posts/1");
+        assert_eq!(
+            urls[0].1.as_deref(),
+            Some("hydrus"),
+            "URL must carry the manifest default origin"
+        );
+
+        // Note landed in file_notes with the manifest default origin.
+        let notes = db.list_file_notes(file_id).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].0, "ocr");
+        assert_eq!(notes[0].1, "hi");
+        assert_eq!(
+            notes[0].2.as_deref(),
+            Some("hydrus"),
+            "note must carry the manifest default origin"
+        );
+
+        // Re-apply is idempotent: no new URL rows in ledger.
+        let out2 =
+            apply_session(&db, &RegistryHandle::default(), &cfg, "hydrus", &[f], None).unwrap();
+        assert!(
+            out2.urls_inserted.is_empty(),
+            "re-apply must not re-insert the URL"
+        );
+    }
+
+    // ── M2 (#268): URL origin-hint rule tests ────────────────────────────────
+
+    /// Build a RegistryHandle backed by a two-origin manifest (origins =
+    /// ["primary-origin", "secondary-origin"]) so we can drive the in-set /
+    /// out-of-set hint paths without spawning a plugin process.
+    fn two_origin_registry() -> RegistryHandle {
+        use naiad_plugin_host::ExternalPlugin;
+        use naiad_plugin_host::manifest::Manifest;
+        let toml = r#"
+[plugin]
+id       = "multi-origin-tagger"
+name     = "Multi-Origin Tagger"
+version  = "0.1.0"
+protocol = 1
+origins  = ["primary-origin", "secondary-origin"]
+
+[entry]
+runtime = "python"
+script  = "fake.py"
+
+[capabilities]
+tagger = true
+"#;
+        let manifest = Manifest::parse(toml).expect("parse multi-origin manifest");
+        let ep = ExternalPlugin::new(manifest);
+        let reg = DaemonRegistry {
+            externals: vec![ep],
+            ..Default::default()
+        };
+        RegistryHandle::new(reg)
+    }
+
+    /// An in-set origin hint is honoured: the persisted file_urls row's origin
+    /// name must equal the hint, not the manifest default.
+    #[test]
+    fn apply_session_url_in_set_hint_honoured() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+        let (blake, _) = naiad_core::hash_reader_dual(&b"hint-in-set"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("hint_in.jpg"), 5, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        let registry = two_origin_registry();
+        // Hint = "secondary-origin" which IS in the declared set.
+        let f = SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec![],
+            urls: vec![(
+                "https://example.com/in-set".to_string(),
+                Some("secondary-origin".to_string()),
+            )],
+            notes: vec![],
+        };
+        apply_session(&db, &registry, &cfg, "multi-origin-tagger", &[f], None).unwrap();
+
+        let urls = db.list_file_urls(file_id).unwrap();
+        assert_eq!(urls.len(), 1, "URL must be persisted");
+        assert_eq!(
+            urls[0].1.as_deref(),
+            Some("secondary-origin"),
+            "in-set hint must be honoured as the row's origin"
+        );
+    }
+
+    /// An out-of-set origin hint falls back to the manifest default: the
+    /// persisted file_urls row's origin name must equal the manifest default,
+    /// not the (invalid) hint.
+    #[test]
+    fn apply_session_url_out_of_set_hint_falls_back() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+        let (blake, _) = naiad_core::hash_reader_dual(&b"hint-out-of-set"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("hint_out.jpg"), 5, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        let registry = two_origin_registry();
+        // Hint = "evil-origin" which is NOT in the declared set — must fall back.
+        let f = SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec![],
+            urls: vec![(
+                "https://example.com/out-of-set".to_string(),
+                Some("evil-origin".to_string()),
+            )],
+            notes: vec![],
+        };
+        apply_session(&db, &registry, &cfg, "multi-origin-tagger", &[f], None).unwrap();
+
+        let urls = db.list_file_urls(file_id).unwrap();
+        assert_eq!(urls.len(), 1, "URL must be persisted despite bad hint");
+        assert_eq!(
+            urls[0].1.as_deref(),
+            Some("primary-origin"),
+            "out-of-set hint must fall back to manifest default (first in origins)"
+        );
+    }
+
+    // ── M2 (#268): note-key validation tests ─────────────────────────────────
+
+    /// apply_session must silently skip NoteRecords whose key is empty or
+    /// exceeds 128 bytes; a valid sibling note in the same call must still land,
+    /// and notes_touched must only contain the valid entry.
+    #[test]
+    fn apply_session_invalid_note_keys_skipped() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+        let (blake, _) = naiad_core::hash_reader_dual(&b"invalid-note-keys"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("inv_note.jpg"), 5, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        let overlong_key = "k".repeat(129); // 129 bytes > 128 limit
+        let f = SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec![],
+            urls: vec![],
+            notes: vec![
+                // Empty key — must be skipped.
+                naiad_plugin_host::adapter::NoteRecord {
+                    key: "".to_string(),
+                    body: "empty-key body".to_string(),
+                },
+                // >128-byte key — must be skipped.
+                naiad_plugin_host::adapter::NoteRecord {
+                    key: overlong_key,
+                    body: "overlong-key body".to_string(),
+                },
+                // Valid key — must land.
+                naiad_plugin_host::adapter::NoteRecord {
+                    key: "valid-key".to_string(),
+                    body: "valid body".to_string(),
+                },
+            ],
+        };
+        let out =
+            apply_session(&db, &RegistryHandle::default(), &cfg, "hydrus", &[f], None).unwrap();
+
+        // Only the valid note must appear in the ledger.
+        assert_eq!(
+            out.notes_touched.len(),
+            1,
+            "only the valid note must be in notes_touched"
+        );
+        assert_eq!(out.notes_touched[0].1, "valid-key");
+
+        // Only one note row in file_notes.
+        let notes = db.list_file_notes(file_id).unwrap();
+        assert_eq!(notes.len(), 1, "only the valid note must be persisted");
+        assert_eq!(notes[0].0, "valid-key");
+        assert_eq!(notes[0].1, "valid body");
+    }
+
+    /// Empty-extras apply is byte-identical to the old behaviour: no ledger entries.
+    #[test]
+    fn apply_session_empty_extras_unchanged_behaviour() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+        let (blake, _) = naiad_core::hash_reader_dual(&b"m2-empty-extras"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("m2e.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+
+        let f = SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec!["maid".to_string()],
+            urls: vec![],
+            notes: vec![],
+        };
+        let out =
+            apply_session(&db, &RegistryHandle::default(), &cfg, "hydrus", &[f], None).unwrap();
+        assert_eq!(out.mappings_applied, 1);
+        assert!(out.urls_inserted.is_empty());
+        assert!(out.notes_touched.is_empty());
+    }
+
+    /// A urls-only file (no accepted tags) still applies its URLs and counts as resolved.
+    #[test]
+    fn apply_session_urls_only_file_counts_as_resolved() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+        let (blake, _) = naiad_core::hash_reader_dual(&b"m2-urls-only"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("m2u.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        let f = SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec![],
+            urls: vec![("https://e621.net/posts/99".to_string(), None)],
+            notes: vec![],
+        };
+        let out =
+            apply_session(&db, &RegistryHandle::default(), &cfg, "hydrus", &[f], None).unwrap();
+        assert_eq!(out.files, 1, "urls-only file must count as resolved");
+        assert_eq!(out.urls_inserted.len(), 1);
+        let urls = db.list_file_urls(file_id).unwrap();
+        assert_eq!(urls.len(), 1);
+    }
+
+    /// unapply_session reverses only the session-inserted URL rows; pre-existing
+    /// URLs are left in place. Session-created notes are deleted; prior notes are restored.
+    #[test]
+    fn unapply_session_reverses_only_session_inserted_rows() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+        let (blake, _) = naiad_core::hash_reader_dual(&b"m2-unapply-extras"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("m2ua.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        // Pre-existing URL that the session must NOT remove.
+        let pre_uid = db.intern_url("https://pre.example/1").unwrap();
+        db.add_file_url_with_origin(file_id, pre_uid, None).unwrap();
+
+        let f = SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec![],
+            urls: vec![("https://e621.net/posts/1".to_string(), None)],
+            notes: vec![naiad_plugin_host::adapter::NoteRecord {
+                key: "ocr".to_string(),
+                body: "hi".to_string(),
+            }],
+        };
+        let out =
+            apply_session(&db, &RegistryHandle::default(), &cfg, "hydrus", &[f], None).unwrap();
+
+        // Verify both URLs present after apply.
+        let urls_after_apply = db.list_file_urls(file_id).unwrap();
+        assert_eq!(urls_after_apply.len(), 2);
+
+        unapply_session(
+            &db,
+            &RegistryHandle::default(),
+            "hydrus",
+            &[],
+            &out.urls_inserted,
+            &out.notes_touched,
+            None,
+        )
+        .unwrap();
+
+        // Pre-existing URL must still be there.
+        let urls: Vec<_> = db
+            .list_file_urls(file_id)
+            .unwrap()
+            .into_iter()
+            .map(|(u, _)| u)
+            .collect();
+        assert!(
+            urls.contains(&"https://pre.example/1".to_string()),
+            "pre-existing URL must be kept"
+        );
+        assert!(
+            !urls.iter().any(|u| u.contains("e621")),
+            "session-inserted URL must be removed"
+        );
+
+        // Session-created note must be deleted.
+        assert!(
+            db.file_note_raw(file_id, "ocr").unwrap().is_none(),
+            "session-created note must be deleted on undo"
+        );
+    }
+
+    /// unapply_session restores overwritten notes to their prior body+origin.
+    #[test]
+    fn unapply_session_restores_overwritten_note() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+        let (blake, _) = naiad_core::hash_reader_dual(&b"m2-note-restore"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("m2nr.jpg"), 3, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        // Pre-existing note with a known body.
+        let oid = db.intern_origin("hydrus").unwrap();
+        db.upsert_file_note(file_id, "ocr", "original body", Some(oid))
+            .unwrap();
+
+        // Apply overwrites it.
+        let f = SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec![],
+            urls: vec![],
+            notes: vec![naiad_plugin_host::adapter::NoteRecord {
+                key: "ocr".to_string(),
+                body: "new body".to_string(),
+            }],
+        };
+        let out =
+            apply_session(&db, &RegistryHandle::default(), &cfg, "hydrus", &[f], None).unwrap();
+
+        // Ledger must record the prior body.
+        assert_eq!(out.notes_touched.len(), 1);
+        assert_eq!(
+            out.notes_touched[0].2.as_deref(),
+            Some("original body"),
+            "prior_body must be recorded"
+        );
+
+        // After apply the note body changed.
+        let after_apply = db.file_note_raw(file_id, "ocr").unwrap().unwrap();
+        assert_eq!(after_apply.0, "new body");
+
+        // Unapply restores the original body.
+        unapply_session(
+            &db,
+            &RegistryHandle::default(),
+            "hydrus",
+            &[],
+            &[],
+            &out.notes_touched,
+            None,
+        )
+        .unwrap();
+        let restored = db.file_note_raw(file_id, "ocr").unwrap().unwrap();
+        assert_eq!(
+            restored.0, "original body",
+            "prior note body must be restored"
+        );
+    }
+
+    // ── M2 (#268): LIFO note-undo ordering ──────────────────────────────────
+
+    /// When the same (file, key) is written twice in one apply call, the
+    /// `notes_touched` ledger holds the first prior as entry[0] and the
+    /// second prior as entry[1].  Unapply must replay in LIFO order so
+    /// entry[1] (intermediate prior "first") is restored first, then
+    /// entry[0] (original prior "original") is restored last, leaving the
+    /// note at its pre-apply value.
+    ///
+    /// Without the fix (forward replay), unapply would stop at "first", not
+    /// "original".
+    #[test]
+    fn unapply_session_lifo_restores_original_on_duplicate_key() {
+        let db = Db::open_in_memory().unwrap();
+        let cfg = HydrusConfig::default();
+        let (blake, _) = naiad_core::hash_reader_dual(&b"lifo-note-undo"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("lifo.jpg"), 5, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+
+        // Pre-existing note with a known body.
+        let oid = db.intern_origin("hydrus").unwrap();
+        db.upsert_file_note(file_id, "ocr", "original", Some(oid))
+            .unwrap();
+
+        // Apply with two NoteRecords for the same key.
+        let f = SessionApplyFile {
+            hash: blake.to_hex(),
+            tags: vec![],
+            urls: vec![],
+            notes: vec![
+                naiad_plugin_host::adapter::NoteRecord {
+                    key: "ocr".to_string(),
+                    body: "first".to_string(),
+                },
+                naiad_plugin_host::adapter::NoteRecord {
+                    key: "ocr".to_string(),
+                    body: "second".to_string(),
+                },
+            ],
+        };
+        let out =
+            apply_session(&db, &RegistryHandle::default(), &cfg, "hydrus", &[f], None).unwrap();
+
+        // Ledger must have two entries: prior[0]="original", prior[1]="first".
+        assert_eq!(
+            out.notes_touched.len(),
+            2,
+            "both note writes must be ledgered"
+        );
+        assert_eq!(out.notes_touched[0].2.as_deref(), Some("original"));
+        assert_eq!(out.notes_touched[1].2.as_deref(), Some("first"));
+
+        // After apply the note has the second body.
+        let after = db.file_note_raw(file_id, "ocr").unwrap().unwrap();
+        assert_eq!(after.0, "second");
+
+        // Unapply must LIFO-replay, ultimately restoring "original".
+        unapply_session(
+            &db,
+            &RegistryHandle::default(),
+            "hydrus",
+            &[],
+            &[],
+            &out.notes_touched,
+            None,
+        )
+        .unwrap();
+
+        let restored = db.file_note_raw(file_id, "ocr").unwrap().unwrap();
+        assert_eq!(
+            restored.0, "original",
+            "LIFO replay must restore the pre-apply body, not the intermediate"
+        );
+    }
+
+    // ── M2 (#268): lookup_any apply burst rollback (python3-gated) ───────────
+
+    /// If a write fails mid-burst the enclosing `with_tx` must roll back
+    /// everything — including tag mappings and file_urls written earlier in
+    /// the same transaction.  We sabotage `file_notes` (last step in the
+    /// burst) and assert that after the error the DB has zero mappings and
+    /// zero url rows for the file.
+    #[test]
+    fn lookup_any_apply_burst_rolls_back_on_error() {
+        if !python3_available() {
+            return;
+        }
+        let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/plugin-host/testdata/fixture");
+
+        let db_inner = naiad_db::Db::open_in_memory().unwrap();
+        let known_sha = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+        let seed = known_sha.as_bytes();
+        let (blake, _) = naiad_core::hash_reader_dual(seed).unwrap();
+        let rec = naiad_core::FileRecord::new(
+            blake,
+            std::path::PathBuf::from("rollback_test.jpg"),
+            42,
+            None,
+        );
+        db_inner.insert_file(&rec, 1).unwrap();
+        let file_id = db_inner.file_id_by_hash(&blake).unwrap().unwrap();
+        db_inner.set_sha256(file_id, known_sha).unwrap();
+
+        let db = Mutex::new(db_inner);
+        let registry = fixture_registry(&fixture_dir);
+        let cfg = HydrusConfig::default();
+
+        // Sabotage: drop the file_notes table so apply_plugin_notes fails
+        // deterministically inside the apply burst.
+        db.lock_recover()
+            .execute_batch_for_test("DROP TABLE IF EXISTS file_notes")
+            .unwrap();
+
+        // lookup_any with apply=true must error (notes write will fail).
+        let result = lookup_any(
+            &db,
+            &registry,
+            &cfg,
+            "fixture",
+            &blake.to_hex(),
+            true,
+            &std::collections::HashMap::new(),
+        );
+
+        assert!(
+            result.is_err(),
+            "lookup_any must propagate the mid-burst DB error"
+        );
+
+        // Rollback proof: no tag mappings and no file_urls must have been
+        // committed (the with_tx wrapping the burst rolled everything back).
+        let guard = db.lock_recover();
+        let tags = guard.tags_of(file_id).unwrap();
+        assert!(
+            tags.is_empty(),
+            "tag mappings must be absent after rollback, got: {:?}",
+            tags
+        );
+        let urls = guard.list_file_urls(file_id).unwrap();
+        assert!(
+            urls.is_empty(),
+            "file_urls must be absent after rollback, got: {:?}",
+            urls
+        );
+    }
+
     // ── M4: durable apply / unapply unit tests ────────────────────────────────
 
     /// apply_session with Some(session_id) flips applied=1 on newly inserted
@@ -3778,7 +5294,12 @@ source    = false
         db.mark_stream_pair(sid, &hex, "hydrus", "done", None)
             .unwrap();
 
-        let files = vec![(hex.clone(), vec!["maid".to_string()])];
+        let files = vec![SessionApplyFile {
+            hash: hex.clone(),
+            tags: vec!["maid".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         let out = apply_session(
             &db,
             &RegistryHandle::default(),
@@ -3817,7 +5338,12 @@ source    = false
         db.mark_stream_pair(sid, &hex, "hydrus", "done", None)
             .unwrap();
 
-        let files = vec![(hex.clone(), vec!["cat".to_string()])];
+        let files = vec![SessionApplyFile {
+            hash: hex.clone(),
+            tags: vec!["cat".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         apply_session(
             &db,
             &RegistryHandle::default(),
@@ -3859,7 +5385,12 @@ source    = false
         db.upsert_proposal(sid, &hex, "repo", "creator:nilmi")
             .unwrap();
 
-        let files = vec![(hex.clone(), vec!["maid".to_string()])];
+        let files = vec![SessionApplyFile {
+            hash: hex.clone(),
+            tags: vec!["maid".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         apply_session(
             &db,
             &RegistryHandle::default(),
@@ -3899,7 +5430,12 @@ source    = false
             .unwrap();
 
         // Apply (durable path) — marks session 'applied'.
-        let files = vec![(hex.clone(), vec!["maid".to_string()])];
+        let files = vec![SessionApplyFile {
+            hash: hex.clone(),
+            tags: vec!["maid".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         apply_session(
             &db,
             &RegistryHandle::default(),
@@ -3930,6 +5466,8 @@ source    = false
             &RegistryHandle::default(),
             "hydrus",
             &files_to_unapply,
+            &[],
+            &[],
             Some(sid),
         )
         .unwrap();
@@ -3971,7 +5509,12 @@ source    = false
             .unwrap();
 
         // Include an unparseable tag (empty string causes EmptyTag error) — must cause a rollback.
-        let files = vec![(hex_a.clone(), vec!["maid".to_string(), "".to_string()])];
+        let files = vec![SessionApplyFile {
+            hash: hex_a.clone(),
+            tags: vec!["maid".to_string(), "".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         let err = apply_session(
             &db,
             &RegistryHandle::default(),
@@ -4033,7 +5576,12 @@ source    = false
             .unwrap();
 
         // Apply accepted proposals for the streamed file.
-        let files = vec![(hex_a.clone(), vec!["maid".to_string()])];
+        let files = vec![SessionApplyFile {
+            hash: hex_a.clone(),
+            tags: vec!["maid".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         apply_session(
             &db,
             &RegistryHandle::default(),
@@ -4084,7 +5632,12 @@ source    = false
             .unwrap();
         // "repo" plugin: zero stream-state rows.
 
-        let files = vec![(hex.clone(), vec!["maid".to_string()])];
+        let files = vec![SessionApplyFile {
+            hash: hex.clone(),
+            tags: vec!["maid".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         apply_session(
             &db,
             &RegistryHandle::default(),
@@ -4131,7 +5684,12 @@ source    = false
             .unwrap();
 
         // Apply.
-        let files = vec![(hex.clone(), vec!["maid".to_string()])];
+        let files = vec![SessionApplyFile {
+            hash: hex.clone(),
+            tags: vec!["maid".to_string()],
+            urls: vec![],
+            notes: vec![],
+        }];
         apply_session(
             &db,
             &RegistryHandle::default(),
@@ -4154,6 +5712,8 @@ source    = false
             &RegistryHandle::default(),
             "hydrus",
             &to_unapply,
+            &[],
+            &[],
             Some(sid),
         )
         .unwrap();

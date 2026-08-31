@@ -1,0 +1,78 @@
+# e621.net MD5 hash-lookup tagger.
+# Ships as reference source in the repo; copy to <db_dir>/plugins/e621/ to use.
+
+# ── Identity ──────────────────────────────────────────────────────────────
+[plugin]
+id          = "e621"
+name        = "e621.net tagger"
+version     = "1.1.0"
+description = "Look up categorised tags by MD5 hash on e621.net via its posts.json API."
+protocol    = 1
+origin      = "e621"
+
+# Declare that this plugin needs the daemon to supply the file's MD5 hash.
+# e621 indexes posts by MD5; the daemon computes it (by streaming the file)
+# before each tags_for call.
+needs = ["md5"]
+
+# ── Entry ─────────────────────────────────────────────────────────────────
+[entry]
+runtime = "python"
+script  = "entry.py"
+env  = { PYTHONUNBUFFERED = "1" }
+
+# ── Capabilities ─────────────────────────────────────────────────────────
+[capabilities]
+tagger    = true
+processor = false
+source    = false
+
+# ── Settings schema ───────────────────────────────────────────────────────
+
+[[settings]]
+key         = "username"
+type        = "string"
+required    = true
+description = "Your e621.net username. Required: e621 mandates a descriptive User-Agent that identifies you, and it doubles as the API login."
+
+[[settings]]
+key         = "api_key"
+type        = "string"
+required    = true
+description = "e621.net API key. Find it at e621.net → Account → Manage API Access. Sent as the login credential. Stored in plaintext like any other setting; kept out of error envelopes and the User-Agent, but no longer masked in the spawn debug log."
+
+[[settings]]
+key         = "rate_limit_per_min"
+type        = "int"
+default     = 60
+min         = 1
+max         = 120
+runtime     = true
+description = "Maximum HTTP requests per minute. e621 hard-caps at 2 req/s (120/min) and asks for ~1 req/s sustained; default 60 stays polite."
+
+[[settings]]
+key         = "timeout_s"
+type        = "int"
+default     = 30
+min         = 1
+max         = 300
+description = "HTTP request timeout in seconds."
+
+# ── Dev/test overrides ────────────────────────────────────────────────────
+# base_url overrides the API endpoint (used in hermetic tests).
+# Leave unset in production; set to e.g. "http://127.0.0.1:PORT" in tests.
+[[settings]]
+key         = "base_url"
+type        = "string"
+required    = false
+description = "Override the e621.net base URL (dev/test only). Leave empty in production."
+
+# retry_sleep_s controls the back-off sleep on HTTP 503/429 (dev/test only).
+# Default 5; set to 0 in hermetic tests to avoid wall-clock delays.
+[[settings]]
+key         = "retry_sleep_s"
+type        = "int"
+default     = 5
+min         = 0
+max         = 60
+description = "Seconds to sleep before retrying on HTTP 503/429 (dev/test only; default 5)."

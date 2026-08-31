@@ -61,6 +61,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: [windows, linux-server]
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download Windows artifact
         uses: actions/download-artifact@v4
         with:
@@ -86,16 +88,4 @@ jobs:
             dist/*.zip
             dist/*.tar.gz
             dist/SHA256SUMS.txt
-          body: |
-            **Windows portable desktop app:** download the `.zip`, unzip it anywhere, and
-            double-click `naiad-desktop.exe` to launch. WebView2 is required (standard on
-            Windows 10 and 11 — no separate installation needed).
-
-            **Linux server tarball:** download the `.tar.gz`, extract it, and run
-            `naiad-repo` from the resulting folder. See the bundled `README.md` and
-            `repo.toml` for configuration.
-
-            Verify your download against `SHA256SUMS.txt`:
-            ```
-            sha256sum --check SHA256SUMS.txt
-            ```
+          body_path: RELEASE_NOTES.md

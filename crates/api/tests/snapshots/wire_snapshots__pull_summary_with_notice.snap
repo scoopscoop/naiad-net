@@ -1,6 +1,6 @@
 ---
 source: crates/api/tests/wire_snapshots.rs
-expression: "PullSummary\n{\n    results:\n    vec![PullRepoOutcome\n    {\n        repo: \"ptr\".into(), matched_files: 3, mappings: 7, missing_sha256: 0,\n        error: None,\n        notice: Some(\"repo ptr: privacy ceiling below floor; querying at 16 bits\".into()),\n    }], matched_files: 3, mappings: 7,\n}"
+expression: "PullSummary\n{\n    results:\n    vec![PullRepoOutcome\n    {\n        repo: \"ptr\".into(), matched_files: 3, mappings: 7, missing_sha256: 0,\n        error: None, notice:\n        Some(\"repo ptr: privacy ceiling below floor; querying at 16 bits\".into()),\n        applied_files: 0, applied_mappings: 0, windows_done: 0, windows_total:\n        0, resume: None,\n    }], matched_files: 3, mappings: 7,\n}"
 ---
 {
   "results": [
@@ -9,7 +9,11 @@ expression: "PullSummary\n{\n    results:\n    vec![PullRepoOutcome\n    {\n    
       "matched_files": 3,
       "mappings": 7,
       "missing_sha256": 0,
-      "notice": "repo ptr: privacy ceiling below floor; querying at 16 bits"
+      "notice": "repo ptr: privacy ceiling below floor; querying at 16 bits",
+      "applied_files": 0,
+      "applied_mappings": 0,
+      "windows_done": 0,
+      "windows_total": 0
     }
   ],
   "matched_files": 3,

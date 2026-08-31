@@ -9,7 +9,7 @@ const file: FileDto = {
   hash: 'abc123abc123', name: 'pic.png', size: 1, path: 'C:/pic.png',
   imported_at: 0, created_at: null, modified_at: null, mime: null,
 };
-const base = (over: Partial<Row>): Row => ({ hash: file.hash, status: 'done', proposals: [], knownAllCount: 0, ...over });
+const base = (over: Partial<Row>): Row => ({ hash: file.hash, status: 'done', proposals: [], knownAllCount: 0, urls: [], notes: [], capturedFrom: null, ...over });
 
 describe('TagSessionRow', () => {
   it('idle row renders quietly (no spinner, no muted note)', () => {
@@ -78,6 +78,69 @@ describe('TagSessionRow', () => {
     const chips = container.querySelectorAll('.chip');
     expect(chips.length).toBe(2);
     expect(chips[1].classList.contains('vetoed')).toBe(true);
+  });
+
+  describe('extras badge (M4)', () => {
+    it('renders "+2 URLS · 1 NOTE" for two urls and one note', () => {
+      const row = base({
+        status: 'done',
+        urls: [{ url: 'https://e/1' }, { url: 'https://e/2' }],
+        notes: [{ key: 'ocr', body: 'x' }],
+        capturedFrom: 'e621',
+      });
+      const { getByText } = render(TagSessionRow, { props: { row, file, ontogglechip: () => {}, onopen: () => {} } });
+      expect(getByText('+2 URLS · 1 NOTE')).toBeTruthy();
+    });
+
+    it('renders "+1 URL" when only one url and no notes', () => {
+      const row = base({
+        status: 'done',
+        urls: [{ url: 'https://e/1' }],
+        notes: [],
+        capturedFrom: 'e621',
+      });
+      const { getByText } = render(TagSessionRow, { props: { row, file, ontogglechip: () => {}, onopen: () => {} } });
+      expect(getByText('+1 URL')).toBeTruthy();
+    });
+
+    it('renders "1 NOTE" when only one note and no urls', () => {
+      const row = base({
+        status: 'done',
+        urls: [],
+        notes: [{ key: 'desc', body: 'hello' }],
+        capturedFrom: 'e621',
+      });
+      const { getByText } = render(TagSessionRow, { props: { row, file, ontogglechip: () => {}, onopen: () => {} } });
+      expect(getByText('1 NOTE')).toBeTruthy();
+    });
+
+    it('renders "+3 URLS · 2 NOTES" with correct pluralization', () => {
+      const row = base({
+        status: 'done',
+        urls: [{ url: 'https://e/1' }, { url: 'https://e/2' }, { url: 'https://e/3' }],
+        notes: [{ key: 'a', body: 'x' }, { key: 'b', body: 'y' }],
+        capturedFrom: 'e621',
+      });
+      const { getByText } = render(TagSessionRow, { props: { row, file, ontogglechip: () => {}, onopen: () => {} } });
+      expect(getByText('+3 URLS · 2 NOTES')).toBeTruthy();
+    });
+
+    it('renders no .extras element when both urls and notes are empty (back-compat)', () => {
+      const row = base({ status: 'done', urls: [], notes: [], capturedFrom: null });
+      const { container } = render(TagSessionRow, { props: { row, file, ontogglechip: () => {}, onopen: () => {} } });
+      expect(container.querySelector('.extras')).toBeNull();
+    });
+
+    it('does not render .extras badge when status is not "done"', () => {
+      const row = base({
+        status: 'no-results',
+        urls: [{ url: 'https://e/1' }],
+        notes: [],
+        capturedFrom: 'e621',
+      });
+      const { container } = render(TagSessionRow, { props: { row, file, ontogglechip: () => {}, onopen: () => {} } });
+      expect(container.querySelector('.extras')).toBeNull();
+    });
   });
 
   describe('roving DOM focus (review B6)', () => {

@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# Exposes raw-SQL escape hatches (execute_batch_for_test) used by integration
+# tests in other crates that need to sabotage the schema.
+test-support = []
+
 [lib]
 bench = false
 

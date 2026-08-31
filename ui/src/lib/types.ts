@@ -61,6 +61,23 @@ export interface TagDetail {
   origin?: string;
 }
 
+// ── Tagger-session URL/note capture DTOs (spec 2026-08-30-tagger-session-urls-notes, M4) ──
+
+/** Mirror of `naiad_api::UrlCapture` — one URL captured during a tagger preview. */
+export interface UrlCapture { url: string; origin?: string | null }
+
+/** Mirror of `naiad_api::NoteCapture` — one note captured during a tagger preview. */
+export interface NoteCapture { key: string; body: string }
+
+/** Mirror of `naiad_api::UrlUndoFile` — per-file URL undo ledger entry. */
+export interface UrlUndoFile { hash: string; urls: string[] }
+
+/** Mirror of `naiad_api::NoteUndo` — one note's prior state for undo. */
+export interface NoteUndo { key: string; prior_body?: string | null; prior_origin?: string | null }
+
+/** Mirror of `naiad_api::NoteUndoFile` — per-file note undo ledger entry. */
+export interface NoteUndoFile { hash: string; notes: NoteUndo[] }
+
 /** Mirror of `naiad_api::TagSessionResult` — one method's proposed tags for one
  *  file. `tags` empty = no-results. */
 export interface TagSessionResult {
@@ -68,6 +85,10 @@ export interface TagSessionResult {
   tags: string[];
   index: number;
   total: number;
+  /** Preview-captured source URLs (external taggers only; absent/empty for hydrus/repo). */
+  urls?: UrlCapture[];
+  /** Preview-captured file notes (external taggers only; absent/empty for hydrus/repo). */
+  notes?: NoteCapture[];
 }
 
 /** Mirror of `naiad_api::TagSessionFileError` — the method errored for one file
@@ -91,6 +112,10 @@ export interface TagSessionRunSummary {
 export interface TagSessionApplyFile {
   hash: string;
   tags: string[];
+  /** Preview-captured URLs to apply alongside the tags (optional; absent = none). */
+  urls?: UrlCapture[];
+  /** Preview-captured notes to apply alongside the tags (optional; absent = none). */
+  notes?: NoteCapture[];
 }
 
 /** Mirror of `naiad_api::TagSessionApplySummary`. */
@@ -101,6 +126,10 @@ export interface TagSessionApplySummary {
   service_id: number;
   origin: string | null;
   inserted?: TagSessionApplyFile[];
+  /** Per-file URL undo ledger: normalized URLs genuinely inserted by this apply. */
+  urls_inserted?: UrlUndoFile[];
+  /** Per-file note undo ledger: notes touched (created or overwritten) by this apply. */
+  notes_touched?: NoteUndoFile[];
 }
 
 /** Mirror of `naiad_api::TagSessionUnapplySummary`. */
@@ -371,6 +400,41 @@ export interface PullProgress {
   mappings: number;
 }
 
+/** Mirror of `naiad_api::PullKeyFingerprint` — identifies the key list a resume
+ *  token was cut against. Validated server-side on retry; stale tokens fall back
+ *  to a full pull. `digest` is an opaque u64 echoed verbatim (#270). */
+export interface PullKeyFingerprint {
+  count: number;
+  /** Opaque u64 digest from the daemon. Stored as a JSON number and echoed
+   *  back verbatim on retry; the UI never inspects it. */
+  digest: number;
+}
+
+/** Mirror of `naiad_api::PullResumeLeg` — per-domain bucket cursor in a resume
+ *  token (#270/#274). All legs that participated in the pull are recorded,
+ *  including fully-done ones (`buckets_done === total`). */
+export interface PullResumeLeg {
+  domain: string;
+  /** Buckets applied so far. Equal to `total` when this leg is fully done. */
+  buckets_done: number;
+  total: number;
+  /** Per-leg fingerprint of this domain's sorted key list. Validated
+   *  server-side on retry; a mismatch resets this leg to 0. Opaque to the UI:
+   *  round-tripped verbatim. */
+  fingerprint: PullKeyFingerprint;
+}
+
+/** Mirror of `naiad_api::PullResumeToken` — client-held checkpoint for a failed
+ *  per-file pull (#270/#274). Posted back in `FilePullReq.resume` on retry so
+ *  the daemon can pick up from the completed buckets. Opaque to the UI:
+ *  round-tripped verbatim from the failure summary into the retry request. */
+export interface PullResumeToken {
+  repo: string;
+  prefix_bits: number;
+  /** All legs that participated, including done ones. */
+  legs: PullResumeLeg[];
+}
+
 /** Mirror of `naiad_api::PullRepoOutcome` — one repo's row in the summary. */
 export interface PullRepoOutcome {
   repo: string;
@@ -388,6 +452,16 @@ export interface PullRepoOutcome {
    *  drains the pending clamp notice into it — mirroring the non-streamed
    *  `FilePullRepoResult` path. Optional because older daemons omit the field. */
   notice?: string;
+  /** Partial-apply fields (#270/#274): populated only on a resumable failure.
+   *  Absent on old daemons (treat as 0/undefined). `#[serde(default)]` on
+   *  the wire so old-UI + new-daemon is safe too. */
+  applied_files?: number;
+  applied_mappings?: number;
+  windows_done?: number;
+  windows_total?: number;
+  /** Resume token for this repo, present only when the failure is resumable
+   *  and the outcome carries partial-apply data. Absent on old daemons. */
+  resume?: PullResumeToken;
 }
 
 /** Mirror of `naiad_api::PullSummary` — terminal event of a streamed pull.
@@ -506,5 +580,22 @@ export interface TagSessionVeto {
   plugin_id: string;
   tag: string;
   vetoed: boolean;
+}
+
+// ── Known URLs and File Notes DTOs (spec 2026-08-28-known-urls-and-file-notes, M6) ──
+
+/** Mirror of `naiad_api::FileUrlDto` — one URL entry for a file. */
+export interface FileUrlItem {
+  url: string;
+  /** Origin (plugin name) that first added this URL; absent for unknown. */
+  origin?: string;
+}
+
+/** Mirror of `naiad_api::FileNoteDto` — one note entry for a file. */
+export interface FileNoteItem {
+  key: string;
+  body: string;
+  /** Origin (plugin name) that produced this note; absent for manually-added notes. */
+  origin?: string;
 }
 

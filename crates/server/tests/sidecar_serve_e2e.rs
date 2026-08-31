@@ -307,10 +307,9 @@ async fn extra_sidecar_only_hash_resolves_with_fuzzysearch_origin() {
     let extra_path = dir.path().join("fuzzysearch.db");
     {
         let sc = Sidecar::open_or_create_attribution(&extra_path, "fuzzysearch").unwrap();
-        let mut cache = std::collections::HashMap::new();
         let hash: [u8; 32] = <[u8; 32]>::try_from(hex::decode(&dump_sha).unwrap()).unwrap();
-        let id = sc.intern_tag(&mut cache, "furaffinity id:999").unwrap();
-        sc.merge_tag_ids(&hash, &[id]).unwrap();
+        sc.merge_tag_texts(&hash, &["furaffinity id:999".to_string()])
+            .unwrap();
         sc.recompute_bridge_counts().unwrap();
     }
 

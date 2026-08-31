@@ -250,13 +250,40 @@ fn apply_index_batched(
     // Content: gather per-hash mutations in wire order (F1-gap), then apply once
     // per hash (each apply_mutations does one RMW over the pre-index set + this
     // index's ordered mutations). Resolution reads see the defs committed above.
+    //
+    // #272: tag ids are validated against defs_tags before an ADD is applied —
+    // F11 silently drops unparseable tag defs (empty subtag), so a mapping that
+    // references one would otherwise pack a dangling id into bucket_map (the
+    // seed filters these via its F10 sentinel; the follow-loop must match).
+    // DELETEs pass through unvalidated: deleting an unknown id is a no-op on a
+    // healthy bucket and scrubs an already-dangling id from a damaged one.
+    let mut need_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for u in &decoded {
+        if let Update::Content(c) = u {
+            for row in &c.mappings {
+                if row.action != Action::Delete {
+                    need_ids.insert(row.tag_id);
+                }
+            }
+        }
+    }
+    let known_tags = sidecar.defs_tags_for(&need_ids.into_iter().collect::<Vec<_>>())?;
     let mut order: Vec<[u8; 32]> = Vec::new();
     let mut muts: HashMap<[u8; 32], Vec<(u64, bool)>> = HashMap::new();
     let mut count = 0u64;
+    let mut dropped_mappings: u64 = 0;
+    let mut dropped_sample: Vec<u64> = Vec::new();
     for u in &decoded {
         if let Update::Content(c) = u {
             for row in &c.mappings {
                 let is_delete = row.action == Action::Delete;
+                if !is_delete && !known_tags.contains_key(&row.tag_id) {
+                    dropped_mappings += row.hash_ids.len() as u64;
+                    if dropped_sample.len() < 10 && !dropped_sample.contains(&row.tag_id) {
+                        dropped_sample.push(row.tag_id);
+                    }
+                    continue;
+                }
                 for hid in &row.hash_ids {
                     let sha = sidecar.sha256_for(*hid)?.ok_or_else(|| {
                         anyhow!("content references service_hash_id {hid} absent from defs_hashes")
@@ -271,6 +298,16 @@ fn apply_index_batched(
                 }
             }
         }
+    }
+    if dropped_mappings > 0 {
+        tracing::warn!(
+            target: "bridge",
+            index = entry.update_index,
+            dropped_mappings,
+            sample_tag_ids = ?dropped_sample,
+            "sidecar sync: dropped mapping ADDs whose tag id has no defs_tags row \
+             (unparseable tag def, F11 drop) — would otherwise dangle in bucket_map (#272)"
+        );
     }
 
     // Apply the RMWs in bounded sub-batches; the LAST batch is left to the
@@ -415,6 +452,7 @@ fn apply_index_batched(
             mappings = count,
             batches,
             dropped_tags,
+            dropped_mappings,
             siblings = siblings_built,
             parents = parents_built,
             dropped_relations,
@@ -430,6 +468,7 @@ fn apply_index_batched(
             mappings = count,
             batches,
             dropped_tags,
+            dropped_mappings,
             siblings = siblings_built,
             parents = parents_built,
             dropped_relations,
@@ -537,7 +576,13 @@ mod tests {
     fn content_with_unresolved_hash_id_errors() {
         let dir = tempfile::tempdir().unwrap();
         let sidecar = Sidecar::create(dir.path().join("s.db")).unwrap();
-        // Content-only index referencing hash id 999 with no defs → hard error.
+        // Tag 800 is defined (so the row passes #272 tag validation) but hash
+        // id 999 has no defs_hashes row → hard error naming the id.
+        let def = crate::bridge::ptr_client::zlib_json(&serde_json::json!([
+            36,
+            1,
+            [[0, []], [1, [[800, "character:samus"]]]]
+        ]));
         let content = crate::bridge::ptr_client::zlib_json(&serde_json::json!([
             34,
             1,
@@ -545,6 +590,7 @@ mod tests {
         ]));
         let ch = "33".repeat(32);
         let mut files = HashMap::new();
+        files.insert("44".repeat(32), def);
         files.insert(ch, content);
         let mut src = one_index(files);
         let err = sync_once(&sidecar, &mut src, None).unwrap_err();
@@ -645,6 +691,48 @@ mod tests {
         assert!(
             !tags.contains_key(&802),
             "unparseable tag (empty subtag) must be dropped"
+        );
+    }
+
+    /// #272 root-cause reproduction: a content mapping that references a tag id
+    /// whose definition was DROPPED by F11 normalization (empty subtag) must
+    /// not leave a dangling id in `bucket_map` — the seed filters these (F10
+    /// sentinel), and the follow-loop must match it.
+    #[test]
+    fn unparseable_tag_def_does_not_leave_dangling_bucket_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = Sidecar::create(dir.path().join("s.db")).unwrap();
+        let sha_hex = "ab".repeat(32);
+        // Defs: hash 500, tag 800 parseable, tag 801 unparseable ("creator:" —
+        // empty subtag, the only Tag::parse failure mode).
+        let def = crate::bridge::ptr_client::zlib_json(&serde_json::json!([
+            36,
+            1,
+            [
+                [0, [[500, sha_hex]]],
+                [1, [[800, "character:samus"], [801, "creator:"]]]
+            ]
+        ]));
+        // Content ADDs BOTH tag ids to hash 500.
+        let content = crate::bridge::ptr_client::zlib_json(&serde_json::json!([
+            34,
+            1,
+            [[0, [[0, [[800, [500]], [801, [500]]]]]]]
+        ]));
+        let mut files = HashMap::new();
+        files.insert("11".repeat(32), def);
+        files.insert("22".repeat(32), content);
+        let mut src = one_index(files);
+        sync_once(&sidecar, &mut src, None).unwrap();
+
+        let mut sha = [0u8; 32];
+        sha.copy_from_slice(&hex::decode("ab".repeat(32)).unwrap());
+        let ids = sidecar.read_tag_set(&sha).unwrap();
+        assert_eq!(
+            ids,
+            vec![800],
+            "bucket must carry only the resolvable tag id — 801 has no defs_tags \
+             row (F11 drop) and storing it is exactly the #272 dangling-id defect"
         );
     }
 
@@ -869,6 +957,43 @@ mod tests {
             0,
             "cursor must stay 0 after malformed-hex error"
         );
+    }
+
+    // --- AC: #265 attribution-sidecar guard ---
+
+    /// `guard_not_attribution` hard-errors when pointed at an attribution sidecar
+    /// (the follow-loop and CLI sync paths call this immediately after opening).
+    /// The error must name the path, the origin, and mention extra_sidecars.
+    #[test]
+    fn sync_guard_refuses_attribution_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let sc_path = dir.path().join("attr.db");
+        // Create an attribution sidecar (as ingest-fuzzysearch would).
+        Sidecar::open_or_create_attribution(&sc_path, "fuzzysearch").unwrap();
+        // Re-open it read-write (as the follow-loop and `bridge sync` would).
+        let sc = Sidecar::open(&sc_path).unwrap();
+        let err = sc.guard_not_attribution(&sc_path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("extra_sidecars"),
+            "error must mention extra_sidecars: {msg}"
+        );
+        assert!(
+            msg.contains("fuzzysearch"),
+            "error must name the origin: {msg}"
+        );
+        assert!(msg.contains("attr.db"), "error must name the path: {msg}");
+    }
+
+    /// A plain PTR sidecar (no sidecar_origin stamp) passes the guard: ensure
+    /// the happy path does not accidentally block PTR sidecars.
+    #[test]
+    fn sync_guard_allows_ptr_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let sc_path = dir.path().join("ptr.db");
+        let sc = Sidecar::create(&sc_path).unwrap();
+        sc.guard_not_attribution(&sc_path)
+            .expect("PTR sidecar must pass the attribution guard");
     }
 
     // --- AC: idle path (report struct) ---

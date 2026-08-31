@@ -233,8 +233,9 @@ See §7.
 - **Client:** **SQLite** via `rusqlite`, with carefully chosen indices for fast tag/text search.
   Search and completion are plain SQL — prefix completion (the hot path) is index-assisted, and
   substring completion stays sub-millisecond at realistic client scale, so an FTS5 index isn't worth
-  its cost. SQLite is proven at exactly this workload (it's what Hydrus uses) and keeps the client a
-  single-file, zero-admin database.
+  its cost for tags. File notes use FTS5 (external-content, porter tokenizer) because note bodies are
+  long free text where a full scan does not stay sub-millisecond. SQLite is proven at exactly this
+  workload (it's what Hydrus uses) and keeps the client a single-file, zero-admin database.
 - **Repository servers:** SQLite for small/hobby operators; the schema is kept portable so large
   operators can back the same logic with PostgreSQL.
 
@@ -504,7 +505,7 @@ tests; CI must be green before anything merges.
 **Benchmarks** (`benches/` using `criterion`)
 - Speed is the #1 requirement, so regressions are caught automatically.
 - Key benchmarks: BLAKE3 throughput on large files, tag search + completion over 1,000,000
-  mappings (plain SQL — the db does not use FTS5), repo snapshot/bucket/delta pull response time,
+  mappings (plain SQL — tag search does not use FTS5), repo snapshot/bucket/delta pull response time,
   indexer throughput (files/sec on a temp folder).
 - Regenerate with `just bench` (or `just bench-quick` for a smoke pass).
 
