@@ -19,6 +19,10 @@
     <line x1="3" y1="8" x2="13" y2="8" />
   {:else if name === 'maximize'}
     <rect x="3.5" y="3.5" width="9" height="9" rx="1.5" />
+  {:else if name === 'restore'}
+    <!-- two offset squares: the front window over the one it will restore to -->
+    <rect x="3" y="5.5" width="7.5" height="7.5" rx="1.5" />
+    <path d="M6 5.5 V4.5 a1.5 1.5 0 0 1 1.5 -1.5 H12 a1 1 0 0 1 1 1 V9.5 a1.5 1.5 0 0 1 -1.5 1.5 H10.5" />
   {:else if name === 'close'}
     <path d="M3 3 13 13 M13 3 3 13" />
   {:else if name === 'grid'}
@@ -45,5 +49,8 @@
     <!-- price-tag: rotated-square body with a small hole punch -->
     <path d="M2 8.5 L8.5 2 H13.5 V7 L7 13.5 Z" />
     <circle cx="10.5" cy="4.5" r="1.2" />
+  {:else if name === 'gif'}
+    <!-- filled play triangle: "this frame animates" (grid GIF badge, #276) -->
+    <path d="M5 3.5 L5 12.5 L12.5 8 Z" fill="currentColor" stroke="none" />
   {/if}
 </svg>

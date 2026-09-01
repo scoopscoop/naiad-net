@@ -7,7 +7,19 @@ import { DEFAULT_SORT } from '../lib/gallery-sort';
 import { createTagSession, type TagSessionDeps } from '../lib/tag-session.svelte';
 import type { TagSessionApplySummary, TagSessionUnapplySummary } from '../lib/types';
 
-const win = { minimize: vi.fn(), toggleMaximize: vi.fn(), close: vi.fn() };
+// onResized hands back a promise that resolves to an unlisten fn; the test
+// captures the callback so it can drive a fake resize.
+let resizeCb: (() => void) | undefined;
+const win = {
+  minimize: vi.fn(),
+  toggleMaximize: vi.fn(),
+  close: vi.fn(),
+  isMaximized: vi.fn(async () => false),
+  onResized: vi.fn(async (cb: () => void) => {
+    resizeCb = cb;
+    return () => {};
+  }),
+};
 vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => win }));
 
 const file = (hash: string, name: string) => ({
@@ -65,6 +77,14 @@ describe('TitleBar', () => {
     win.minimize.mockReset();
     win.toggleMaximize.mockReset();
     win.close.mockReset();
+    resizeCb = undefined;
+    win.isMaximized.mockReset();
+    win.isMaximized.mockResolvedValue(false);
+    win.onResized.mockReset();
+    win.onResized.mockImplementation(async (cb: () => void) => {
+      resizeCb = cb;
+      return () => {};
+    });
   });
 
   it('always shows the gallery tab', () => {
@@ -589,5 +609,53 @@ describe('TitleBar', () => {
     expect(win.minimize).toHaveBeenCalled();
     expect(win.toggleMaximize).toHaveBeenCalled();
     expect(win.close).toHaveBeenCalled();
+  });
+
+  // --- #278 maximize/restore glyph -----------------------------------------
+
+  /** The single maximize/restore button lives in the window controls; identify
+   *  it by whichever of the two aria-labels is currently rendered. */
+  function maxButton() {
+    return screen.queryByLabelText('maximize') ?? screen.queryByLabelText('restore');
+  }
+
+  it('shows the maximize glyph when the window is not maximized', async () => {
+    win.isMaximized.mockResolvedValue(false);
+    render(TitleBar);
+    await vi.waitFor(() => expect(screen.getByLabelText('maximize')).toBeInTheDocument());
+    expect(screen.queryByLabelText('restore')).not.toBeInTheDocument();
+    // The maximize glyph is a single square, no back-window path.
+    expect(maxButton()?.querySelectorAll('rect')).toHaveLength(1);
+    expect(maxButton()?.querySelectorAll('path')).toHaveLength(0);
+  });
+
+  it('shows the restore glyph when the window starts maximized', async () => {
+    win.isMaximized.mockResolvedValue(true);
+    render(TitleBar);
+    await vi.waitFor(() => expect(screen.getByLabelText('restore')).toBeInTheDocument());
+    expect(screen.queryByLabelText('maximize')).not.toBeInTheDocument();
+    // The restore glyph adds the offset back-window behind the front square.
+    expect(maxButton()?.querySelectorAll('rect')).toHaveLength(1);
+    expect(maxButton()?.querySelectorAll('path')).toHaveLength(1);
+    // The button still drives toggleMaximize.
+    await fireEvent.click(screen.getByLabelText('restore'));
+    expect(win.toggleMaximize).toHaveBeenCalled();
+  });
+
+  it('flips the glyph to restore when a resize maximizes the window', async () => {
+    win.isMaximized.mockResolvedValue(false);
+    render(TitleBar);
+    await vi.waitFor(() => expect(screen.getByLabelText('maximize')).toBeInTheDocument());
+
+    // A resize event from any route (button, drag-region double-click, Win+Up,
+    // snap) re-queries isMaximized — simulate the window becoming maximized.
+    win.isMaximized.mockResolvedValue(true);
+    resizeCb?.();
+    await vi.waitFor(() => expect(screen.getByLabelText('restore')).toBeInTheDocument());
+
+    // ...and back to maximize when it is restored.
+    win.isMaximized.mockResolvedValue(false);
+    resizeCb?.();
+    await vi.waitFor(() => expect(screen.getByLabelText('maximize')).toBeInTheDocument());
   });
 });

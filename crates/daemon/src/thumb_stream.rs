@@ -235,7 +235,7 @@ async fn produce(hash: Hash, jobs: Jobs, state: AppState, outbound: mpsc::Sender
     let hash_hex = hash.to_hex();
     if let Some(jpeg) = state
         .thumb_store
-        .get_async(&hash_hex, state.thumb_size)
+        .get_async(&hash_hex, state.thumb_size())
         .await
     {
         if finish_if_wanted(&jobs, hash).await {
@@ -276,7 +276,7 @@ async fn produce(hash: Hash, jobs: Jobs, state: AppState, outbound: mpsc::Sender
     }
 
     let store = state.thumb_store.clone();
-    let size = state.thumb_size;
+    let size = state.thumb_size();
     let hash_for_decode = hash_hex.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -540,7 +540,7 @@ mod tests {
         let hash = naiad_core::hash_bytes(&png);
         let hash_hex = hash.to_hex();
         let store = state.thumb_store.clone();
-        let thumb_size = state.thumb_size;
+        let thumb_size = state.thumb_size();
         let jobs: Jobs = Arc::new(Mutex::new(HashMap::from([(
             hash,
             JobState { wanted: true },

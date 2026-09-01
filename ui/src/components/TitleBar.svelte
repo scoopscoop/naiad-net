@@ -1,6 +1,6 @@
 <script lang="ts">
   import { getCurrentWindow } from '@tauri-apps/api/window';
-  import { tick } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { tabs, type GalleryTab, type Tab } from '../lib/tabs.svelte';
   import { thumbUrl } from '../lib/api';
   import { tabProgress, tabOutcome } from '../lib/tag-tab-progress';
@@ -273,6 +273,42 @@
     }
   }
 
+  // Track the native maximize state so the button can flip between the maximize
+  // and restore glyphs. isMaximized() is the single source of truth, re-queried
+  // on every resize — that catches every route (the button, double-clicking the
+  // drag region, Win+Up, edge-snapping), not just our own toggle. Guarded the
+  // same way as winCall so a plain-browser dev session degrades quietly.
+  let maximized = $state(false);
+
+  onMount(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    const sync = (win: ReturnType<typeof getCurrentWindow>) =>
+      void win
+        .isMaximized()
+        .then((v) => {
+          maximized = v;
+        })
+        .catch(() => {});
+    try {
+      const win = getCurrentWindow();
+      sync(win); // initialize: the window may start maximized from restored bounds
+      void win
+        .onResized(() => sync(win))
+        .then((off) => {
+          if (disposed) off();
+          else unlisten = off;
+        })
+        .catch(() => {});
+    } catch {
+      // not running inside a Tauri window
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  });
+
   function galleryLabel(tab: GalleryTab): string {
     return tab.query.trim() || 'all media';
   }
@@ -445,7 +481,10 @@
 
   <div class="winctl">
     <button aria-label="minimize" onclick={() => winCall('minimize')}><Icon name="minimize" size={15} /></button>
-    <button aria-label="maximize" onclick={() => winCall('toggleMaximize')}><Icon name="maximize" size={14} /></button>
+    <button
+      aria-label={maximized ? 'restore' : 'maximize'}
+      onclick={() => winCall('toggleMaximize')}
+    ><Icon name={maximized ? 'restore' : 'maximize'} size={14} /></button>
     <button class="danger" aria-label="close window" onclick={() => winCall('close')}><Icon name="close" size={15} /></button>
   </div>
 </header>

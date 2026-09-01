@@ -69,9 +69,12 @@ The chosen path and any overridden tier are printed to stderr at startup."#)]
         /// When omitted, falls through to `NAIAD_DB`, then `<exe dir>/naiad.db`.
         #[arg(long)]
         db: Option<PathBuf>,
-        /// Square thumbnail edge length in pixels (cached per size in thumbs.db).
-        #[arg(long, default_value_t = 360)]
-        thumb_size: u32,
+        /// Thumbnail generation edge length in pixels (cached per size in
+        /// thumbs.db). When omitted, the daemon uses `[display] thumb_size` from
+        /// naiad.toml (set live via Settings → Display), falling back to 360.
+        /// Passing this flag overrides both for this run.
+        #[arg(long)]
+        thumb_size: Option<u32>,
         /// Serve a built web UI from this directory (e.g. `ui/dist`) instead of
         /// the embedded gallery.
         #[arg(long)]

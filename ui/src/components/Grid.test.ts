@@ -870,6 +870,65 @@ describe('Grid thumbnail loading', () => {
   });
 });
 
+describe('Grid GIF badge (#276)', () => {
+  function filesWithMimes(mimes: (string | null)[]): FileDto[] {
+    return mimes.map((mime, i) => ({
+      hash: i.toString(16).padStart(64, '0'),
+      name: `f${i}`,
+      size: 1,
+      path: `/f${i}`,
+      imported_at: 100 + i,
+      created_at: 80 + i,
+      modified_at: 90 + i,
+      mime,
+    }));
+  }
+
+  it('badges an image/gif tile', () => {
+    const files = filesWithMimes(['image/gif']);
+    const parent = makeScrollParent(700, 400);
+    const { container } = render(Grid, { files, columns: 3, scrollParent: parent, onselect: () => {} });
+    const cell = container.querySelector('.cell') as HTMLElement;
+    expect(cell.querySelector('.badge-gif')).not.toBeNull();
+  });
+
+  it('does not badge a non-gif image tile', () => {
+    const files = filesWithMimes(['image/png']);
+    const parent = makeScrollParent(700, 400);
+    const { container } = render(Grid, { files, columns: 3, scrollParent: parent, onselect: () => {} });
+    const cell = container.querySelector('.cell') as HTMLElement;
+    expect(cell.querySelector('.badge-gif')).toBeNull();
+  });
+
+  it('does not badge a tile with a null mime', () => {
+    const files = filesWithMimes([null]);
+    const parent = makeScrollParent(700, 400);
+    const { container } = render(Grid, { files, columns: 3, scrollParent: parent, onselect: () => {} });
+    const cell = container.querySelector('.cell') as HTMLElement;
+    expect(cell.querySelector('.badge-gif')).toBeNull();
+  });
+
+  it('badges only the gif tiles among mixed mimes', () => {
+    const files = filesWithMimes(['image/gif', 'image/png', null, 'image/gif']);
+    const parent = makeScrollParent(700, 400);
+    const { container } = render(Grid, { files, columns: 3, scrollParent: parent, onselect: () => {} });
+    const cells = container.querySelectorAll('.cell');
+    expect(cells[0].querySelector('.badge-gif')).not.toBeNull();
+    expect(cells[1].querySelector('.badge-gif')).toBeNull();
+    expect(cells[2].querySelector('.badge-gif')).toBeNull();
+    expect(cells[3].querySelector('.badge-gif')).not.toBeNull();
+  });
+
+  it('marks the badge as an accessible GIF image', () => {
+    const files = filesWithMimes(['image/gif']);
+    const parent = makeScrollParent(700, 400);
+    const { container } = render(Grid, { files, columns: 3, scrollParent: parent, onselect: () => {} });
+    const badge = container.querySelector('.badge-gif') as HTMLElement;
+    expect(badge.getAttribute('role')).toBe('img');
+    expect(badge.getAttribute('aria-label')).toBe('GIF');
+  });
+});
+
 describe('scroll anchoring on reflow', () => {
   const PAD_X = 16, PAD_TOP = 14;
 

@@ -21,6 +21,10 @@ pub use stats::{StatsHandle, spawn_stats};
 // these are the minimal surface needed by `tests/stats_http.rs`.
 #[doc(hidden)]
 pub use stats::http::{StatsHttpState, app as stats_http_app};
+// `mod_gate` is a real production consumer surface too: `naiad-repo serve`
+// (main.rs, a separate binary crate) calls it directly to decide whether to
+// mount the moderation UI and to get the exact reason string when it can't.
+pub use stats::mod_http::{ModHttpState, mod_gate, mod_router};
 #[doc(hidden)]
 pub use stats::store::StatsDb;
 
@@ -123,7 +127,52 @@ pub async fn serve_with_shutdown_domains(
     shutdown: impl Future<Output = ()> + Send + 'static,
     drain_cap: Duration,
 ) -> anyhow::Result<()> {
-    let shared = Arc::new(Mutex::new(store));
+    serve_with_shutdown_domains_shared(
+        Arc::new(Mutex::new(store)),
+        read_stores,
+        listener,
+        k,
+        repo_key,
+        name,
+        domains,
+        read_only,
+        stats_layer,
+        sidecar_count_path,
+        extra_sidecar_count_paths,
+        shutdown,
+        drain_cap,
+    )
+    .await
+}
+
+/// Same as [`serve_with_shutdown_domains`], but takes the writer store
+/// already `Arc<Mutex<_>>`-wrapped instead of opening the wrap itself.
+///
+/// Exists so a caller (the `naiad-repo serve` binary) can share the same
+/// writer handle with a second subsystem — the moderation HTTP surface,
+/// which writes through the same store from the stats listener — before
+/// handing it off here. `serve_with_shutdown_domains` is now a thin wrapper
+/// that Arc-wraps its `store` and delegates to this function; every existing
+/// caller keeps working unchanged.
+///
+/// # Errors
+/// Returns an error if `axum::serve` fails during the serving phase.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_shutdown_domains_shared(
+    shared: Arc<Mutex<RepoStore>>,
+    read_stores: Vec<RepoStore>,
+    listener: tokio::net::TcpListener,
+    k: u64,
+    repo_key: Option<String>,
+    name: Option<String>,
+    domains: DomainConfig,
+    read_only: bool,
+    stats_layer: Option<StatsLayer>,
+    sidecar_count_path: Option<Arc<std::path::PathBuf>>,
+    extra_sidecar_count_paths: Vec<Arc<std::path::PathBuf>>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    drain_cap: Duration,
+) -> anyhow::Result<()> {
     // Keep a second Arc so we can checkpoint after the axum router drops its clone.
     let shared_for_checkpoint = Arc::clone(&shared);
     // Build the read pool (#202): wrap each read store in Arc<Mutex<>>, then

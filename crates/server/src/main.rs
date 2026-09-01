@@ -10,7 +10,8 @@ use clap::{Parser, Subcommand};
 use naiad_core::{Hash, Tag};
 use naiad_netproto::{Account, HashDomain, Op};
 use naiad_server::{
-    DEFAULT_DRAIN_CAP, DomainConfig, RepoStore, os_shutdown_signal, serve_with_shutdown_domains,
+    DEFAULT_DRAIN_CAP, DomainConfig, ModHttpState, RepoStore, os_shutdown_signal,
+    serve_with_shutdown_domains_shared,
 };
 use serde::Deserialize;
 
@@ -646,6 +647,10 @@ fn main() -> anyhow::Result<()> {
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("store-open task panicked: {e:#}"))??;
+                // Arc-wrap immediately: the moderation HTTP surface (mounted on the
+                // stats listener, wired below) writes through this same store, so
+                // it needs to share the Arc rather than get its own RepoStore.
+                let shared = Arc::new(Mutex::new(store));
 
                 // 3. Open N read-only connections for the round-robin pool (#202).
                 //    Non-fatal: a failed open shrinks the pool; an empty pool
@@ -701,6 +706,58 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
 
+                // 3a. Gate the moderation UI via the crate's canonical `mod_gate`
+                //    (spec: stats enabled + mod_enabled + writable + stats listener
+                //    on loopback + allow_non_loopback unset). `Err` names exactly
+                //    which condition failed; when stats itself is disabled,
+                //    `spawn_stats` already logs its own "stats disabled" warn, so
+                //    skip a second "mod" warn there to avoid double-logging. The
+                //    extra reader open is tolerant (#202-style): a failure here
+                //    just means no mod mount, serving unaffected. The "mounted"
+                //    info log lives in `spawn_stats` itself (stats/mod.rs), not
+                //    here — only the merge site knows the mount actually happened
+                //    (StatsDb::open / StatsHttpState::open / listener bind can all
+                //    still fail after this point and silently drop `mod_state`).
+                let mod_state = if !stats_cfg.enabled {
+                    None
+                } else {
+                    match naiad_server::mod_gate(&stats_cfg, is_read_only) {
+                        Ok(()) => {
+                            let db4 = db_serve.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                RepoStore::open_readonly(&db4)
+                            })
+                            .await
+                            {
+                                Ok(Ok(reader)) => Some(ModHttpState::new(
+                                    Arc::new(Mutex::new(reader)),
+                                    Arc::clone(&shared),
+                                )),
+                                Ok(Err(e)) => {
+                                    tracing::warn!(
+                                        target: "mod",
+                                        error = %e,
+                                        "moderation UI not mounted: mod reader open failed"
+                                    );
+                                    None
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        target: "mod",
+                                        error = %e,
+                                        "moderation UI not mounted: mod reader open task panicked"
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            tracing::warn!(target: "mod", reason, "moderation UI not mounted");
+                            None
+                        }
+                    }
+                };
+
                 // 3b. Spawn the stats subsystem after the read pool is built.
                 //    resolve_stats already ran (before block_on) so the loopback guard
                 //    is already verified; spawn_stats is tolerant (returns None on failure).
@@ -723,6 +780,7 @@ fn main() -> anyhow::Result<()> {
                     &db_serve,
                     bridge_state_for_stats,
                     sidecar_path_for_stats,
+                    mod_state,
                 )
                 .await;
                 let stats_layer = stats_handle.as_ref().map(|h| h.make_layer());
@@ -871,8 +929,8 @@ fn main() -> anyhow::Result<()> {
                     } else {
                         Vec::new()
                     };
-                serve_with_shutdown_domains(
-                    store,
+                serve_with_shutdown_domains_shared(
+                    shared,
                     read_stores,
                     listener,
                     serve.k,

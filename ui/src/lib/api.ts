@@ -317,6 +317,50 @@ export async function hydrusConfig(): Promise<HydrusConfigDto> {
   return (await res.json()) as HydrusConfigDto;
 }
 
+/** Response shape of GET/POST /api/display/config: the live thumbnail
+ *  *generation* size (px) — daemon-side, not a localStorage view pref (#277). */
+export interface DisplayConfigDto {
+  thumb_size: number;
+}
+
+/** Read the daemon's current thumbnail generation size. */
+export async function displayConfig(): Promise<DisplayConfigDto> {
+  const res = await ensureOk(await fetch('/api/display/config'));
+  return (await res.json()) as DisplayConfigDto;
+}
+
+/** Set the daemon's thumbnail generation size (one of 240/360/480/720). Applies
+ *  live (no restart) and persists to naiad.toml; returns the new value. */
+export async function setThumbSize(size: number): Promise<DisplayConfigDto> {
+  const res = await ensureOk(
+    await fetch('/api/display/config', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ thumb_size: size }),
+    }),
+  );
+  return (await res.json()) as DisplayConfigDto;
+}
+
+/** Result of POST /api/thumbs/purge: cache rows deleted and thumbnail bytes freed. */
+export interface ThumbPurgeResult {
+  rows: number;
+  bytes: number;
+}
+
+/** Purge cached thumbnails whose size is not the current generation size, then
+ * * incremental vacuum. Reclaimed rows regenerate lazily on next view (#277). */
+export async function purgeThumbs(): Promise<ThumbPurgeResult> {
+  const res = await ensureOk(
+    await fetch('/api/thumbs/purge', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    }),
+  );
+  return (await res.json()) as ThumbPurgeResult;
+}
+
 /** Per-file tag lookup via a tagger plugin. When `apply` is true, also writes the tags. */
 export async function taggerLookup(
   pluginId: string,

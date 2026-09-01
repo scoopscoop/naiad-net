@@ -1205,6 +1205,100 @@ fn dual_domain_leg_shows_domain_transition() {
     }
 }
 
+/// #279: the apply-phase `total` must count *distinct* files, not the sum of
+/// the two domain legs. Both files here carry blake3 + sha256 identities, so
+/// each leg covers both files — the per-leg sum would be 4, but only 2 real
+/// files exist. Every `Applying` phase must report `total == 2`, `done` must
+/// be monotonic across the leg boundary, and the final tick must reach 2.
+/// (At 2 files the progress stride never fires mid-pass, so this pins the
+/// cross-*leg* guarantee only; the interning→writing sub-pass rewind at
+/// stride scale is pre-existing #270 behavior, and the `new_files > 0`
+/// scaling arm of `sha256_apply_done` is pinned by its unit tests — with a
+/// successful blake3 leg the union adds no sha256-only files.)
+#[test]
+fn dual_domain_applying_total_counts_distinct_files() {
+    use naiad_core::hash_reader_dual;
+
+    let files_content: &[&[u8]] = &[b"dual-apply-alpha", b"dual-apply-beta"];
+    let mut hashes_blake3: Vec<Hash> = Vec::new();
+    let mut sha256_hexes: Vec<String> = Vec::new();
+    for content in files_content {
+        let (b3, sha) = hash_reader_dual(*content).expect("hash_reader_dual");
+        hashes_blake3.push(b3);
+        sha256_hexes.push(sha);
+    }
+
+    // Tag one file in each domain so both legs fetch and apply something.
+    let mut tags = BTreeMap::new();
+    tags.insert(hashes_blake3[0].to_hex(), vec!["dual:b3".to_string()]);
+    tags.insert(sha256_hexes[1].clone(), vec!["dual:sha".to_string()]);
+
+    let server = spawn_dual_domain_repo(256, tags);
+    let url = format!("http://{}", server.addr);
+
+    let db = Db::open_in_memory().unwrap();
+    for (i, (b3, sha)) in hashes_blake3.iter().zip(sha256_hexes.iter()).enumerate() {
+        db.insert_file(
+            &FileRecord::new(*b3, format!("/lib/dualapply{i}.bin").into(), 1, None)
+                .with_sha256(sha.clone()),
+            i as i64 + 1,
+        )
+        .unwrap();
+    }
+    db.add_shared_service("ptr", &url, None).unwrap();
+    let db = Mutex::new(db);
+
+    let obs = RecordingObserver::new();
+    pull_repo_for_hashes(
+        &db,
+        &CapsCache::new(),
+        "ptr",
+        256,
+        &hashes_blake3,
+        &obs,
+        None,
+    )
+    .unwrap();
+
+    let phases = obs.phases.into_inner();
+    let applying: Vec<(usize, usize)> = phases
+        .iter()
+        .filter_map(|p| match p {
+            PullPhase::Applying { done, total, .. } => Some((*done, *total)),
+            _ => None,
+        })
+        .collect();
+
+    assert!(
+        !applying.is_empty(),
+        "dual-domain pull with tags on both legs must emit Applying phases"
+    );
+    for (i, (done, total)) in applying.iter().enumerate() {
+        assert_eq!(
+            *total, 2,
+            "applying[{i}]: total must be distinct files (2), not per-leg sum; got {total}"
+        );
+        assert!(
+            done <= total,
+            "applying[{i}]: done {done} exceeds total {total}"
+        );
+    }
+    for (i, w) in applying.windows(2).enumerate() {
+        assert!(
+            w[0].0 <= w[1].0,
+            "applying done must be monotonic across legs; ticks {i}/{}: {:?} → {:?}",
+            i + 1,
+            w[0],
+            w[1]
+        );
+    }
+    assert_eq!(
+        applying.last().unwrap().0,
+        2,
+        "final applying tick must reach the distinct-file total"
+    );
+}
+
 // ── #179: Floor clamp-up integration tests (§8.3 tests 8-12) ────────────────
 //
 // Verify the client-side floor clamp-up logic: the sha256/snapshot leg queries

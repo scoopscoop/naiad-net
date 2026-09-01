@@ -2570,10 +2570,13 @@ pub fn pull_repo_for_hashes(
     observer.on_phase(naiad_netproto::PullPhase::Merging);
     let db_guard = db.lock_recover();
 
-    // Cross-leg monotonic counter: blake3_n is the offset for the sha256 closure.
+    // Cross-leg monotonic counter: blake3_n is the offset for the sha256
+    // closure. The progress total is the *distinct*-file union, not the
+    // per-leg sum — on a dual-identity library the legs cover mostly the same
+    // files, and summing them doubled the toast's denominator (#279).
     let blake3_n = blake3_covered.len();
     let sha256_n = sha256_covered.len();
-    let combined_total = blake3_n + sha256_n;
+    let union_total = all_covered.len();
     let apply_started = std::time::Instant::now();
 
     let mut added = 0u64;
@@ -2584,8 +2587,11 @@ pub fn pull_repo_for_hashes(
         let mut blake3_cb = {
             let obs = observer;
             move |p: MergeProgress| {
-                let done = p.files_done as usize;
-                let total = combined_total;
+                // blake3_covered is duplicate-free, so blake3_n ≤ union_total;
+                // the clamp is a cheap invariant guard, matching the sha256
+                // side's saturating math (#279).
+                let done = (p.files_done as usize).min(union_total);
+                let total = union_total;
                 let mappings = p.mappings;
                 let sub = match p.sub {
                     MergeSub::Interning => "interning",
@@ -2632,9 +2638,11 @@ pub fn pull_repo_for_hashes(
             let obs = observer;
             move |p: MergeProgress| {
                 // Cross-leg offset: sha256 done starts from blake3_n so the
-                // bar never rewinds between the two domain legs (#270).
-                let done = blake3_n + p.files_done as usize;
-                let total = combined_total;
+                // bar never rewinds between the two domain legs (#270), and
+                // is scaled onto the distinct-file union (#279).
+                let done =
+                    sha256_apply_done(p.files_done as usize, sha256_n, blake3_n, union_total);
+                let total = union_total;
                 let mappings = p.mappings;
                 let sub = match p.sub {
                     MergeSub::Interning => "interning",
@@ -4105,11 +4113,72 @@ pub fn do_backup(
     })
 }
 
+/// Map the sha256 leg's per-leg apply progress onto the distinct-file scale
+/// (#279). The two domain legs largely cover the same files, so summing them
+/// (the pre-#279 `combined_total`) doubled the toast's "N/M files"
+/// denominator; instead the total is the deduplicated union and the sha256
+/// leg's ticks are scaled into the union slice the blake3 leg did not already
+/// cover. Monotonic in `files_done`, capped at `union_total`, and lands
+/// exactly on it at `files_done == sha256_total`.
+fn sha256_apply_done(
+    files_done: usize,
+    sha256_total: usize,
+    blake3_n: usize,
+    union_total: usize,
+) -> usize {
+    if sha256_total == 0 {
+        return union_total;
+    }
+    let new_files = union_total.saturating_sub(blake3_n);
+    // u64 multiply: the product can reach ~10^12 at library scale, which would
+    // overflow a 32-bit usize (all shipped targets are 64-bit; belt-and-braces).
+    blake3_n + (files_done as u64 * new_files as u64 / sha256_total as u64) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use naiad_core::{FileRecord, hash_bytes};
     use naiad_netproto::{Op, RepoClient};
+
+    /// #279: full overlap — the sha256 leg re-covers the same files the blake3
+    /// leg already counted, so its progress pins at the union total.
+    #[test]
+    fn sha256_apply_done_full_overlap_pins_at_union() {
+        assert_eq!(sha256_apply_done(0, 100, 100, 100), 100);
+        assert_eq!(sha256_apply_done(50, 100, 100, 100), 100);
+        assert_eq!(sha256_apply_done(100, 100, 100, 100), 100);
+    }
+
+    /// #279: disjoint legs — every sha256 file is new, so progress is linear
+    /// from the blake3 offset up to the union.
+    #[test]
+    fn sha256_apply_done_no_overlap_counts_linearly() {
+        assert_eq!(sha256_apply_done(0, 60, 40, 100), 40);
+        assert_eq!(sha256_apply_done(30, 60, 40, 100), 70);
+        assert_eq!(sha256_apply_done(60, 60, 40, 100), 100);
+    }
+
+    /// #279: partial overlap — monotonic, capped at the union, and the final
+    /// tick lands exactly on it.
+    #[test]
+    fn sha256_apply_done_partial_overlap_monotonic_and_exact() {
+        let mut prev = 0;
+        for fd in 0..=100 {
+            let d = sha256_apply_done(fd, 100, 100, 150);
+            assert!(d >= prev, "not monotonic at files_done={fd}: {prev} → {d}");
+            assert!(d <= 150, "exceeds union at files_done={fd}: {d}");
+            prev = d;
+        }
+        assert_eq!(sha256_apply_done(100, 100, 100, 150), 150);
+    }
+
+    /// #279: empty sha256 leg — guard against division by zero; the union is
+    /// already fully covered by the blake3 leg.
+    #[test]
+    fn sha256_apply_done_empty_leg_returns_union() {
+        assert_eq!(sha256_apply_done(0, 0, 40, 40), 40);
+    }
 
     #[test]
     fn backup_filename_utc_epoch() {

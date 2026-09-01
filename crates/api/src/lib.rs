@@ -959,6 +959,12 @@ pub const API_PLUGINS: &str = "/api/plugins";
 pub const API_PLUGINS_RELOAD: &str = "/api/plugins/reload";
 /// `GET <id>` lists resolved settings; `POST <id>` sets one setting.
 pub const API_PLUGINS_CONFIG: &str = "/api/plugins/config";
+/// `GET` reads the live display config (thumbnail generation size); `POST`
+/// sets it (validated preset), applying live and persisting to naiad.toml (#277).
+pub const API_DISPLAY_CONFIG: &str = "/api/display/config";
+/// `POST` purges cached thumbnails whose size is not the current generation
+/// size, then incremental-vacuums; returns rows + bytes reclaimed (#277).
+pub const API_THUMBS_PURGE: &str = "/api/thumbs/purge";
 pub const API_HYDRUS_CONFIGURE: &str = "/api/hydrus/configure";
 pub const API_HYDRUS_CONFIG: &str = "/api/hydrus/config";
 pub const API_TAGGER_LOOKUP: &str = "/api/tagger/lookup";

@@ -174,6 +174,11 @@ pub fn app(state: AppState) -> Router {
             post(hydrus_configure_handler),
         )
         .route(naiad_api::API_HYDRUS_CONFIG, get(hydrus_config_get_handler))
+        .route(
+            naiad_api::API_DISPLAY_CONFIG,
+            get(display_config_get_handler).post(display_config_set_handler),
+        )
+        .route(naiad_api::API_THUMBS_PURGE, post(thumbs_purge_handler))
         .route(naiad_api::API_TAGGER_LOOKUP, post(tagger_lookup_handler))
         .route(
             naiad_api::API_TAGGER_KNOWN_TAGS,
@@ -703,7 +708,7 @@ async fn thumb_handler(
     // stall head-of-line behind slow decodes of first-seen ones (#51).
     if let Some(bytes) = state
         .thumb_store
-        .get_async(&hash_hex, state.thumb_size)
+        .get_async(&hash_hex, state.thumb_size())
         .await
     {
         log_latency("thumb-hit", &hash, started);
@@ -737,7 +742,7 @@ async fn thumb_handler(
         }
     };
     let store = state.thumb_store.clone();
-    let size = state.thumb_size;
+    let size = state.thumb_size();
     let hash_for_log = hash_hex.clone();
     let out = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -3368,6 +3373,95 @@ async fn hydrus_config_get_handler(State(state): State<AppState>) -> Json<Hydrus
         dir: cfg.dir.map(|p| p.to_string_lossy().into_owned()),
         tag_services: cfg.tag_services,
     })
+}
+
+/// Allowed thumbnail generation sizes (px). The UI offers exactly these as a
+/// select; the set-endpoint rejects anything else so the cache never fragments
+/// across arbitrary sizes (#277).
+const THUMB_SIZE_PRESETS: [u32; 4] = [240, 360, 480, 720];
+
+/// Response body of `GET /api/display/config`: the live thumbnail generation size.
+#[derive(Debug, serde::Serialize)]
+struct DisplayConfigDto {
+    thumb_size: u32,
+}
+
+/// Request body of `POST /api/display/config`.
+#[derive(serde::Deserialize)]
+struct DisplayConfigReq {
+    thumb_size: u32,
+}
+
+/// `GET /api/display/config` — the live thumbnail generation size (px).
+async fn display_config_get_handler(State(state): State<AppState>) -> Json<DisplayConfigDto> {
+    Json(DisplayConfigDto {
+        thumb_size: state.thumb_size(),
+    })
+}
+
+/// `POST /api/display/config` — set the thumbnail generation size. Validates the
+/// value against [`THUMB_SIZE_PRESETS`], persists it to `[display] thumb_size`
+/// in naiad.toml, then flips the live runtime value so subsequent cache misses
+/// generate at the new size — no restart (#277). Persist-before-apply: a write
+/// failure surfaces as an error and leaves the running daemon unchanged.
+async fn display_config_set_handler(
+    State(state): State<AppState>,
+    Json(req): Json<DisplayConfigReq>,
+) -> Result<Json<DisplayConfigDto>, ApiError> {
+    if !THUMB_SIZE_PRESETS.contains(&req.thumb_size) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "thumb_size must be one of {THUMB_SIZE_PRESETS:?}, got {}",
+                req.thumb_size
+            ),
+        ));
+    }
+    let store = state
+        .settings
+        .clone()
+        .ok_or_else(|| internal("no settings file location configured"))?;
+    let size = req.thumb_size;
+    tokio::task::spawn_blocking(move || store.set_thumb_size(size))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    state.set_thumb_size(size);
+    tracing::info!(
+        target: "thumb",
+        thumb_size = size,
+        "thumbnail generation size changed (live)"
+    );
+    Ok(Json(DisplayConfigDto { thumb_size: size }))
+}
+
+/// Response body of `POST /api/thumbs/purge`: rows deleted and bytes of
+/// thumbnail data reclaimed.
+#[derive(serde::Serialize)]
+struct ThumbPurgeDto {
+    rows: u64,
+    bytes: u64,
+}
+
+/// `POST /api/thumbs/purge` — delete cached thumbnails whose size is not the
+/// current generation size, then incremental vacuum to return the pages to the filesystem
+/// (#277). Old-size rows are never read (a size change only ever misses and
+/// regenerates), so this is pure space reclaim. Runs on `spawn_blocking`; the
+/// store logs a start/done line, and the response carries rows + bytes so the
+/// UI can show the reclaim and never look idle mid-purge (CLAUDE.md).
+async fn thumbs_purge_handler(
+    State(state): State<AppState>,
+) -> Result<Json<ThumbPurgeDto>, ApiError> {
+    let keep = state.thumb_size();
+    let store = state.thumb_store.clone();
+    let stats = tokio::task::spawn_blocking(move || store.purge_other_sizes(keep))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    Ok(Json(ThumbPurgeDto {
+        rows: stats.rows,
+        bytes: stats.bytes,
+    }))
 }
 
 /// `POST /api/tagger/known-tags` — batched known-tags lookup for tag-session
@@ -7966,7 +8060,9 @@ mod tests {
 
         // Emit Merging, then two Applying ticks across two legs (done already
         // cross-leg-adjusted by the daemon closure), then Done.
-        // combined_total = 1000 + 1000 = 2000.
+        // Scenario: 1000 blake3-covered + 1000 sha256-only files, no overlap →
+        // distinct-file union_total = 2000 (#279: the total is the deduplicated
+        // union, not the per-leg sum; disjoint legs make them coincide here).
         obs.on_phase(Merging);
         // Blake3 leg: done=512/2000 (first stride tick).
         obs.on_phase(Applying {
@@ -8024,9 +8120,9 @@ mod tests {
             assert!(w[0] <= w[1], "chunk not monotonic across legs: {w:?}");
         }
         assert_eq!(chunks, [512, 1000, 1512, 2000], "chunk values pre-adjusted");
-        // All applying stages have chunk_total == 2000 (combined cross-leg total).
+        // All applying stages have chunk_total == 2000 (distinct-file union).
         for s in &applying {
-            assert_eq!(s.chunk_total, 2000, "chunk_total == combined_total");
+            assert_eq!(s.chunk_total, 2000, "chunk_total == union_total");
         }
 
         // ── tags == mappings at each tick ────────────────────────────────────
@@ -9128,6 +9224,140 @@ mod file_urls_notes_tests {
             .unwrap();
         let resp = app(state).oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        drop(db_dir);
+    }
+}
+
+#[cfg(test)]
+mod display_and_purge_tests {
+    use super::{
+        DisplayConfigReq, ThumbPurgeDto, display_config_get_handler, display_config_set_handler,
+        thumbs_purge_handler,
+    };
+    use axum::Json;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+
+    fn test_store(dir: &tempfile::TempDir) -> crate::thumb_store::ThumbStore {
+        crate::thumb_store::ThumbStore::open(&dir.path().join("thumbs.db")).unwrap()
+    }
+
+    /// Setting a valid preset must persist to naiad.toml AND flip the live value,
+    /// so the very next GET (and every subsequent /thumb read) sees the new size.
+    #[tokio::test]
+    async fn set_display_config_persists_and_applies_live() {
+        let db_dir = tempfile::tempdir().unwrap();
+        let db = naiad_db::Db::open_in_memory().unwrap();
+        let thumbs = tempfile::tempdir().unwrap();
+        let toml_path = db_dir.path().join("naiad.toml");
+        // Start at 360; a valid preset change must take effect live.
+        let state = crate::AppState::new(db, test_store(&thumbs), 360)
+            .with_settings_path(toml_path.clone());
+
+        let out = display_config_set_handler(
+            State(state.clone()),
+            Json(DisplayConfigReq { thumb_size: 480 }),
+        )
+        .await
+        .expect("valid preset must succeed");
+        assert_eq!(out.thumb_size, 480, "response echoes the new size");
+
+        // Live runtime value updated (no restart).
+        assert_eq!(state.thumb_size(), 480, "runtime value flipped");
+
+        // GET reflects it.
+        let got = display_config_get_handler(State(state.clone())).await;
+        assert_eq!(got.thumb_size, 480);
+
+        // Persisted to naiad.toml under [display].
+        let on_disk = std::fs::read_to_string(&toml_path).unwrap();
+        assert!(on_disk.contains("[display]"), "display table written");
+        assert!(on_disk.contains("thumb_size = 480"), "size persisted");
+
+        drop(db_dir);
+    }
+
+    /// A non-preset size is rejected with 400 and changes nothing.
+    #[tokio::test]
+    async fn set_display_config_rejects_non_preset() {
+        let db_dir = tempfile::tempdir().unwrap();
+        let db = naiad_db::Db::open_in_memory().unwrap();
+        let thumbs = tempfile::tempdir().unwrap();
+        let toml_path = db_dir.path().join("naiad.toml");
+        let state = crate::AppState::new(db, test_store(&thumbs), 360)
+            .with_settings_path(toml_path.clone());
+
+        let err = display_config_set_handler(
+            State(state.clone()),
+            Json(DisplayConfigReq { thumb_size: 333 }),
+        )
+        .await
+        .expect_err("non-preset must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        // Untouched: no runtime change, no file written.
+        assert_eq!(state.thumb_size(), 360);
+        assert!(
+            !toml_path.exists(),
+            "rejected write must not create the file"
+        );
+
+        drop(db_dir);
+    }
+
+    /// A live size change generates the next thumbnail at the NEW size: the store
+    /// gets a fresh cache row keyed by the new size, and the old-size row (if any)
+    /// is left untouched for the purge to reclaim.
+    #[tokio::test]
+    async fn size_change_then_generation_uses_new_size() {
+        let db_dir = tempfile::tempdir().unwrap();
+        let db = naiad_db::Db::open_in_memory().unwrap();
+        let thumbs = tempfile::tempdir().unwrap();
+        let toml_path = db_dir.path().join("naiad.toml");
+        let state =
+            crate::AppState::new(db, test_store(&thumbs), 240).with_settings_path(toml_path);
+
+        // Seed a "stale" 240 row, as if generated before a size change.
+        let store = state.thumb_store().clone();
+        store.put("aa11", 240, b"old");
+        // Flip live to 480 via the endpoint.
+        let _ = display_config_set_handler(
+            State(state.clone()),
+            Json(DisplayConfigReq { thumb_size: 480 }),
+        )
+        .await
+        .expect("valid preset");
+        assert_eq!(state.thumb_size(), 480);
+        // A generation at the live size lands in the 480 bucket, not 240.
+        store.put("aa11", state.thumb_size(), b"new");
+        assert_eq!(store.get("aa11", 480).as_deref(), Some(&b"new"[..]));
+        assert_eq!(store.get("aa11", 240).as_deref(), Some(&b"old"[..]));
+
+        drop(db_dir);
+    }
+
+    /// Purge deletes only non-current-size rows and reports rows + bytes.
+    #[tokio::test]
+    async fn purge_endpoint_removes_only_stale_sizes() {
+        let db_dir = tempfile::tempdir().unwrap();
+        let db = naiad_db::Db::open_in_memory().unwrap();
+        let thumbs = tempfile::tempdir().unwrap();
+        // Current size 360.
+        let state = crate::AppState::new(db, test_store(&thumbs), 360);
+        let store = state.thumb_store().clone();
+        store.put("aa11", 240, &[7u8; 100]);
+        store.put("aa11", 360, b"keep");
+        store.put("bb22", 720, &[7u8; 50]);
+
+        let Json(ThumbPurgeDto { rows, bytes }) = thumbs_purge_handler(State(state.clone()))
+            .await
+            .expect("purge must succeed");
+        assert_eq!(rows, 2, "two stale rows deleted");
+        assert_eq!(bytes, 150, "reported bytes = summed deleted blob lengths");
+        // Current-size row survives; stale rows gone.
+        assert_eq!(store.get("aa11", 360).as_deref(), Some(&b"keep"[..]));
+        assert_eq!(store.get("aa11", 240), None);
+        assert_eq!(store.get("bb22", 720), None);
+
         drop(db_dir);
     }
 }

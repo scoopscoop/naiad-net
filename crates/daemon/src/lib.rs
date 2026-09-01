@@ -25,6 +25,7 @@ mod watch;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use naiad_db::{Db, ReadScope};
@@ -44,7 +45,8 @@ pub use ops::{
 };
 pub use server::app;
 pub use settings::{
-    PrivacySettings, Settings, SettingsStore, migrate_trust_floor_to_file, settings_path_for,
+    DisplaySettings, PrivacySettings, Settings, SettingsStore, migrate_trust_floor_to_file,
+    settings_path_for,
 };
 pub use thumb_queue::{LifoPermits, Permit};
 pub use thumb_store::ThumbStore;
@@ -105,7 +107,12 @@ pub struct AppState {
     /// pooled readers are busy; dropping a lane request stops or skips its work.
     pub(crate) tag_db: Option<tag_lane::TagLane>,
     pub(crate) thumb_store: thumb_store::ThumbStore,
-    pub(crate) thumb_size: u32,
+    /// Thumbnail *generation* bounding-box edge, in px. Runtime-mutable so the
+    /// Settings → Display control can change it live without a daemon restart
+    /// (#277): the `/thumb` handler and `/thumb-stream` read it per request via
+    /// [`AppState::thumb_size`]. `Relaxed` ordering is sufficient — this is a
+    /// single independent scalar with no ordering relationship to other state.
+    pub(crate) thumb_size: Arc<AtomicU32>,
     pub(crate) thumb_permits: Arc<LifoPermits>,
     pub(crate) ui_dir: Option<Arc<PathBuf>>,
     pub(crate) watch: Option<watch::WatchHandle>,
@@ -191,7 +198,7 @@ impl AppState {
             read_pool: None,
             tag_db: None,
             thumb_store,
-            thumb_size,
+            thumb_size: Arc::new(AtomicU32::new(thumb_size)),
             thumb_permits: LifoPermits::new(default_thumb_concurrency()),
             ui_dir: None,
             watch: None,
@@ -235,6 +242,21 @@ impl AppState {
     #[must_use]
     pub fn thumb_store(&self) -> &thumb_store::ThumbStore {
         &self.thumb_store
+    }
+
+    /// The current thumbnail generation size (px). Read per request by the
+    /// `/thumb` handler and `/thumb-stream` so a live change (#277) takes effect
+    /// on the next miss without a restart.
+    pub(crate) fn thumb_size(&self) -> u32 {
+        self.thumb_size.load(Ordering::Relaxed)
+    }
+
+    /// Update the live thumbnail generation size (px). Subsequent cache misses
+    /// generate at the new size; existing cached rows at other sizes are never
+    /// read again (purge reclaims them). Also exposed for integration tests.
+    #[doc(hidden)]
+    pub fn set_thumb_size(&self, size: u32) {
+        self.thumb_size.store(size, Ordering::Relaxed);
     }
 
     /// Number of actual `/repo/caps` fetches performed so far.
@@ -934,6 +956,20 @@ pub(crate) fn reconcile_repos(db: &naiad_db::Db, store: &crate::settings::Settin
     }
 }
 
+/// Built-in default thumbnail generation size (px) when neither the
+/// `--thumb-size` CLI flag nor `[display] thumb_size` in naiad.toml is set.
+pub const DEFAULT_THUMB_SIZE: u32 = 360;
+
+/// Resolve the startup thumbnail generation size by first-set-wins precedence
+/// (#277): explicit `--thumb-size` CLI flag → `[display] thumb_size` in
+/// naiad.toml → [`DEFAULT_THUMB_SIZE`]. The flag is only `Some` when passed
+/// explicitly (clap carries no default), so an omitted flag yields to the
+/// persisted value — which is what lets the live Settings → Display control win
+/// across restarts.
+fn resolve_thumb_size(flag: Option<u32>, toml: Option<u32>) -> u32 {
+    flag.or(toml).unwrap_or(DEFAULT_THUMB_SIZE)
+}
+
 /// Open the database at `db_path` and serve it. Thumbnails are cached in
 /// `thumbs.db` beside the database file. `ui_dir`, when set, serves a
 /// built UI directory at `/`. The CLI's `daemon` subcommand calls this so it
@@ -944,7 +980,7 @@ pub(crate) fn reconcile_repos(db: &naiad_db::Db, store: &crate::settings::Settin
 pub fn run_from_path(
     db_path: &Path,
     addr: SocketAddr,
-    thumb_size: u32,
+    thumb_size: Option<u32>,
     ui_dir: Option<PathBuf>,
     watch: bool,
     plugins_dir_override: Option<PathBuf>,
@@ -990,6 +1026,12 @@ pub fn run_from_path(
         )
     })?;
     reconcile_repos(&db, &store);
+    // Thumbnail generation size precedence (#277): an explicit `--thumb-size`
+    // flag (Some) wins for this run; otherwise the persisted `[display]
+    // thumb_size` in naiad.toml (which the live Settings → Display control
+    // writes); otherwise the built-in default. This lets the UI control persist
+    // across restarts while an explicit flag still overrides for one run.
+    let thumb_size = resolve_thumb_size(thumb_size, store.display().thumb_size);
     let allow_remote = store.net().allow_remote;
     if !bind_allowed(addr, allow_remote) {
         anyhow::bail!(
@@ -1267,6 +1309,25 @@ mod tests {
         let settings = dir.path().join("naiad.toml");
         let got = resolve_plugins_dir(None, None, &settings, dir.path());
         assert_eq!(got, dir.path().join("plugins"));
+    }
+
+    // --- resolve_thumb_size precedence: flag > toml > default (#277) ---
+
+    #[test]
+    fn thumb_size_flag_wins_over_toml_and_default() {
+        assert_eq!(resolve_thumb_size(Some(480), Some(720)), 480);
+        assert_eq!(resolve_thumb_size(Some(240), None), 240);
+    }
+
+    #[test]
+    fn thumb_size_toml_wins_over_default() {
+        assert_eq!(resolve_thumb_size(None, Some(720)), 720);
+    }
+
+    #[test]
+    fn thumb_size_default_when_nothing_set() {
+        assert_eq!(resolve_thumb_size(None, None), DEFAULT_THUMB_SIZE);
+        assert_eq!(DEFAULT_THUMB_SIZE, 360);
     }
 
     #[test]

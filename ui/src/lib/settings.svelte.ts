@@ -18,8 +18,10 @@ export type ThumbFit = 'frame' | 'fill';
  *  is *derived* from the measured gallery width in Grid.svelte, so a level
  *  means the same visual density on any window size or DPI. Shared by the bar
  *  slider and the settings panel so the surfaces never disagree. At 2–3 per
- *  row on a wide window tiles upscale past the daemon's 360px served
- *  thumbnail (soft) — same trade-off as the old 1024px pixel extreme. */
+ *  row on a wide window tiles upscale past the daemon's served thumbnail
+ *  (soft) — same trade-off as the old 1024px pixel extreme. The served size is
+ *  the configurable generation size (Settings → Display, default 360px, #277),
+ *  so the settings-panel tooltip quotes the live value rather than a constant. */
 export const LEVEL_MIN = 2;
 export const LEVEL_MAX = 16;
 const DEFAULT_LEVEL = 8;

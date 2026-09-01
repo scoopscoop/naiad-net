@@ -40,6 +40,23 @@ pub struct ThumbStore {
     inner: Arc<Inner>,
 }
 
+/// Outcome of a stale-thumbnail purge: how many rows were deleted and the total
+/// size of the thumbnail JPEG data those rows held. Reported to the caller so
+/// the UI/log can show the reclaim, per #277.
+///
+/// `bytes` is the summed `LENGTH(data)` of the deleted rows (the logical
+/// thumbnail bytes freed), not the on-disk file delta: under WAL the main-file
+/// size does not settle until a checkpoint, so a before/after `stat` would be
+/// timing-dependent, whereas the blob total is exact and deterministic. The
+/// subsequent incremental vacuum returns the freed pages to the filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PurgeStats {
+    /// Rows deleted (thumbnails whose size did not match the kept size).
+    pub rows: u64,
+    /// Total `LENGTH(data)` of the deleted rows, in bytes.
+    pub bytes: u64,
+}
+
 struct Inner {
     /// Round-robin read connections. Declared BEFORE `writer` so they are
     /// dropped first on shutdown: only the writer connection can checkpoint
@@ -183,6 +200,64 @@ impl ThumbStore {
         }
     }
 
+    /// Delete every cached thumbnail whose size is not `keep`, then run
+    /// `PRAGMA incremental_vacuum` to return the freed pages to the
+    /// filesystem. Blocking.
+    ///
+    /// Incremental, not full, vacuum on purpose: the store opens with
+    /// `auto_vacuum = INCREMENTAL`, so the DELETE parks freed pages on the
+    /// freelist and `incremental_vacuum` truncates exactly those pages. A full
+    /// `VACUUM` would rewrite the entire database (needing up to ~2x the DB
+    /// size in transient disk and minutes of I/O on a multi-GB cache) while
+    /// holding the writer mutex, stalling all thumbnail caching to reclaim
+    /// what may be a handful of rows.
+    ///
+    /// Old-size rows are never read — a generation-size change only ever misses
+    /// the cache and regenerates at the new size (see `size_buckets_are_isolated`)
+    /// — so this is pure space reclaim, not a correctness operation.
+    ///
+    /// Emits a start line and a done line (rows + reclaimed bytes) under target
+    /// `thumb`: a large `thumbs.db` can take a beat to delete-and-vacuum, and
+    /// the operation must never run silent (CLAUDE.md "Progress & logging for
+    /// long / bulk work").
+    ///
+    /// # Errors
+    /// Returns an error if the COUNT/SUM, DELETE, or vacuum fails. On error
+    /// nothing is guaranteed to have been reclaimed, but the cache stays
+    /// consistent (the DELETE autocommits before the vacuum runs).
+    pub fn purge_other_sizes(&self, keep: u32) -> rusqlite::Result<PurgeStats> {
+        let conn = self.inner.writer.lock_recover();
+        // Count and total the doomed rows in one pass BEFORE deleting them, so
+        // the reported bytes are exact and independent of WAL checkpoint timing.
+        let (stale, bytes): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(data)), 0) FROM thumbs WHERE size != ?1",
+            [keep],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        tracing::info!(
+            target: "thumb",
+            keep_size = keep,
+            stale_rows = stale,
+            stale_bytes = bytes,
+            "thumbnail purge: start"
+        );
+        let rows = conn.execute("DELETE FROM thumbs WHERE size != ?1", [keep])? as u64;
+        // The DELETE above autocommitted its freed pages onto the freelist
+        // (auto_vacuum = INCREMENTAL); truncate exactly those pages. With no
+        // page-count argument the pragma drains the whole freelist.
+        conn.execute_batch("PRAGMA incremental_vacuum;")?;
+        drop(conn);
+        let bytes = bytes.max(0) as u64;
+        tracing::info!(
+            target: "thumb",
+            keep_size = keep,
+            rows,
+            bytes,
+            "thumbnail purge: done"
+        );
+        Ok(PurgeStats { rows, bytes })
+    }
+
     /// `get` for async callers — `spawn_blocking` wrapper so the hit path
     /// never blocks the runtime (and never touches a generation permit, #51).
     pub async fn get_async(&self, hash_hex: &str, size: u32) -> Option<Vec<u8>> {
@@ -248,6 +323,66 @@ mod tests {
         store.put("aa11", 360, b"large");
         assert_eq!(store.get("aa11", 64).as_deref(), Some(&b"small"[..]));
         assert_eq!(store.get("aa11", 360).as_deref(), Some(&b"large"[..]));
+    }
+
+    #[test]
+    fn purge_removes_only_non_current_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        // Two hashes across three size buckets; 360 is the "current" size to keep.
+        store.put("aa11", 240, b"old-small");
+        store.put("aa11", 360, b"keep-a");
+        store.put("aa11", 480, b"old-large");
+        store.put("bb22", 360, b"keep-b");
+        store.put("bb22", 720, b"old-huge");
+
+        let stats = store.purge_other_sizes(360).unwrap();
+        assert_eq!(stats.rows, 3, "three non-360 rows deleted");
+
+        // Kept rows still resolve.
+        assert_eq!(store.get("aa11", 360).as_deref(), Some(&b"keep-a"[..]));
+        assert_eq!(store.get("bb22", 360).as_deref(), Some(&b"keep-b"[..]));
+        // Purged rows are gone.
+        assert_eq!(store.get("aa11", 240), None);
+        assert_eq!(store.get("aa11", 480), None);
+        assert_eq!(store.get("bb22", 720), None);
+
+        // Exactly the two kept rows remain.
+        let count: i64 = store
+            .inner
+            .writer
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM thumbs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn purge_with_no_stale_rows_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        store.put("aa11", 360, b"keep");
+        let stats = store.purge_other_sizes(360).unwrap();
+        assert_eq!(stats.rows, 0, "nothing to purge when all rows match");
+        assert_eq!(store.get("aa11", 360).as_deref(), Some(&b"keep"[..]));
+    }
+
+    #[test]
+    fn purge_reports_bytes_of_deleted_thumbnail_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        // Two stale rows totalling a known byte count, plus a kept row.
+        store.put("aa11", 240, &[0x5a_u8; 1000]);
+        store.put("bb22", 480, &[0x5a_u8; 500]);
+        store.put("aa11", 360, b"keep");
+        let stats = store.purge_other_sizes(360).unwrap();
+        assert_eq!(stats.rows, 2);
+        assert_eq!(
+            stats.bytes, 1500,
+            "bytes must be the summed LENGTH(data) of the two deleted rows"
+        );
+        assert_eq!(store.get("aa11", 360).as_deref(), Some(&b"keep"[..]));
     }
 
     #[test]

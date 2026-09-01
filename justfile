@@ -43,6 +43,26 @@ package-server:
 package-server-tar target='x86_64-unknown-linux-musl':
     bash scripts/package-server.sh {{target}}
 
+# Run the latest packaged desktop build already present in dist/ — no rebuild.
+# Picks the highest-versioned Naiad-<ver>-windows-x64 payload (the desktop app,
+# not the naiad-repo server), preferring the extracted dist/staging/ folder and
+# falling back to extracting its portable .zip if staging was cleaned, then
+# launches naiad-desktop.exe (which spawns the naiad.exe sidecar beside it).
+run-dist:
+    $ErrorActionPreference = 'Stop'; \
+    $dist = Join-Path $PWD 'dist'; \
+    $rx = '^Naiad-(\d+\.\d+\.\d+)-windows-x64-portable\.zip$'; \
+    $latest = Get-ChildItem -LiteralPath $dist -Filter 'Naiad-*-portable.zip' -File | Where-Object { $_.Name -match $rx } | Sort-Object { [version]($_.Name -replace $rx, '$1') } | Select-Object -Last 1; \
+    if (-not $latest) { throw "No Naiad-<ver>-windows-x64-portable.zip found in $dist" }; \
+    $ver = [regex]::Match($latest.Name, $rx).Groups[1].Value; \
+    $folder = "Naiad-$ver-windows-x64"; \
+    $stage = Join-Path $dist "staging/$folder"; \
+    $exe = Join-Path $stage 'naiad-desktop.exe'; \
+    if (-not (Test-Path -LiteralPath $exe)) { Write-Host "Extracting $($latest.Name) -> dist/staging/" -ForegroundColor Cyan; Expand-Archive -LiteralPath $latest.FullName -DestinationPath (Join-Path $dist 'staging') -Force }; \
+    if (-not (Test-Path -LiteralPath $exe)) { throw "naiad-desktop.exe not found at $exe" }; \
+    Write-Host "Launching Naiad v$ver desktop from dist/staging/$folder" -ForegroundColor Green; \
+    & $exe
+
 # Assert all four version sites agree with the workspace version. They drifted
 # apart before (#155) and the UI badge reads tauri.conf.json, so a partial bump
 # ships an app that misreports its own version.

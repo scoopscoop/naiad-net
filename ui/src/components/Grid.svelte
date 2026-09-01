@@ -8,6 +8,7 @@
   import { applyClick, bandSelection, rectToIndices, type SelectionState } from '../lib/selection';
   import { contextMenu } from '../lib/context-menu.svelte';
   import { buildTileMenu, buildBackgroundMenu } from '../lib/menu-items';
+  import Icon from './Icon.svelte';
   interface Props {
     files: FileDto[];
     /** Zoom level = thumbs per row (#171). Tile pixel size is derived from the
@@ -598,6 +599,13 @@
           alt={file.name}
           use:loadThumb={file.hash}
         />
+        {#if file.mime === 'image/gif'}
+          <!-- Animated-GIF marker (#276). All image/gif files are badged; the
+               indexer has no frame data, so static-vs-animated is deferred. -->
+          <span class="badge-gif" role="img" aria-label="GIF">
+            <Icon name="gif" size={10} />
+          </span>
+        {/if}
       </button>
     {/each}
   </div>
@@ -682,6 +690,27 @@
   }
   .thumb:global(.loaded) {
     opacity: 1;
+  }
+  /* Quiet tonal corner marker for animated GIFs (#276). A dark translucent chip
+     with a dim glyph so it reads over any thumbnail without spending the cool
+     accent — that voice belongs to selection/focus, which the badge must not
+     fight. Sits inside the inset selection/focus outline; corner placement is
+     independent of the thumb's object-fit, so it works in both fit modes. */
+  .badge-gif {
+    position: absolute;
+    left: 5px;
+    bottom: 5px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--ink-900) 78%, transparent);
+    color: var(--text-dim);
+    line-height: 0;
+    pointer-events: none;
+    /* Above .cell.selected::after so the selection tint never washes the chip. */
+    z-index: 1;
   }
   .band {
     position: absolute;

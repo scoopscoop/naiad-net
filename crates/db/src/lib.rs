@@ -491,6 +491,57 @@ pub struct MergeProgress {
 /// `_stride` seam.
 pub const APPLY_PROGRESS_STRIDE: usize = 512;
 
+/// Wall-clock floor for apply-progress ticks (#280 §5.4). A tick fires on the
+/// `APPLY_PROGRESS_STRIDE` boundary OR when this long has elapsed since the last
+/// tick, so a leg crawling on a slow disk still reports at least this often.
+/// Not load-bearing: change freely; tests override it via the `_stride` seam.
+pub const APPLY_TICK_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Pass-2 commit cadence for the file-scoped pull merge (#280 §5.1). Commit +
+/// reopen the write transaction every this many files so the WAL is reclaimed
+/// between chunks and a crash leaves a durable committed prefix. A power of two
+/// and a clean multiple of `APPLY_PROGRESS_STRIDE`. Not load-bearing.
+pub const APPLY_COMMIT_CHUNK: usize = 4096;
+
+/// Page cache raised for the duration of a bulk file-scoped merge (#280 §5.2):
+/// 256 MiB (negative = KiB, per SQLite). Keeps the mappings/index working set
+/// resident so inserts stop random-reading off a spinning disk. Temporary —
+/// restored on merge return by `CacheSizeGuard`.
+const APPLY_MERGE_CACHE_SIZE: i64 = -262144;
+
+/// RAII guard that raises SQLite's page cache for the duration of a bulk merge
+/// and restores the previous value on drop — including on error/unwind (#280
+/// §5.2). The writer is a single long-lived connection, so the restore is
+/// mandatory or the larger cache would leak into every later operation.
+struct CacheSizeGuard<'c> {
+    conn: &'c rusqlite::Connection,
+    prev: i64,
+}
+
+impl<'c> CacheSizeGuard<'c> {
+    /// Record the current `cache_size`, then set it to `kib_negative`.
+    fn raise(conn: &'c rusqlite::Connection, kib_negative: i64) -> rusqlite::Result<Self> {
+        let prev: i64 = conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+        conn.pragma_update(None, "cache_size", kib_negative)?;
+        Ok(Self { conn, prev })
+    }
+}
+
+impl Drop for CacheSizeGuard<'_> {
+    fn drop(&mut self) {
+        // A failed restore must not mask the merge's own result (#280 §11.5);
+        // warn rather than panic — the next merge's guard re-reads and restores.
+        if let Err(e) = self.conn.pragma_update(None, "cache_size", self.prev) {
+            tracing::warn!(
+                target: "db",
+                error = %e,
+                prev = self.prev,
+                "failed to restore cache_size after merge"
+            );
+        }
+    }
+}
+
 /// Outcome of merging a pulled relation graph into a shared service.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RelationMergeStats {
@@ -3282,12 +3333,19 @@ impl Db {
             bit,
             progress,
             APPLY_PROGRESS_STRIDE,
+            APPLY_TICK_MIN_INTERVAL,
+            APPLY_COMMIT_CHUNK,
+            None,
         )
     }
 
     /// Stride-parameterised core of [`merge_for_files_masked`]. The `stride`
     /// parameter overrides [`APPLY_PROGRESS_STRIDE`]; used in tests to drive a
     /// small number of files through more callback ticks without a huge fixture.
+    /// `fail_at` is a test-only seam: when `Some(k)`, the merge returns an
+    /// error the moment `writing_done` reaches `k`, to exercise the
+    /// committed-prefix path (#280 §8.1).
+    #[allow(clippy::too_many_arguments)] // stride/interval/chunk/fail_at test seams on one logical op
     fn merge_for_files_masked_stride(
         &self,
         service_id: i64,
@@ -3296,12 +3354,17 @@ impl Db {
         bit: Option<i64>,
         mut progress: Option<&mut dyn FnMut(MergeProgress)>,
         stride: usize,
+        tick_min_interval: Duration,
+        commit_chunk: usize,
+        fail_at: Option<u64>,
     ) -> Result<MergeStats> {
         // `None` writes the native bit and treats every row as in scope, which
         // reproduces the pre-#151 behaviour exactly.
         let write_bit = bit.unwrap_or(DOMAIN_BIT_BLAKE3);
         let requested: HashSet<&Hash> = hashes.iter().collect();
-        let tx = self.conn.unchecked_transaction()?;
+        // Raise the page cache for the merge; restored on drop (after `tx`).
+        let _cache_guard = CacheSizeGuard::raise(&self.conn, APPLY_MERGE_CACHE_SIZE)?;
+        let mut tx = self.conn.unchecked_transaction()?;
         let mut stats = MergeStats::default();
         // Per-call caches. Both are built here and dropped when the call
         // returns, so a rolled-back transaction can never leave ids for
@@ -3317,6 +3380,14 @@ impl Db {
         // stride > 0 is guaranteed by APPLY_PROGRESS_STRIDE; tests may pass a
         // small override via merge_for_files_masked_stride.
         let stride = stride.max(1);
+        // Same guard for the commit cadence: a zero override would panic on
+        // `% 0` at the chunk boundary; 1 means "commit after every file".
+        let commit_chunk = commit_chunk.max(1);
+        // Wall-clock floor so a slow leg still ticks (#280 §5.4). Reset on
+        // every emission; a time tick re-emits the current counters, so
+        // files_done never decreases (monotonic — #270/#279 preserved).
+        let mut last_tick = Instant::now();
+        let merge_started = Instant::now();
 
         // Pass 1: resolve file ids and intern tag ids for every entry in
         // `requested`. Doing this once avoids a second `file_id_by_hash` lookup
@@ -3334,7 +3405,7 @@ impl Db {
                 // Count even entries absent from the library so stride ticks stay
                 // proportional to entries processed (not files found).
                 interning_done += 1;
-                if interning_done % stride as u64 == 0 {
+                if interning_done % stride as u64 == 0 || last_tick.elapsed() >= tick_min_interval {
                     if let Some(ref mut p) = progress {
                         p(MergeProgress {
                             files_done: interning_done,
@@ -3343,6 +3414,7 @@ impl Db {
                             sub: MergeSub::Interning,
                         });
                     }
+                    last_tick = Instant::now();
                 }
                 continue;
             };
@@ -3360,7 +3432,7 @@ impl Db {
             }
             new_tags_by_file.insert(file_id, tag_ids);
             interning_done += 1;
-            if interning_done % stride as u64 == 0 {
+            if interning_done % stride as u64 == 0 || last_tick.elapsed() >= tick_min_interval {
                 if let Some(ref mut p) = progress {
                     p(MergeProgress {
                         files_done: interning_done,
@@ -3369,6 +3441,7 @@ impl Db {
                         sub: MergeSub::Interning,
                     });
                 }
+                last_tick = Instant::now();
             }
         }
         // Unconditional final tick for pass 1 — always fires, even if interning_done
@@ -3388,14 +3461,37 @@ impl Db {
         // Re-use the resolved file id from the first pass; fall back to a DB
         // lookup only for hashes that appeared in `hashes` but not in `entries`.
         let mut writing_done: u64 = 0;
-        for hash in hashes {
+        // Iterate resolved files in ascending file_id order for B-tree write
+        // locality on the UNIQUE(file_id,…) and idx_mappings_file_id indexes
+        // (#280 §5.3). Unresolved/absent hashes (present in `hashes` but not in
+        // `entries` or not in the library) follow in their original order and
+        // keep the file_id_by_hash fallback in the loop body; every hash is
+        // still visited exactly once, so writing_done still reaches `total`.
+        let ordered: Vec<&Hash> = {
+            let mut resolved_pairs: Vec<(i64, &Hash)> = Vec::with_capacity(resolved.len());
+            let mut unresolved: Vec<&Hash> = Vec::new();
+            for h in hashes {
+                match resolved.get(h) {
+                    Some(&fid) => resolved_pairs.push((fid, h)),
+                    None => unresolved.push(h),
+                }
+            }
+            resolved_pairs.sort_unstable_by_key(|&(fid, _)| fid);
+            let mut ordered = Vec::with_capacity(hashes.len());
+            ordered.extend(resolved_pairs.into_iter().map(|(_, h)| h));
+            ordered.extend(unresolved);
+            ordered
+        };
+        for hash in ordered {
             let file_id = match resolved.get(hash) {
                 Some(&fid) => fid,
                 None => match self.file_id_by_hash(hash)? {
                     Some(fid) => fid,
                     None => {
                         writing_done += 1;
-                        if writing_done % stride as u64 == 0 {
+                        if writing_done % stride as u64 == 0
+                            || last_tick.elapsed() >= tick_min_interval
+                        {
                             if let Some(ref mut p) = progress {
                                 p(MergeProgress {
                                     files_done: writing_done,
@@ -3403,6 +3499,32 @@ impl Db {
                                     mappings: stats.mappings,
                                     sub: MergeSub::Writing,
                                 });
+                            }
+                            last_tick = Instant::now();
+                        }
+                        // Chunked commit (#280 §5.1): end the transaction periodically so the
+                        // WAL is reclaimed by autocheckpoint + journal_size_limit (#232) and
+                        // a crash leaves a durable committed prefix (#280 §6). The boundary
+                        // falls between files, never mid-file — the committed prefix is a set
+                        // of fully-correct files.
+                        if writing_done % commit_chunk as u64 == 0 {
+                            tx.commit()?;
+                            tx = self.conn.unchecked_transaction()?;
+                            tracing::debug!(
+                                target: "db",
+                                service_id,
+                                writing_done,
+                                mappings = stats.mappings,
+                                elapsed_ms = merge_started.elapsed().as_millis() as u64,
+                                "applying pulled mappings (chunk committed)"
+                            );
+                        }
+                        // Test-only failure injection (#280 §8.1).
+                        if let Some(k) = fail_at {
+                            if writing_done == k {
+                                return Err(Error::Invalid(format!(
+                                    "injected apply failure at {k}"
+                                )));
                             }
                         }
                         continue;
@@ -3501,7 +3623,7 @@ impl Db {
             }
 
             writing_done += 1;
-            if writing_done % stride as u64 == 0 {
+            if writing_done % stride as u64 == 0 || last_tick.elapsed() >= tick_min_interval {
                 if let Some(ref mut p) = progress {
                     p(MergeProgress {
                         files_done: writing_done,
@@ -3509,6 +3631,30 @@ impl Db {
                         mappings: stats.mappings,
                         sub: MergeSub::Writing,
                     });
+                }
+                last_tick = Instant::now();
+            }
+            // Chunked commit (#280 §5.1): end the transaction periodically so the
+            // WAL is reclaimed by autocheckpoint + journal_size_limit (#232) and
+            // a crash leaves a durable committed prefix (#280 §6). The boundary
+            // falls between files, never mid-file — the committed prefix is a set
+            // of fully-correct files.
+            if writing_done % commit_chunk as u64 == 0 {
+                tx.commit()?;
+                tx = self.conn.unchecked_transaction()?;
+                tracing::debug!(
+                    target: "db",
+                    service_id,
+                    writing_done,
+                    mappings = stats.mappings,
+                    elapsed_ms = merge_started.elapsed().as_millis() as u64,
+                    "applying pulled mappings (chunk committed)"
+                );
+            }
+            // Test-only failure injection (#280 §8.1).
+            if let Some(k) = fail_at {
+                if writing_done == k {
+                    return Err(Error::Invalid(format!("injected apply failure at {k}")));
                 }
             }
         }
@@ -13094,6 +13240,9 @@ mod tests {
                 Some(domain_bit("blake3")),
                 Some(&mut |p: MergeProgress| calls.push(p)),
                 STRIDE,
+                std::time::Duration::from_secs(3600),
+                APPLY_COMMIT_CHUNK,
+                None,
             )
             .unwrap();
 
@@ -13130,6 +13279,370 @@ mod tests {
             last_w.mappings, stats.mappings,
             "final mappings match stats"
         );
+    }
+
+    /// #280 §8.3: the time floor fires a tick per item independently of the
+    /// stride. A huge stride means no stride boundary is ever hit for this
+    /// fixture; a zero interval makes every per-item site "due", so we get one
+    /// tick per item per pass, and `files_done` stays monotonic.
+    #[test]
+    fn time_tick_fires_independently_of_stride() {
+        use naiad_core::Tag;
+        let n = 6;
+        let (db, svc, hashes) = progress_fixture(n);
+        let entries: HashTagEntries = hashes
+            .iter()
+            .map(|h| (*h, vec![(Tag::parse("t:x").unwrap(), None)]))
+            .collect();
+
+        let mut calls: Vec<MergeProgress> = Vec::new();
+        db.merge_for_files_masked_stride(
+            svc,
+            &hashes,
+            &entries,
+            Some(domain_bit("blake3")),
+            Some(&mut |p: MergeProgress| calls.push(p)),
+            1_000_000,                         // huge stride: no stride tick fires
+            std::time::Duration::from_secs(0), // zero floor: every item is due
+            APPLY_COMMIT_CHUNK,
+            None,
+        )
+        .unwrap();
+
+        let interning: Vec<_> = calls
+            .iter()
+            .filter(|p| p.sub == MergeSub::Interning)
+            .collect();
+        let writing: Vec<_> = calls
+            .iter()
+            .filter(|p| p.sub == MergeSub::Writing)
+            .collect();
+
+        // One per item + one unconditional final tick per pass.
+        assert_eq!(
+            interning.len(),
+            n + 1,
+            "interning: one time tick per item + final"
+        );
+        assert_eq!(
+            writing.len(),
+            n + 1,
+            "writing: one time tick per item + final"
+        );
+
+        for w in interning.windows(2) {
+            assert!(
+                w[0].files_done <= w[1].files_done,
+                "interning monotonic under time ticks"
+            );
+        }
+        for w in writing.windows(2) {
+            assert!(
+                w[0].files_done <= w[1].files_done,
+                "writing monotonic under time ticks"
+            );
+        }
+        assert_eq!(
+            writing.last().unwrap().files_done,
+            n as u64,
+            "final done == total"
+        );
+    }
+
+    /// #280 §8.4: a huge interval + small stride reproduces today's stride-only
+    /// cadence exactly (the time floor never fires) — back-compat guard.
+    #[test]
+    fn huge_interval_is_stride_only() {
+        use naiad_core::Tag;
+        const STRIDE: usize = 4;
+        let n = 4 * STRIDE + 3; // 19 files
+        let (db, svc, hashes) = progress_fixture(n);
+        let entries: HashTagEntries = hashes
+            .iter()
+            .map(|h| (*h, vec![(Tag::parse("t:x").unwrap(), None)]))
+            .collect();
+
+        let mut calls: Vec<MergeProgress> = Vec::new();
+        db.merge_for_files_masked_stride(
+            svc,
+            &hashes,
+            &entries,
+            Some(domain_bit("blake3")),
+            Some(&mut |p: MergeProgress| calls.push(p)),
+            STRIDE,
+            std::time::Duration::from_secs(3600), // never elapses in-test
+            APPLY_COMMIT_CHUNK,
+            None,
+        )
+        .unwrap();
+
+        let interning = calls
+            .iter()
+            .filter(|p| p.sub == MergeSub::Interning)
+            .count();
+        let writing = calls.iter().filter(|p| p.sub == MergeSub::Writing).count();
+        assert_eq!(interning, 5, "4 stride + 1 final, no time ticks");
+        assert_eq!(writing, 5, "4 stride + 1 final, no time ticks");
+    }
+
+    /// #280 §8.1 (headline): a mid-merge failure after at least one chunk
+    /// boundary leaves that chunk's files durable and the rest untouched, and a
+    /// clean re-pull converges (idempotent completion). Watch this FAIL against
+    /// the single-transaction code (empty committed prefix), then PASS once
+    /// chunked commits land.
+    #[test]
+    fn committed_prefix_survives_mid_merge_failure() {
+        use naiad_core::Tag;
+        let n = 10;
+        let (db, svc, hashes) = progress_fixture(n);
+        let entries: HashTagEntries = hashes
+            .iter()
+            .enumerate()
+            .map(|(i, h)| (*h, vec![(Tag::parse(&format!("t:f{i}")).unwrap(), None)]))
+            .collect();
+
+        // Commit every 4 files; fail at writing_done == 6 (mid second chunk,
+        // after [0,4) committed). progress_fixture inserts files in hash order,
+        // so file ids ascend with the hash index — the committed prefix is
+        // hashes[0..4] both before and after the Task-4 file_id sort.
+        let res = db.merge_for_files_masked_stride(
+            svc,
+            &hashes,
+            &entries,
+            Some(domain_bit("blake3")),
+            None,
+            APPLY_PROGRESS_STRIDE,
+            std::time::Duration::from_secs(3600),
+            4,
+            Some(6),
+        );
+        assert!(res.is_err(), "injected failure must surface as Err");
+
+        for (i, hash) in hashes.iter().enumerate() {
+            let fid = db.file_id_by_hash(hash).unwrap().unwrap();
+            let tags: Vec<String> = db
+                .tags_of(fid)
+                .unwrap()
+                .iter()
+                .map(|t| t.to_string())
+                .collect();
+            if i < 4 {
+                assert_eq!(
+                    tags,
+                    vec![format!("t:f{i}")],
+                    "file {i} committed before failure"
+                );
+            } else {
+                assert_eq!(tags.len(), 0, "file {i} rolled back");
+            }
+        }
+
+        // Clean re-pull converges to every file tagged.
+        db.merge_pulled_mappings_for_files_in_domain(svc, &hashes, "blake3", &entries)
+            .unwrap();
+        for (i, hash) in hashes.iter().enumerate() {
+            let fid = db.file_id_by_hash(hash).unwrap().unwrap();
+            let tags: Vec<String> = db
+                .tags_of(fid)
+                .unwrap()
+                .iter()
+                .map(|t| t.to_string())
+                .collect();
+            assert_eq!(
+                tags,
+                vec![format!("t:f{i}")],
+                "file {i} present after re-pull"
+            );
+        }
+    }
+
+    /// #280 §8.2: chunking must not change the result. Small chunk (many
+    /// commits) vs one transaction (chunk > n) produce identical MergeStats and
+    /// identical per-file tags.
+    #[test]
+    fn chunked_commits_do_not_change_result() {
+        use naiad_core::Tag;
+        let n = 10;
+        fn entries_for(hashes: &[Hash]) -> HashTagEntries {
+            hashes
+                .iter()
+                .enumerate()
+                .map(|(i, h)| (*h, vec![(Tag::parse(&format!("t:f{i}")).unwrap(), None)]))
+                .collect()
+        }
+
+        let (db1, svc1, h1) = progress_fixture(n);
+        let e1 = entries_for(&h1);
+        let s1 = db1
+            .merge_for_files_masked_stride(
+                svc1,
+                &h1,
+                &e1,
+                Some(domain_bit("blake3")),
+                None,
+                APPLY_PROGRESS_STRIDE,
+                std::time::Duration::from_secs(3600),
+                3,
+                None,
+            )
+            .unwrap();
+
+        let (db2, svc2, h2) = progress_fixture(n);
+        let e2 = entries_for(&h2);
+        let s2 = db2
+            .merge_for_files_masked_stride(
+                svc2,
+                &h2,
+                &e2,
+                Some(domain_bit("blake3")),
+                None,
+                APPLY_PROGRESS_STRIDE,
+                std::time::Duration::from_secs(3600),
+                usize::MAX,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(s1, s2, "MergeStats identical regardless of chunking");
+        for i in 0..n {
+            let f1 = db1.file_id_by_hash(&h1[i]).unwrap().unwrap();
+            let f2 = db2.file_id_by_hash(&h2[i]).unwrap().unwrap();
+            let t1: Vec<String> = db1
+                .tags_of(f1)
+                .unwrap()
+                .iter()
+                .map(|t| t.to_string())
+                .collect();
+            let t2: Vec<String> = db2
+                .tags_of(f2)
+                .unwrap()
+                .iter()
+                .map(|t| t.to_string())
+                .collect();
+            assert_eq!(t1, t2, "file {i} tags identical");
+        }
+    }
+
+    /// #280 §8.7: the cache guard restores the prior cache_size after a
+    /// successful merge.
+    #[test]
+    fn cache_size_restored_on_success() {
+        use naiad_core::Tag;
+        let (db, svc, hashes) = progress_fixture(3);
+        let entries: HashTagEntries = hashes
+            .iter()
+            .map(|h| (*h, vec![(Tag::parse("t:x").unwrap(), None)]))
+            .collect();
+        db.merge_pulled_mappings_for_files_in_domain(svc, &hashes, "blake3", &entries)
+            .unwrap();
+        let cache_size: i64 = db
+            .conn
+            .query_row("PRAGMA cache_size", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            cache_size, -32768,
+            "cache_size restored to open-time default"
+        );
+    }
+
+    /// #280 §8.7: the guard's Drop restores cache_size even when the merge
+    /// returns Err (unwind path). Uses the Task-2 `fail_at` seam.
+    #[test]
+    fn cache_size_restored_on_error() {
+        use naiad_core::Tag;
+        let (db, svc, hashes) = progress_fixture(5);
+        let entries: HashTagEntries = hashes
+            .iter()
+            .map(|h| (*h, vec![(Tag::parse("t:x").unwrap(), None)]))
+            .collect();
+        let res = db.merge_for_files_masked_stride(
+            svc,
+            &hashes,
+            &entries,
+            Some(domain_bit("blake3")),
+            None,
+            APPLY_PROGRESS_STRIDE,
+            std::time::Duration::from_secs(3600),
+            APPLY_COMMIT_CHUNK,
+            Some(2), // fail after 2 files
+        );
+        assert!(res.is_err(), "injected failure surfaces as Err");
+        let cache_size: i64 = db
+            .conn
+            .query_row("PRAGMA cache_size", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cache_size, -32768, "cache_size restored on the unwind path");
+    }
+
+    /// #280 §8.6: the file_id sort does not change the merge result. Every file
+    /// still gets exactly its tag; MergeStats is one mapping per file.
+    #[test]
+    fn sorted_pass2_preserves_result() {
+        use naiad_core::Tag;
+        let n = 8;
+        let (db, svc, hashes) = progress_fixture(n);
+        let entries: HashTagEntries = hashes
+            .iter()
+            .enumerate()
+            .map(|(i, h)| (*h, vec![(Tag::parse(&format!("t:f{i}")).unwrap(), None)]))
+            .collect();
+        let stats = db
+            .merge_pulled_mappings_for_files_in_domain(svc, &hashes, "blake3", &entries)
+            .unwrap();
+        assert_eq!(stats.mappings, n as u64, "one mapping per file");
+        for (i, hash) in hashes.iter().enumerate() {
+            let fid = db.file_id_by_hash(hash).unwrap().unwrap();
+            let tags: Vec<String> = db
+                .tags_of(fid)
+                .unwrap()
+                .iter()
+                .map(|t| t.to_string())
+                .collect();
+            assert_eq!(
+                tags,
+                vec![format!("t:f{i}")],
+                "file {i} correct after sorted Pass 2"
+            );
+        }
+    }
+
+    /// #280 §8.6: hashes requested but absent from entries/the library go through
+    /// the trailing unresolved pass — still visited (no crash), add no mappings,
+    /// and are not counted as matched.
+    #[test]
+    fn sorted_pass2_handles_unresolved_hashes() {
+        use naiad_core::{Tag, hash_bytes};
+        let n = 4;
+        let (db, svc, hashes) = progress_fixture(n);
+        let mut with_ghost = hashes.clone();
+        with_ghost.push(hash_bytes(b"absent-from-library")); // in `hashes`, not in lib
+        let entries: HashTagEntries = hashes
+            .iter()
+            .enumerate()
+            .map(|(i, h)| (*h, vec![(Tag::parse(&format!("t:f{i}")).unwrap(), None)]))
+            .collect();
+        let stats = db
+            .merge_pulled_mappings_for_files_in_domain(svc, &with_ghost, "blake3", &entries)
+            .unwrap();
+        assert_eq!(stats.mappings, n as u64, "ghost hash adds no mappings");
+        assert_eq!(
+            stats.matched_files, n as u64,
+            "only resolvable files matched"
+        );
+        for (i, hash) in hashes.iter().enumerate() {
+            let fid = db.file_id_by_hash(hash).unwrap().unwrap();
+            let tags: Vec<String> = db
+                .tags_of(fid)
+                .unwrap()
+                .iter()
+                .map(|t| t.to_string())
+                .collect();
+            assert_eq!(
+                tags,
+                vec![format!("t:f{i}")],
+                "file {i} correct despite ghost hash"
+            );
+        }
     }
 
     /// Test 2 (#270): `progress = None` is byte-identical to the pre-#270

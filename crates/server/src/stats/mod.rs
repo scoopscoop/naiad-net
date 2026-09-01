@@ -7,6 +7,7 @@
 pub(crate) mod freshness;
 pub(crate) mod http;
 pub(crate) mod middleware;
+pub(crate) mod mod_http;
 pub(crate) mod sampler;
 pub(crate) mod store;
 pub(crate) mod users;
@@ -42,6 +43,13 @@ pub struct StatsHandle {
     /// a background recompute of the `bucket_map` count cache. `None` in all
     /// other modes so the follow-loop and the refresher are both absent.
     pub(crate) count_refresh_notify: Option<Arc<Notify>>,
+    /// The stats HTTP listener's bound address, when it actually bound.
+    ///
+    /// `None` when `StatsHttpState::open` failed or the listener bind
+    /// failed — those are tolerated, dashboard-unavailable paths (see
+    /// [`spawn_stats`]'s doc comment). Primarily for tests that bind port 0
+    /// and need the OS-assigned port back.
+    pub(crate) local_addr: Option<std::net::SocketAddr>,
 }
 
 impl StatsHandle {
@@ -62,6 +70,16 @@ impl StatsHandle {
     /// each sync pass that applied > 0 mappings.
     pub fn count_refresh_notify(&self) -> Option<Arc<Notify>> {
         self.count_refresh_notify.as_ref().map(Arc::clone)
+    }
+
+    /// The stats HTTP listener's bound address.
+    ///
+    /// `Some` only when the stats HTTP listener actually bound (`None` when
+    /// `StatsHttpState::open` failed or the listener bind failed — those
+    /// are tolerated, dashboard-unavailable paths). Primarily for tests
+    /// that bind port 0 and need the OS-assigned port back.
+    pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.local_addr
     }
 }
 
@@ -87,11 +105,20 @@ impl StatsHandle {
 ///
 /// In mirror or native mode this must be `None` so the bridge gauges are not
 /// emitted (the native gauges already reflect the correct data for those modes).
+///
+/// `mod_state` mounts the loopback moderation UI (`GET /mod` + `/api/mod/*`)
+/// onto this same stats listener when `Some` — the bound router becomes
+/// `stats_router.merge(mod_router(Arc::new(state)))`. The caller (`naiad-repo
+/// serve`) is responsible for the mount gate (spec: stats enabled + writable +
+/// loopback listen + `mod_enabled`); this function only merges what it is
+/// handed. `None` gives byte-identical behavior to before this parameter
+/// existed.
 pub async fn spawn_stats(
     cfg: &StatsConfig,
     repo_db: &Path,
     bridge_state: Option<PathBuf>,
     sidecar_path: Option<PathBuf>,
+    mod_state: Option<crate::stats::mod_http::ModHttpState>,
 ) -> Option<StatsHandle> {
     if !cfg.enabled {
         tracing::warn!(target: "stats", "stats disabled in config; stats subsystem not started");
@@ -191,12 +218,28 @@ pub async fn spawn_stats(
     // Bind the stats HTTP listener (best-effort: bind failure = dashboard
     // unavailable, samplers + middleware keep running).
     let started = Instant::now();
+    let mut local_addr: Option<std::net::SocketAddr> = None;
     match crate::stats::http::StatsHttpState::open(&cfg.db_path, started) {
         Ok(state) => {
             let state = Arc::new(state.with_users(Arc::clone(&users)));
             match tokio::net::TcpListener::bind(cfg.listen).await {
                 Ok(listener) => {
+                    local_addr = listener.local_addr().ok();
                     let router = crate::stats::http::app(state);
+                    let router = match mod_state {
+                        Some(ms) => {
+                            // Only here do we know the moderation UI actually
+                            // mounted: StatsDb::open, StatsHttpState::open, and
+                            // the listener bind all had to succeed first (each
+                            // has its own tolerant failure path above/below that
+                            // silently drops `mod_state` unused). Log here, not
+                            // at gate-decision time in main.rs, so "mounted"
+                            // never lies about a router that never got built.
+                            tracing::info!(target: "mod", "moderation UI mounted at /mod");
+                            router.merge(crate::stats::mod_http::mod_router(Arc::new(ms)))
+                        }
+                        None => router,
+                    };
                     tokio::spawn(async move {
                         if let Err(e) = axum::serve(listener, router).await {
                             tracing::warn!(
@@ -237,5 +280,6 @@ pub async fn spawn_stats(
         users,
         freshness,
         count_refresh_notify,
+        local_addr,
     })
 }

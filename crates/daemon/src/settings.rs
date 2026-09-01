@@ -55,6 +55,16 @@ const SCAFFOLD: &str = "\
 # resolved next to the database. Appends across runs. Absent = no file.
 # file = \"naiad.log\"
 
+[display]
+# Thumbnail generation size: the bounding-box edge (px) the daemon renders and
+# caches thumbnails at. Also editable live in the desktop app under Settings →
+# Display (which writes this key). Preset steps: 240 | 360 | 480 | 720. An
+# explicit --thumb-size on the daemon command line overrides this for that run;
+# otherwise this value wins, falling back to 360 when unset. Changing it applies
+# to newly generated thumbnails; use \"purge old thumbnails\" to drop stale-size
+# cache rows and reclaim space (they lazily regenerate on view).
+# thumb_size = 360
+
 [net]
 # Allow binding to a non-loopback address (e.g. 0.0.0.0 or a LAN IP), exposing
 # the library — original media, file paths, and mutating endpoints — to other
@@ -169,6 +179,22 @@ pub struct Settings {
     /// External-plugin settings (M4). Secrets are kept out of this file.
     #[serde(default)]
     pub plugins: PluginsSettings,
+    /// Display settings (thumbnail generation size) — #277.
+    #[serde(default)]
+    pub display: DisplaySettings,
+}
+
+/// Display settings in `naiad.toml`. Currently just the thumbnail *generation*
+/// size (the bounding-box edge, in px, the daemon renders and caches at).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DisplaySettings {
+    /// Thumbnail generation edge length, in px. `None` (absent) means "fall
+    /// through to the `--thumb-size` CLI flag, then the built-in default (360)".
+    /// The Settings → Display UI writes only preset values (240/360/480/720);
+    /// a hand-edit outside that set is tolerated on read (generation works at
+    /// any size — presets are a UI constraint, enforced at the write endpoint).
+    #[serde(default)]
+    pub thumb_size: Option<u32>,
 }
 
 /// External-plugin settings in `naiad.toml`.
@@ -431,6 +457,37 @@ impl SettingsStore {
         self.settings().privacy
     }
 
+    /// The current display settings (mtime-gated, same cache as `settings`).
+    #[must_use]
+    pub fn display(&self) -> DisplaySettings {
+        self.settings().display
+    }
+
+    /// Persist the thumbnail generation size to `[display] thumb_size` in
+    /// `naiad.toml`, preserving comments, key order, and unknown keys via
+    /// `toml_edit`, written atomically. Mirrors [`SettingsStore::set_hydrus`].
+    ///
+    /// # Errors
+    /// Returns an error if the existing file is not valid TOML, or the write fails.
+    pub fn set_thumb_size(&self, size: u32) -> anyhow::Result<()> {
+        let existing = std::fs::read_to_string(&self.path).unwrap_or_default();
+        let mut doc = existing
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| anyhow::anyhow!("{} is not valid TOML: {e}", self.path.display()))?;
+        // Ensure `[display]` is a standard (sectioned) table, not an inline one.
+        if !doc.get("display").is_some_and(toml_edit::Item::is_table) {
+            doc["display"] = toml_edit::Item::Table(toml_edit::Table::new());
+        }
+        doc["display"]["thumb_size"] = toml_edit::value(i64::from(size));
+        let rendered = doc.to_string();
+        self.write_atomic(&rendered)?;
+        // Refresh the cache from what we just wrote, against the new mtime.
+        let parsed = toml::from_str::<Settings>(&rendered).unwrap_or_default();
+        let mtime = self.current_mtime();
+        *self.cache.lock().expect("settings cache poisoned") = Some((mtime, parsed));
+        Ok(())
+    }
+
     /// Set the Hydrus importer config in `naiad.toml`, preserving comments, key
     /// order, and unknown keys via `toml_edit`, written atomically. `dir` `None`
     /// (or empty) clears the directory; an empty `tag_services` clears that key
@@ -683,6 +740,7 @@ mod tests {
                 privacy: PrivacySettings::default(),
                 repos: None,
                 plugins: PluginsSettings::default(),
+                display: DisplaySettings::default(),
             }
         );
     }
@@ -801,6 +859,73 @@ mod tests {
         assert_eq!(l.level, None);
         // Absent in TOML → None; treat as false.
         assert_eq!(l.console, None);
+    }
+
+    // ── display (thumbnail generation size) tests ───────────────────────────
+
+    #[test]
+    fn default_display_thumb_size_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path().join("naiad.toml"));
+        assert_eq!(store.display().thumb_size, None);
+    }
+
+    #[test]
+    fn display_thumb_size_parses_from_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("naiad.toml");
+        write_file(&path, "[display]\nthumb_size = 480\n");
+        let store = SettingsStore::new(path);
+        assert_eq!(store.display().thumb_size, Some(480));
+    }
+
+    #[test]
+    fn set_thumb_size_round_trips_and_preserves_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("naiad.toml");
+        write_file(&path, "# notes\n[log]\nlevel = \"debug\"\n");
+        let store = SettingsStore::new(path.clone());
+        store.set_thumb_size(720).unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("# notes"), "comment preserved");
+        assert!(
+            on_disk.contains("level = \"debug\""),
+            "other section preserved"
+        );
+        assert!(on_disk.contains("[display]"), "display table written");
+        assert_eq!(store.display().thumb_size, Some(720));
+        // Overwriting replaces in place — the key must appear exactly once.
+        store.set_thumb_size(240).unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            on_disk.matches("thumb_size").count(),
+            1,
+            "thumb_size must appear exactly once after an overwrite"
+        );
+        assert_eq!(store.display().thumb_size, Some(240));
+    }
+
+    #[test]
+    fn set_thumb_size_on_nonexistent_file_creates_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("naiad.toml");
+        let store = SettingsStore::new(path.clone());
+        assert!(!path.exists());
+        store.set_thumb_size(360).unwrap();
+        assert!(path.exists(), "file was created");
+        assert_eq!(store.display().thumb_size, Some(360));
+    }
+
+    #[test]
+    fn scaffold_documents_the_display_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("naiad.toml");
+        let store = SettingsStore::new(path.clone());
+        store.ensure_scaffold().unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("[display]"), "documents display section");
+        // The key is commented, so it must parse to the default (None).
+        assert_eq!(store.display().thumb_size, None);
     }
 
     #[test]

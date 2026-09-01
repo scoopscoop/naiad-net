@@ -2,7 +2,7 @@
   import { onMount, tick } from 'svelte';
   import type { BackupSummary, ImportProgress, RelationsImportSummary, RelationsProgress, RepoDto, ScanSummary, SourceImportSummary } from '../lib/types';
   import { view, LEVEL_MIN, LEVEL_MAX } from '../lib/settings.svelte';
-  import { addRepo, backup, hydrusConfig, hydrusConfigure, hydrusRelationsStream, listRepos, reattachRepo, removeRepo, setRepoQueryBits, sourceImport, sourceImportStream } from '../lib/api';
+  import { addRepo, backup, displayConfig, hydrusConfig, hydrusConfigure, hydrusRelationsStream, listRepos, purgeThumbs, reattachRepo, removeRepo, setRepoQueryBits, setThumbSize, sourceImport, sourceImportStream, type ThumbPurgeResult } from '../lib/api';
   import { crowdForBits, crowdStops, effectiveBits, bytesPerLookup, formatBytes,
            CROWD_FLOOR, SERVER_FLOOR_BITS, MAX_BITS } from '../lib/crowd';
   import { activity } from '../lib/activity.svelte';
@@ -51,6 +51,15 @@
   let backupResult = $state<BackupSummary | null>(null);
   let backupError = $state<string | null>(null);
 
+  // Display tab — thumbnail generation size (daemon-side, #277). The preset the
+  // daemon is currently generating at; fetched on mount, not localStorage'd.
+  const THUMB_SIZE_PRESETS = [240, 360, 480, 720] as const;
+  let thumbGenSize = $state(360);
+  let thumbSizeError = $state<string | null>(null);
+  let purgeBusy = $state(false);
+  let purgeResult = $state<ThumbPurgeResult | null>(null);
+  let purgeError = $state<string | null>(null);
+
   onMount(async () => {
     try {
       const cfg = await hydrusConfig();
@@ -58,6 +67,12 @@
       hydrusServices = cfg.tag_services.join(', ');
     } catch {
       // Non-fatal: leave the fields empty if the read fails (e.g. no daemon).
+    }
+    try {
+      const dcfg = await displayConfig();
+      thumbGenSize = dcfg.thumb_size;
+    } catch {
+      // Non-fatal: keep the 360 default display value if the read fails.
     }
   });
 
@@ -105,6 +120,50 @@
     const val = (e.currentTarget as HTMLSelectElement).value;
     view.thumbFit = val === 'fill' ? 'fill' : 'frame';
     markSaved();
+  }
+
+  // Thumbnail generation size is daemon-side: POST it, apply the returned value.
+  // On failure, re-read the daemon so the select never lies about what the
+  // daemon is actually generating at.
+  async function onThumbGenSize(e: Event) {
+    const size = Number((e.currentTarget as HTMLSelectElement).value);
+    thumbSizeError = null;
+    try {
+      const cfg = await setThumbSize(size);
+      thumbGenSize = cfg.thumb_size;
+      markSaved();
+    } catch (err) {
+      thumbSizeError = err instanceof Error ? err.message : String(err);
+      try {
+        thumbGenSize = (await displayConfig()).thumb_size;
+      } catch {
+        // Leave the last-known value if the re-read also fails.
+      }
+    }
+  }
+
+  // Purge deletes stale-size cache rows and incremental-vacuums; it can take a beat on a big
+  // thumbs.db, so flag busy so the button never looks idle mid-delete
+  // (CLAUDE.md "Progress & logging for long / bulk work"). Reclaimed rows lazily
+  // regenerate at the current size on next view.
+  async function runPurge() {
+    purgeBusy = true;
+    purgeResult = null;
+    purgeError = null;
+    const job = activity.begin({ label: 'Purge thumbnails', kind: 'backup' });
+    try {
+      const result = await purgeThumbs();
+      purgeResult = result;
+      job.succeed({
+        detail: `${result.rows.toLocaleString()} rows · ${(result.bytes / 1_048_576).toFixed(1)} MB`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      purgeError = msg;
+      job.fail(msg);
+    } finally {
+      purgeBusy = false;
+    }
   }
 
   function parsedServices(): number[] {
@@ -422,7 +481,7 @@
             <h3>Thumbnails</h3>
             <label
               class="row"
-              title="Fewer per row means larger tiles; at 2–3 per row thumbnails upscale past the daemon's 360px source and go soft.">
+              title={`Fewer per row means larger tiles; at 2–3 per row thumbnails upscale past the daemon's ${thumbGenSize}px source and go soft.`}>
               <span>thumbs per row</span>
               <input
                 type="number"
@@ -440,6 +499,38 @@
                 <option value="fill">fill</option>
               </select>
             </div>
+            <label
+              class="row"
+              title="The pixel size the daemon renders and caches thumbnails at. Larger is sharper when zoomed in but uses more cache space. Applies to newly generated thumbnails.">
+              <span>generation size</span>
+              <select
+                aria-label="thumbnail generation size"
+                value={thumbGenSize}
+                onchange={onThumbGenSize}>
+                {#each THUMB_SIZE_PRESETS as size (size)}
+                  <option value={size}>{size}px</option>
+                {/each}
+              </select>
+            </label>
+            {#if thumbSizeError}
+              <p class="import-error">{thumbSizeError}</p>
+            {/if}
+            <div class="row">
+              <span>drop cached thumbnails not at the current size, then reclaim the space</span>
+              <button class="action-btn" onclick={runPurge} disabled={purgeBusy}>
+                {purgeBusy ? 'Purging…' : 'Purge old thumbnails'}
+              </button>
+            </div>
+            {#if purgeResult}
+              <p class="import-result">
+                purged {purgeResult.rows.toLocaleString()} thumbnail(s), reclaimed {(
+                  purgeResult.bytes / 1_048_576
+                ).toFixed(1)} MB
+              </p>
+            {/if}
+            {#if purgeError}
+              <p class="import-error">{purgeError}</p>
+            {/if}
           </section>
           <section>
             <h3>Search</h3>

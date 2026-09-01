@@ -15,8 +15,9 @@ use naiad_netproto::{
     PROTOCOL_VERSION, PullMode, RelKind, RelationGraph, RelationSubmission, ReportRow, Submission,
     verify,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use rusqlite_migration::{Error as MigrationError, M, MigrationDefinitionError, Migrations};
+use serde::Serialize;
 
 static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
     Migrations::new(vec![
@@ -27,6 +28,9 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
             "../migrations/0004_repo_hashes_explicit_index.sql"
         )),
         M::up(include_str!("../migrations/0005_repo_meta.sql")),
+        M::up(include_str!(
+            "../migrations/0006_submissions_author_index.sql"
+        )),
     ])
 });
 
@@ -37,6 +41,24 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
 /// `build_hash_unique_index`). Using the name in one place prevents the
 /// assertion and the builder from diverging silently.
 pub(crate) const HASH_UNIQUE_INDEX: &str = "repo_hashes_hash_unique";
+
+/// Shared column list + join chain for the submissions-log row shape used by
+/// both `list_submissions` and `file_context`'s history query (the
+/// moderation feed row). Both call sites must stay in sync with
+/// `RepoStore::map_submission_row`'s positional column mapping (seq, op,
+/// hash, tag, author, origin, created_at, mapping_status, author_note,
+/// author_banned) — a query built from this const with a different column
+/// order or count will map wrong without a compile error.
+const SUBMISSIONS_FEED_SELECT: &str =
+    "SELECT s.seq, s.op, s.hash, s.tag, s.author, s.origin, s.created_at,
+            CASE m.status WHEN 0 THEN 'current' WHEN 1 THEN 'deleted' ELSE NULL END,
+            a.note,
+            COALESCE(a.banned, 0)
+     FROM submissions s
+     LEFT JOIN repo_hashes  h ON h.hash = unhex(s.hash)
+     LEFT JOIN repo_tags    t ON t.tag  = s.tag
+     LEFT JOIN repo_mappings m ON m.hash_id = h.id AND m.tag_id = t.id
+     LEFT JOIN accounts     a ON a.pubkey = s.author";
 
 /// Convenience result type for this crate.
 pub type Result<T> = anyhow::Result<T>;
@@ -147,6 +169,64 @@ pub struct AccountRow {
     pub banned: bool,
     pub created_at: i64,
     pub note: Option<String>,
+}
+
+/// One row from the signed `submissions` log, joined with the live interned
+/// mapping status and the author's account metadata — the shape the
+/// moderation UI's submissions feed and per-file history render directly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SubmissionRow {
+    /// The submissions log's own `AUTOINCREMENT` seq — a stable feed cursor.
+    pub seq: i64,
+    /// `"add"` | `"remove"`.
+    pub op: String,
+    /// Hex-encoded 32-byte file hash, as logged (not interned).
+    pub hash: String,
+    pub tag: String,
+    /// Submitter pubkey (hex).
+    pub author: String,
+    pub origin: Option<String>,
+    pub created_at: i64,
+    /// Live status of this `(hash, tag)` pair in `repo_mappings`:
+    /// `"current"` | `"deleted"` | `None` when the pair doesn't resolve
+    /// through `repo_hashes`/`repo_tags` (e.g. never interned).
+    pub mapping_status: Option<String>,
+    pub author_note: Option<String>,
+    /// `false` if the author's account row is missing (defensive; submits
+    /// auto-create accounts, so this should only happen for stale/foreign
+    /// data).
+    pub author_banned: bool,
+}
+
+/// Per-file context for the moderation UI: current tags plus full history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FileContext {
+    /// Interned status-0 tags for this hash, alphabetical. Empty (not an
+    /// error) when the hash is unknown to this repo.
+    pub current_tags: Vec<String>,
+    /// Every submissions-log row for this hash, newest first.
+    pub submissions: Vec<SubmissionRow>,
+}
+
+/// One row of the moderation UI's accounts table: an `accounts` row joined
+/// with aggregates over `submissions` (activity) and `reports` (how many
+/// open reports this account has filed as a reporter).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AccountStatsRow {
+    pub pubkey: String,
+    /// `"contributor"` | `"moderator"`.
+    pub role: String,
+    pub banned: bool,
+    pub created_at: i64,
+    pub note: Option<String>,
+    /// Total submissions authored by this account (0 for an account that
+    /// has never submitted).
+    pub submissions: i64,
+    /// `MAX(created_at)` over this account's submissions; `None` when
+    /// `submissions == 0`.
+    pub last_seen: Option<i64>,
+    /// Count of this account's reports still `status = 'open'`.
+    pub open_reports_filed: i64,
 }
 
 /// Reject databases that are not naiad repo stores before migrations run.
@@ -617,9 +697,28 @@ impl RepoStore {
     /// Returns an error if signature verification fails, the account is banned,
     /// or any statement fails.
     pub fn apply_submission(&self, sub: &Submission) -> Result<()> {
+        self.apply_submission_at(sub, now())
+    }
+
+    /// Test/tooling hook: identical to [`RepoStore::apply_submission`] but lets
+    /// the caller assert an explicit `created_at` instead of using `now()`.
+    /// Signature verification and every other invariant still apply — this
+    /// exists so tests (e.g. the moderation-UI browser harness, which needs
+    /// two `groupBatches`-distinguishable batches from the same author more
+    /// than 900s apart) can seed historical timestamps without a real
+    /// wall-clock sleep. No production HTTP handler calls this; every real
+    /// ingest path still goes through `apply_submission`/`now()`.
+    ///
+    /// Must never be called from a request handler: this back-dates an
+    /// append-only log, which is fine for seeding test fixtures but would be
+    /// a correctness/audit bug for real traffic.
+    ///
+    /// # Errors
+    /// Same as [`RepoStore::apply_submission`].
+    pub fn apply_submission_at(&self, sub: &Submission, created_at: i64) -> Result<()> {
         // Verify signature first — a bad sig must not create a phantom account.
         verify(sub)?;
-        let ts = now();
+        let ts = created_at;
         // Auto-create the account if it doesn't exist yet.  This runs outside
         // the write transaction because INSERT OR IGNORE is idempotent and the
         // account must exist before we check the banned flag.
@@ -1954,14 +2053,205 @@ impl RepoStore {
             anyhow::bail!("moderator_delete_mapping: ({hash}, {tag}) not found");
         }
         // Close all open reports for the deleted mapping (spec §3).
-        // reports table keeps hex hash / text tag — N4 (not interned).
+        // reports table keeps hex hash / text tag — N4 (not interned). The
+        // hash side is compared case-insensitively: `insert_report`/
+        // `file_context` always write lowercase hex, but the public ingest
+        // path stores a report's hash verbatim, so an uppercase-hex report
+        // must still auto-close when the (lowercase) mapping is deleted.
         tx.execute(
             "UPDATE reports SET status = 'closed'
-             WHERE hash = ?1 AND tag = ?2 AND status = 'open'",
+             WHERE hash = ?1 COLLATE NOCASE AND tag = ?2 AND status = 'open'",
             params![hash, tag],
         )?;
         tx.commit()?;
         tracing::debug!(target: "db", seq = next_seq, "moderator deleted mapping");
+        Ok(())
+    }
+
+    // ── Moderation UI queries ────────────────────────────────────────────────
+
+    /// Escape `%`, `_`, and `\` in a user-supplied substring so it binds
+    /// safely into a `LIKE '%'||?||'%' ESCAPE '\'` pattern instead of
+    /// exploding into a wildcard (or, for `_`, an accidental single-char
+    /// match) when the moderator's search text happens to contain one.
+    fn escape_like_pattern(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for c in input.chars() {
+            if matches!(c, '\\' | '%' | '_') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    /// Shared row-mapper for the submissions-log shape used by both
+    /// `list_submissions` and `file_context`'s history: the raw signed log
+    /// row joined against the live interned mapping status and the author's
+    /// account metadata.
+    fn map_submission_row(r: &Row<'_>) -> rusqlite::Result<SubmissionRow> {
+        let banned: i64 = r.get(9)?;
+        Ok(SubmissionRow {
+            seq: r.get(0)?,
+            op: r.get(1)?,
+            hash: r.get(2)?,
+            tag: r.get(3)?,
+            author: r.get(4)?,
+            origin: r.get(5)?,
+            created_at: r.get(6)?,
+            mapping_status: r.get(7)?,
+            author_note: r.get(8)?,
+            author_banned: banned != 0,
+        })
+    }
+
+    /// Paged, filtered submissions feed for the moderation UI: every signed
+    /// log row, newest first, joined with the CURRENT interned mapping
+    /// status for `(hash, tag)` and the author's account note/banned flag.
+    ///
+    /// `before_seq` is an exclusive cursor (rows with `seq < before_seq`);
+    /// `None` starts at the newest row. `author` matches the submitter
+    /// pubkey exactly; `tag_substr` is a substring match against the tag
+    /// text (wildcard/escape characters in the needle are escaped so they
+    /// bind as literal text, not `LIKE` metacharacters). The second tuple
+    /// element is `MAX(seq)` over the whole submissions log (0 when empty),
+    /// letting callers detect "have new rows landed since I last polled"
+    /// independent of the current filter.
+    ///
+    /// # Errors
+    /// Returns an error if any statement fails.
+    pub fn list_submissions(
+        &self,
+        before_seq: Option<i64>,
+        limit: usize,
+        author: Option<&str>,
+        tag_substr: Option<&str>,
+    ) -> Result<(Vec<SubmissionRow>, i64)> {
+        let escaped_tag = tag_substr.map(Self::escape_like_pattern);
+        let mut stmt = self.conn.prepare(&format!(
+            "{SUBMISSIONS_FEED_SELECT}
+             WHERE (?1 IS NULL OR s.seq < ?1)
+               AND (?2 IS NULL OR s.author = ?2)
+               AND (?3 IS NULL OR s.tag LIKE '%' || ?3 || '%' ESCAPE '\\')
+             ORDER BY s.seq DESC
+             LIMIT ?4"
+        ))?;
+        let rows = stmt
+            .query_map(
+                params![before_seq, author, escaped_tag, limit as i64],
+                Self::map_submission_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let total: i64 =
+            self.conn
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM submissions", [], |r| {
+                    r.get(0)
+                })?;
+        Ok((rows, total))
+    }
+
+    /// Per-file context for the moderation UI: the file's CURRENT tags
+    /// (status-0 interned mappings, alphabetical) plus its full submissions
+    /// history (newest first). A hash with no interned mappings and no
+    /// submissions returns an empty [`FileContext`], not an error — the
+    /// moderator may be looking up a hash from an external source that
+    /// never touched this repo.
+    ///
+    /// # Errors
+    /// Returns an error if `hash` is not valid 32-byte hex or a statement
+    /// fails.
+    pub fn file_context(&self, hash: &str) -> Result<FileContext> {
+        let hash_bytes =
+            hex::decode(hash).with_context(|| format!("file_context: invalid hash hex: {hash}"))?;
+        anyhow::ensure!(
+            hash_bytes.len() == 32,
+            "file_context: hash is not 32 bytes: {hash}"
+        );
+        // `submissions.hash` is TEXT (case-sensitive), always stored lowercase
+        // by writers. `current_tags` below binds the decoded BYTES so it's
+        // case-insensitive on input; normalize the string bound here too, or
+        // an uppercase-hex `hash` would silently return current_tags but an
+        // empty history.
+        let hash_lower = hash.to_ascii_lowercase();
+        let mut tags_stmt = self.conn.prepare(
+            "SELECT t.tag FROM repo_mappings m
+             JOIN repo_hashes h ON h.id = m.hash_id
+             JOIN repo_tags   t ON t.id = m.tag_id
+             WHERE h.hash = ?1 AND m.status = 0
+             ORDER BY t.tag",
+        )?;
+        let current_tags = tags_stmt
+            .query_map(params![hash_bytes], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut subs_stmt = self.conn.prepare(&format!(
+            "{SUBMISSIONS_FEED_SELECT}
+             WHERE s.hash = ?1
+             ORDER BY s.seq DESC"
+        ))?;
+        let submissions = subs_stmt
+            .query_map(params![hash_lower], Self::map_submission_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        Ok(FileContext {
+            current_tags,
+            submissions,
+        })
+    }
+
+    /// Every account, joined with submission activity (count + last-seen)
+    /// and open-report-filed count, for the moderation UI's accounts table.
+    ///
+    /// Accounts with zero submissions are still listed (`submissions: 0`,
+    /// `last_seen: None`) — this is a `LEFT JOIN` from `accounts`, not an
+    /// inner join over `submissions`. Ordered by `created_at`, then
+    /// `pubkey` as a tiebreak.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn list_accounts_with_stats(&self) -> Result<Vec<AccountStatsRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.pubkey, a.role, a.banned, a.created_at, a.note,
+                    COALESCE(s.n, 0), s.last_seen,
+                    COALESCE(r.n, 0)
+             FROM accounts a
+             LEFT JOIN (SELECT author, COUNT(*) AS n, MAX(created_at) AS last_seen
+                        FROM submissions GROUP BY author) s ON s.author = a.pubkey
+             LEFT JOIN (SELECT reporter_pubkey, COUNT(*) AS n
+                        FROM reports WHERE status = 'open' GROUP BY reporter_pubkey) r
+                    ON r.reporter_pubkey = a.pubkey
+             ORDER BY a.created_at, a.pubkey",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(AccountStatsRow {
+                    pubkey: r.get(0)?,
+                    role: r.get(1)?,
+                    banned: r.get::<_, i64>(2)? != 0,
+                    created_at: r.get(3)?,
+                    note: r.get(4)?,
+                    submissions: r.get(5)?,
+                    last_seen: r.get(6)?,
+                    open_reports_filed: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Set (or, with `None`, clear) the operator-local note on `pubkey`'s
+    /// account.
+    ///
+    /// # Errors
+    /// Returns an error if no such account exists or the statement fails.
+    pub fn set_account_note(&self, pubkey: &str, note: Option<&str>) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE accounts SET note = ?1 WHERE pubkey = ?2",
+            params![note, pubkey],
+        )?;
+        if n == 0 {
+            anyhow::bail!("set_account_note: account not found: {pubkey}");
+        }
         Ok(())
     }
 
@@ -2549,6 +2839,42 @@ mod tests {
         assert_eq!(open[0].tag, "series:metroid");
     }
 
+    /// An uppercase-hex report hash (as the public ingest path stores it
+    /// verbatim) must still auto-close when the moderator deletes the
+    /// mapping via its canonical lowercase hash — the `COLLATE NOCASE` on
+    /// the auto-close `UPDATE`'s hash comparison is what makes this work.
+    #[test]
+    fn moderator_delete_mapping_closes_report_with_uppercase_hex_hash() {
+        let store = RepoStore::open_in_memory().unwrap();
+        let acct = Account::generate();
+        let h = naiad_core::Hash::from_bytes([0x30; 32]);
+        let h_hex_lower = h.to_hex();
+        let h_hex_upper = h_hex_lower.to_ascii_uppercase();
+        let ts = now();
+
+        add(&store, &acct, &h, "character:samus");
+        store
+            .insert_report(&h_hex_upper, "character:samus", "reporter1", None, ts)
+            .unwrap();
+
+        store
+            .moderator_delete_mapping(&h_hex_lower, "character:samus")
+            .unwrap();
+
+        let status: String = store
+            .conn
+            .query_row(
+                "SELECT status FROM reports WHERE hash = ?1 AND tag = ?2",
+                params![h_hex_upper, "character:samus"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            status, "closed",
+            "uppercase-hex report must auto-close on lowercase-hash mapping delete"
+        );
+    }
+
     // ── Error-surface: not-found checks ───────────────────────────────────────
 
     #[test]
@@ -2586,6 +2912,242 @@ mod tests {
                 .moderator_delete_mapping("no_such_hash", "no_such_tag")
                 .is_err(),
             "moderator_delete_mapping must error when the pair is absent"
+        );
+    }
+
+    // ── Moderation UI queries: list_submissions / file_context ───────────────
+
+    #[test]
+    fn list_submissions_pages_and_joins_status() {
+        let store = RepoStore::open_in_memory().unwrap();
+        let acct = Account::generate();
+        let hashes: Vec<_> = (0..5)
+            .map(|i| hash_bytes(format!("modui-file{i}").as_bytes()))
+            .collect();
+        for h in &hashes {
+            add(&store, &acct, h, "creator:foo");
+        }
+        let (rows, total) = store.list_submissions(None, 2, None, None).unwrap();
+        assert_eq!(total, 5);
+        assert_eq!(
+            rows.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            vec![5, 4],
+            "reverse-seq order, newest first"
+        );
+        assert_eq!(rows[0].mapping_status.as_deref(), Some("current"));
+        assert_eq!(rows[0].author, acct.public_hex());
+        assert!(!rows[0].author_banned);
+
+        // Exclusive bound: before_seq=4 yields 3,2 (4 itself excluded).
+        let (rows, _) = store.list_submissions(Some(4), 2, None, None).unwrap();
+        assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![3, 2]);
+
+        // Deleting the mapping backing seq=5 (hashes[4]) flips its join.
+        store
+            .moderator_delete_mapping(&hashes[4].to_hex(), "creator:foo")
+            .unwrap();
+        let (rows, _) = store.list_submissions(None, 1, None, None).unwrap();
+        assert_eq!(rows[0].seq, 5);
+        assert_eq!(rows[0].mapping_status.as_deref(), Some("deleted"));
+    }
+
+    #[test]
+    fn list_submissions_filters_by_author_and_tag_substring() {
+        let store = RepoStore::open_in_memory().unwrap();
+        let a1 = Account::generate();
+        let a2 = Account::generate();
+        add(&store, &a1, &hash_bytes(b"modui-f1"), "creator:foo");
+        add(&store, &a2, &hash_bytes(b"modui-f2"), "character:bar");
+
+        let (rows, _) = store
+            .list_submissions(None, 10, Some(&a1.public_hex()), None)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].author, a1.public_hex());
+
+        let (rows, _) = store
+            .list_submissions(None, 10, None, Some("creator"))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tag, "creator:foo");
+    }
+
+    #[test]
+    fn list_submissions_tag_filter_escapes_percent_and_underscore() {
+        let store = RepoStore::open_in_memory().unwrap();
+        let acct = Account::generate();
+        add(&store, &acct, &hash_bytes(b"modui-g1"), "creator:100%mine");
+        add(&store, &acct, &hash_bytes(b"modui-g2"), "creator:foo");
+        add(&store, &acct, &hash_bytes(b"modui-g3"), "character:bar_baz");
+
+        // A literal '%' in the needle must match only tags containing that
+        // literal substring, not explode into a match-everything wildcard:
+        // "creator:foo" and "character:bar_baz" (no '%' in either) must be
+        // excluded even though an un-escaped '%' would match them too.
+        let (rows, _) = store
+            .list_submissions(None, 10, None, Some("100%mine"))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tag, "creator:100%mine");
+
+        // A bare '%' filter must not match every row: only the one tag that
+        // actually contains a literal '%' character.
+        let (rows, _) = store.list_submissions(None, 10, None, Some("%")).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tag, "creator:100%mine");
+
+        // A literal '_' in the needle must not act as a single-char
+        // wildcard: "character:bar_baz" matches, but nothing else does.
+        let (rows, _) = store
+            .list_submissions(None, 10, None, Some("bar_baz"))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tag, "character:bar_baz");
+    }
+
+    #[test]
+    fn file_context_returns_current_tags_and_history() {
+        let store = RepoStore::open_in_memory().unwrap();
+        let acct = Account::generate();
+        let h = hash_bytes(b"modui-ctx");
+        add(&store, &acct, &h, "character:samus");
+        add(&store, &acct, &h, "series:metroid");
+        remove_sub(&store, &acct, &h, "series:metroid");
+
+        let ctx = store.file_context(&h.to_hex()).unwrap();
+        assert_eq!(ctx.current_tags, vec!["character:samus".to_string()]);
+        assert_eq!(ctx.submissions.len(), 3, "every log row for this hash");
+        // Newest first.
+        assert_eq!(ctx.submissions[0].op, "remove");
+        assert_eq!(ctx.submissions[0].tag, "series:metroid");
+
+        // Uppercase-hex input must return the identical result: current_tags
+        // resolves via decoded bytes (already case-insensitive), but the
+        // submissions-history query binds against TEXT `s.hash`, which is
+        // always stored lowercase by writers — the lookup must normalize
+        // case itself rather than silently returning an empty history.
+        let ctx_upper = store
+            .file_context(&h.to_hex().to_ascii_uppercase())
+            .unwrap();
+        assert_eq!(ctx_upper, ctx);
+    }
+
+    #[test]
+    fn file_context_unknown_hash_returns_empty_not_error() {
+        let store = RepoStore::open_in_memory().unwrap();
+        let unknown = hash_bytes(b"never-submitted").to_hex();
+        let ctx = store
+            .file_context(&unknown)
+            .expect("unknown hash must not error");
+        assert!(ctx.current_tags.is_empty());
+        assert!(ctx.submissions.is_empty());
+    }
+
+    // ── Moderation UI queries: list_accounts_with_stats / set_account_note ───
+
+    #[test]
+    fn list_accounts_with_stats_aggregates_two_accounts_with_different_activity() {
+        let store = RepoStore::open_in_memory().unwrap();
+        let a1 = Account::generate();
+        let a2 = Account::generate();
+        add(&store, &a1, &hash_bytes(b"modui-acct1-f1"), "creator:foo");
+        add(&store, &a1, &hash_bytes(b"modui-acct1-f2"), "creator:bar");
+        add(&store, &a2, &hash_bytes(b"modui-acct2-f1"), "creator:baz");
+
+        let rows = store.list_accounts_with_stats().unwrap();
+        let r1 = rows
+            .iter()
+            .find(|r| r.pubkey == a1.public_hex())
+            .expect("a1 present");
+        assert_eq!(r1.submissions, 2, "two submissions from a1");
+        assert!(r1.last_seen.is_some());
+        assert_eq!(r1.open_reports_filed, 0);
+
+        let r2 = rows
+            .iter()
+            .find(|r| r.pubkey == a2.public_hex())
+            .expect("a2 present");
+        assert_eq!(r2.submissions, 1, "one submission from a2");
+        assert!(r2.last_seen.is_some());
+    }
+
+    #[test]
+    fn list_accounts_with_stats_includes_zero_activity_account() {
+        let store = RepoStore::open_in_memory().unwrap();
+        store
+            .ensure_account("zero-activity-pubkey", 12_345)
+            .unwrap();
+
+        let rows = store.list_accounts_with_stats().unwrap();
+        let r = rows
+            .iter()
+            .find(|r| r.pubkey == "zero-activity-pubkey")
+            .expect("zero-activity account must still be listed");
+        assert_eq!(r.submissions, 0);
+        assert_eq!(r.last_seen, None);
+        assert_eq!(r.open_reports_filed, 0);
+        assert_eq!(r.created_at, 12_345);
+    }
+
+    #[test]
+    fn list_accounts_with_stats_counts_open_reports_and_orders_by_created_at() {
+        let store = RepoStore::open_in_memory().unwrap();
+        store.ensure_account("acct-a", 100).unwrap();
+        store.ensure_account("acct-b", 200).unwrap();
+        let h = hash_bytes(b"modui-report-target");
+        let ts = now();
+
+        // acct-a files two open reports.
+        store
+            .insert_report(&h.to_hex(), "creator:foo", "acct-a", None, ts)
+            .unwrap();
+        store
+            .insert_report(&h.to_hex(), "creator:bar", "acct-a", None, ts)
+            .unwrap();
+        // acct-b files one report, then it gets closed — must not count.
+        store
+            .insert_report(&h.to_hex(), "creator:baz", "acct-b", None, ts)
+            .unwrap();
+        let open = store.open_reports().unwrap();
+        let acct_b_report_id = open.iter().find(|r| r.reporter == "acct-b").unwrap().id as i64;
+        store.close_report(acct_b_report_id).unwrap();
+
+        let rows = store.list_accounts_with_stats().unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.pubkey.as_str()).collect::<Vec<_>>(),
+            vec!["acct-a", "acct-b"],
+            "ordered by created_at ascending"
+        );
+        assert_eq!(rows[0].open_reports_filed, 2);
+        assert_eq!(
+            rows[1].open_reports_filed, 0,
+            "closed report must not count"
+        );
+    }
+
+    #[test]
+    fn set_account_note_sets_and_clears() {
+        let store = RepoStore::open_in_memory().unwrap();
+        store.ensure_account("note-acct", 1).unwrap();
+
+        store
+            .set_account_note("note-acct", Some("flagged for review"))
+            .unwrap();
+        assert_eq!(
+            store.account("note-acct").unwrap().unwrap().note,
+            Some("flagged for review".to_string())
+        );
+
+        store.set_account_note("note-acct", None).unwrap();
+        assert_eq!(store.account("note-acct").unwrap().unwrap().note, None);
+    }
+
+    #[test]
+    fn set_account_note_errors_on_unknown_pubkey() {
+        let store = RepoStore::open_in_memory().unwrap();
+        assert!(
+            store.set_account_note("unknown_pubkey", Some("x")).is_err(),
+            "set_account_note must error on unknown pubkey"
         );
     }
 
@@ -3425,6 +3987,84 @@ mod tests {
         );
     }
 
+    /// `apply_submission_at` must stamp both the submissions-log row AND the
+    /// auto-created account with the SAME caller-supplied `created_at` — not
+    /// `now()` for one and the explicit value for the other. Exercises the
+    /// browser harness's exact use case: seeding a historical timestamp
+    /// without a real wall-clock sleep.
+    #[test]
+    fn apply_submission_at_stamps_submission_and_new_account_consistently() {
+        let store = RepoStore::open_in_memory().unwrap();
+        let acct = Account::generate();
+        let h = hash_bytes(b"apply-submission-at-file");
+        let tag = Tag::parse("character:samus").unwrap();
+        let past_ts: i64 = 1_000_000; // an arbitrary, clearly-not-`now()` past timestamp
+
+        let sub = acct.sign(Op::Add, &h, &tag);
+        store.apply_submission_at(&sub, past_ts).unwrap();
+
+        let submitted_at: i64 = store
+            .conn
+            .query_row(
+                "SELECT created_at FROM submissions WHERE hash = ?1 AND tag = ?2",
+                rusqlite::params![h.to_hex(), tag.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            submitted_at, past_ts,
+            "submissions.created_at must be the explicit created_at, not now()"
+        );
+
+        let account_row = store
+            .account(&acct.public_hex())
+            .unwrap()
+            .expect("account auto-created by the first submission");
+        assert_eq!(
+            account_row.created_at, past_ts,
+            "the account row created by this first submission must ALSO be stamped with the \
+             passed created_at, not now() — apply_submission_at must be internally consistent"
+        );
+    }
+
+    /// A banned author's submission must still fail through `apply_submission_at`
+    /// exactly as it does through `apply_submission` — back-dating must not
+    /// bypass the ban check.
+    #[test]
+    fn apply_submission_at_rejects_banned_author() {
+        let store = RepoStore::open_in_memory().unwrap();
+        let acct = Account::generate();
+        let h = hash_bytes(b"apply-submission-at-banned-file");
+        // First submission (via the normal path) auto-creates the account.
+        add(&store, &acct, &h, "character:samus");
+        store.set_banned(&acct.public_hex(), true).unwrap();
+
+        let sub = acct.sign(Op::Add, &h, &Tag::parse("series:metroid").unwrap());
+        assert!(
+            store.apply_submission_at(&sub, 1_000_000).is_err(),
+            "banned key must be rejected through apply_submission_at too"
+        );
+    }
+
+    /// A submission with a signature that no longer matches its (tampered)
+    /// payload must still be rejected through `apply_submission_at` — the
+    /// `_at` variant must not skip signature verification.
+    #[test]
+    fn apply_submission_at_rejects_bad_signature() {
+        let store = RepoStore::open_in_memory().unwrap();
+        let acct = Account::generate();
+        let h = hash_bytes(b"apply-submission-at-tampered-file");
+        let mut sub = acct.sign(Op::Add, &h, &Tag::parse("character:samus").unwrap());
+        // Tamper the tag after signing so the signature no longer verifies,
+        // without touching the signature bytes themselves.
+        sub.tag = Tag::parse("character:not-samus").unwrap().to_string();
+
+        assert!(
+            store.apply_submission_at(&sub, 1_000_000).is_err(),
+            "a tampered (bad-signature) submission must be rejected through apply_submission_at too"
+        );
+    }
+
     /// (d) A mixed echo/real batch keeps seq monotone and dense:
     /// cursor advances by exactly the number of real changes.
     #[test]
@@ -4023,8 +4663,9 @@ mod tests {
     /// survive verbatim, and repo_mappings joins must still resolve.
     ///
     /// Approach: apply 0001..0003 via raw rusqlite (set user_version=3), insert
-    /// rows with explicit ids (including a gap), then call to_latest so only
-    /// 0004 runs, and assert ids/hashes/joins are unchanged.
+    /// rows with explicit ids (including a gap), then call to_latest so the
+    /// remaining migrations (0004+) run, and assert ids/hashes/joins are
+    /// unchanged.
     #[test]
     fn migration_0004_preserves_hash_ids_and_mappings_joins() {
         let dir = tempfile::tempdir().unwrap();

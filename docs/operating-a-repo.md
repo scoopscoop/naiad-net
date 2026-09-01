@@ -152,6 +152,11 @@ raw IPs are never written to disk.
 - `db_path` — path for the stats database. Relative paths resolve beside the
   repo DB. Default `stats.db`. Delete the file to reset all history. Env:
   `NAIAD_REPO_STATS_DB`.
+- `mod_enabled` — enable the loopback moderation UI (`/mod`), which rides
+  this same stats listener. Default `true`. Env: `NAIAD_REPO_MOD_ENABLED`
+  (note: this name intentionally breaks the `NAIAD_REPO_STATS_*` prefix
+  convention above — the moderation UI is a distinct feature that happens to
+  share the stats listener, not a stats setting).
 
 Access from a remote machine via SSH tunnel:
 `ssh -L 9092:localhost:9092 <host>`, then open `http://localhost:9092`.
@@ -174,6 +179,76 @@ The dashboard's unique-users charts show completed UTC hour/day windows as
 solid columns plus the in-progress window as a dimmed column ("so far"
 counts are live from memory; v0.3.77+). Counts reset on restart — the
 in-progress window's set is memory-only by design.
+
+**The moderation UI (v0.3.93+):**
+
+Alongside the stats dashboard, the same loopback listener can also serve a
+small moderation web page at `GET /mod`, backed by JSON endpoints under
+`/api/mod/*`. It shows incoming submissions, per-file tag/submission history,
+account activity, and the open report queue, and lets a moderator batch-delete
+mappings, ban an account, dismiss a report, or set an account note — without
+reaching for the CLI commands in [Reports and moderation](#reports-and-moderation)
+below. It mounts on the **stats** listener, never on the main serving port
+that answers `/repo/*`.
+
+The mount is gated: `/mod` and `/api/mod/*` only come up when **all** of the
+following hold at startup —
+
+1. `[stats].enabled` is `true` (the stats listener is up at all).
+2. `[stats].mod_enabled` is `true` (see the key above; default `true`).
+3. The repo is serving **writable**, i.e. not read-only — a snapshot or
+   sidecar-only deployment running read-only serving never gets a `/mod`
+   mount, since moderation writes need a writable native domain.
+4. The stats listener is actually bound to loopback (`127.0.0.0/8` or `::1`).
+5. `[stats].allow_non_loopback` is **not** set. Setting `allow_non_loopback`
+   disables the moderation UI outright, even if the listener still happens to
+   be bound to `127.0.0.1` — opting the stats port into non-loopback-capable
+   binding is treated as declaring it untrusted-network-reachable, and
+   moderation writes must never ride that.
+
+If any check fails, `/mod` and `/api/mod/*` simply don't mount (a 404, same
+as any other unmounted route) and the server logs one line explaining why. No
+check ever blocks startup or affects the main `/repo/*` listener — **a
+moderation-UI failure or absence never affects serving.**
+
+On top of the mount gate, every `/mod` and `/api/mod/*` request must also
+carry a local `Host` header (`127.0.0.1`, `localhost`, or `[::1]`, with or
+without a port) — anything else gets a 403. This is DNS-rebinding hardening:
+without it, a hostile page in the moderator's browser could resolve a domain
+name to 127.0.0.1 and issue same-origin writes against the mount just because
+it's loopback-reachable. This is also why tunnelling in over SSH should use a
+local forward (`ssh -L`, as below) rather than a remote/dynamic one — it's
+what makes the browser address `localhost` in the first place.
+
+Reach it the same way as the stats dashboard, over an SSH tunnel:
+
+```
+ssh -L 9092:127.0.0.1:9092 user@host
+```
+
+then browse to `http://127.0.0.1:9092/mod`.
+
+**File link-out buttons (`LINK_TEMPLATES`):** the per-file expand panel in
+`/mod` can show one-click link-out buttons next to each file's hash — e.g. a
+button that opens the file in some other tool this deployment already runs.
+It ships empty (`const LINK_TEMPLATES = [];`), so no buttons appear until an
+operator configures it. There's no config-file or env-var knob for this — the
+list lives in the page's embedded JS source
+(`crates/server/src/stats/mod_page.html`), which is compiled into the binary
+via `include_str!`, so customizing it means editing that file and rebuilding.
+Each entry is `{ label, url }`; `url` may contain the literal string `{hash}`
+one or more times, and every occurrence is replaced with the file's full
+64-char lowercase hex hash before the button opens. Example, pointing at a
+local Hydrus client's file lookup:
+
+```js
+const LINK_TEMPLATES = [
+  { label: "hydrus", url: "http://127.0.0.1:45869/gui/canvases/show?hash={hash}" },
+];
+```
+
+That URL is illustrative, not a supported integration — adapt it (or add
+further entries) to whatever internal tool is useful for this deployment.
 
 ### Environment variables
 
@@ -204,6 +279,7 @@ All names use the `NAIAD_REPO_` prefix that `NAIAD_REPO_BRIDGE_*` established.
 | `NAIAD_REPO_STATS_LISTEN` | Stats dashboard bind address (`IP:port`) | — | `[stats].listen` |
 | `NAIAD_REPO_STATS_ALLOW_NON_LOOPBACK` | Permit non-loopback stats bind (`true`/`false`) | — | `[stats].allow_non_loopback` |
 | `NAIAD_REPO_STATS_DB` | Stats database path | — | `[stats].db_path` |
+| `NAIAD_REPO_MOD_ENABLED` | Enable the loopback moderation UI (`true`/`false`) | — | `[stats].mod_enabled` |
 
 Notes:
 - `RUST_LOG` takes the top spot in the log-level ladder: `RUST_LOG` →

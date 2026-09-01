@@ -1,0 +1,983 @@
+<!--naiad-mod-page-->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>naiad-repo moderation</title>
+<style>
+:root {
+  --ink-900: #151310;
+  --ink-850: #1c1a18;
+  --ink-800: #232019;
+  --line:    #332e26;
+  --accent:  #a9b6e0;
+  --ink-fg:  #d8d2c8;
+  --ink-dim: #8a8378;
+  --cat-2xx: #a6ccae;
+  --cat-3xx: #c4b8a8;
+  --cat-4xx: #e6cd93;
+  --cat-5xx: #e2a0ac;
+}
+html,body {
+  background: var(--ink-900);
+  color: var(--ink-fg);
+  font: 12px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  margin: 0;
+}
+* { box-sizing: border-box; }
+.wrap { max-width: 1100px; margin: 0 auto; padding: 24px 20px 60px; }
+h1 { font-size: 14px; font-weight: 600; letter-spacing: .02em; margin: 0 0 4px; }
+.marker {
+  font-size: 10px; font-weight: 600; letter-spacing: .1em;
+  text-transform: uppercase; color: var(--accent); margin: 20px 0 8px;
+}
+.panel { background: var(--ink-800); border: 1px solid var(--line); border-radius: 6px; padding: 16px; }
+.nav-row { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 16px; flex-wrap: wrap; gap: 8px; }
+
+/* top-level view switch, same shape as stats' .rangebar */
+.rangebar { display: inline-flex; border: 1px solid var(--line); border-radius: 5px; overflow: hidden; }
+.rangebar button {
+  background: transparent; color: var(--ink-dim); border: 0;
+  border-right: 1px solid var(--line); padding: 5px 14px;
+  font: inherit; cursor: pointer; font-size: 11px;
+}
+.rangebar button:last-child { border-right: 0; }
+.rangebar button.active { background: var(--accent); color: var(--ink-900); font-weight: 600; }
+.rangebar button:hover:not(.active) { color: var(--ink-fg); }
+
+button {
+  font: inherit; cursor: pointer;
+}
+.btn {
+  background: var(--ink-900); color: var(--accent); border: 1px solid var(--line);
+  border-radius: 6px; padding: 4px 10px; font-size: 11px;
+}
+.btn:hover:not(:disabled) { border-color: var(--accent); }
+.btn:disabled { opacity: .5; cursor: default; }
+.btn.danger { color: var(--cat-5xx); }
+.btn.ghost {
+  background: transparent; border: 0; color: var(--ink-dim); padding: 2px 6px; font-size: 11px;
+}
+.btn.ghost:hover:not(:disabled) { color: var(--accent); }
+.btn.small { padding: 2px 8px; font-size: 10px; }
+
+input[type=text] {
+  background: var(--ink-900); color: var(--ink-fg); border: 1px solid var(--line);
+  border-radius: 6px; padding: 5px 9px; font: inherit; font-size: 11px;
+}
+input[type=text]:focus { outline: none; border-color: var(--accent); }
+
+.error-strip {
+  display: none; background: var(--cat-5xx); color: var(--ink-900); font-weight: 600;
+  padding: 8px 14px; border-radius: 6px; margin-bottom: 14px; font-size: 11px;
+  white-space: pre-wrap; word-break: break-word;
+}
+.error-strip.on { display: block; }
+
+.pill {
+  display: none; position: fixed; top: 18px; left: 50%; transform: translateX(-50%);
+  background: var(--accent); color: var(--ink-900); font-weight: 600; font-size: 11px;
+  padding: 7px 16px; border-radius: 8px; cursor: pointer; z-index: 30;
+  box-shadow: 0 8px 24px rgba(0,0,0,.4);
+}
+.pill.on { display: block; }
+
+.filter-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; }
+.filter-bar input[type=text] { min-width: 160px; }
+.filter-bar label { display: flex; align-items: center; gap: 5px; color: var(--ink-dim); font-size: 11px; }
+.chip {
+  display: inline-flex; align-items: center; gap: 5px; background: var(--ink-900);
+  border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; font-size: 10.5px;
+  color: var(--ink-dim);
+}
+.chip button { background: none; border: 0; color: var(--ink-dim); font: inherit; padding: 0; line-height: 1; }
+.chip button:hover { color: var(--accent); }
+
+.view { display: none; }
+.view.on { display: block; }
+
+.nodata { color: var(--ink-dim); font-style: italic; font-size: 11px; padding: 10px 0; }
+
+/* ── feed groups / rows ─────────────────────────────────────────────────*/
+.group { border: 1px solid var(--line); border-radius: 6px; margin-bottom: 10px; overflow: hidden; }
+.group-header {
+  display: flex; align-items: center; gap: 10px; padding: 8px 12px;
+  background: var(--ink-800); cursor: pointer; font-size: 11px;
+}
+.group-header .author-link { color: var(--accent); cursor: pointer; }
+.group-header .author-link:hover { text-decoration: underline; }
+.group-header .meta { color: var(--ink-dim); }
+.group-header .spacer { flex: 1; }
+.group-body { display: none; }
+.group-body.open { display: block; }
+.row {
+  display: flex; align-items: center; gap: 10px; padding: 6px 12px;
+  border-top: 1px solid var(--line); font-size: 11px;
+}
+.row .op { width: 12px; text-align: center; color: var(--cat-2xx); font-weight: 600; }
+.row .op.remove { color: var(--cat-5xx); }
+.row .tag { flex: 1; cursor: pointer; }
+.row .tag:hover { color: var(--accent); }
+/* .hash is also used, unscoped, for the accounts table's copyable pubkey */
+.hash { color: var(--ink-dim); cursor: pointer; }
+.hash:hover { color: var(--accent); }
+.row .time { color: var(--ink-dim); width: 70px; text-align: right; }
+.row.struck .tag, .row.struck .hash { text-decoration: line-through; color: var(--ink-dim); }
+.file-panel { display: none; background: var(--ink-900); padding: 10px 14px; border-top: 1px solid var(--line); font-size: 11px; }
+.file-panel.open { display: block; }
+.file-panel .tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.file-panel .tags span { background: var(--ink-800); border: 1px solid var(--line); border-radius: 6px; padding: 2px 7px; }
+.file-panel .hashrow { display: flex; align-items: center; gap: 8px; margin: 6px 0; word-break: break-all; }
+.file-panel .links { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+
+/* ── tables (reports / accounts) ────────────────────────────────────────*/
+.mod-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.mod-table th {
+  color: var(--ink-dim); font-size: 10px; letter-spacing: .08em; text-transform: uppercase;
+  text-align: left; padding: 4px 8px 4px 0; border-bottom: 1px solid var(--line); font-weight: 500;
+}
+.mod-table td { padding: 6px 8px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+.mod-table tr:last-child td { border-bottom: 0; }
+.mod-table .actions { display: flex; gap: 6px; }
+.note-edit { display: flex; gap: 6px; align-items: center; }
+.badge { border-radius: 6px; padding: 1px 7px; font-size: 10px; border: 1px solid var(--line); color: var(--ink-dim); }
+.badge.banned { color: var(--cat-5xx); border-color: var(--cat-5xx); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="nav-row">
+    <h1>naiad-repo — moderation</h1>
+    <div class="rangebar" id="view-switch">
+      <button data-v="feed" class="active">Feed</button>
+      <button data-v="reports">Reports</button>
+      <button data-v="accounts">Accounts</button>
+    </div>
+  </div>
+
+  <div class="error-strip" id="error-strip"></div>
+  <div class="pill" id="new-pill">new submissions — click to load</div>
+
+  <div class="view on" id="view-feed"></div>
+  <div class="view" id="view-reports"></div>
+  <div class="view" id="view-accounts"></div>
+</div>
+<script>
+"use strict";
+
+/* ── operator-configurable link-outs ─────────────────────────────────────
+ * Shown as buttons in the per-file expand panel. Empty by default — fill in
+ * with whatever internal tools this deployment wants one click away (a file
+ * store proxy, a dedupe checker, …). "{hash}" is substituted with the raw
+ * 64-char hex hash via url.replace("{hash}", hash). Example:
+ *   { label: "open file", url: "http://localhost:9091/files/{hash}" }
+ */
+const LINK_TEMPLATES = [];
+
+/* ── pure batching (unit-testable in isolation; no DOM access) ──────────── */
+// Groups consecutive rows (rows must already be newest-first, as the API
+// returns them) by same author with < gapSecs between adjacent timestamps.
+// `id` is a plain sequential ordinal (position in the returned array) —
+// deterministic and pure, but only unique WITHIN one groupBatches() call.
+// It's used for DOM-level identity within a single render pass (dataset
+// keys, FEED.groups.find lookups). It is NOT stable across a refetch (the
+// same batch can land at a different index next time), so cross-refetch
+// state (which groups the moderator left expanded) is keyed separately, on
+// author + the group's first row's `seq` — seq is server-assigned, unique,
+// and never changes for a given row.
+function groupBatches(rows, gapSecs) {
+  gapSecs = gapSecs == null ? 900 : gapSecs;
+  var groups = [];
+  var cur = null;
+  (rows || []).forEach(function (row) {
+    var joins = cur &&
+      cur.author === row.author &&
+      Math.abs(cur.rows[cur.rows.length - 1].created_at - row.created_at) < gapSecs;
+    if (joins) {
+      cur.rows.push(row);
+      cur.files.add(row.hash);
+      if (row.created_at < cur.start) cur.start = row.created_at;
+      if (row.created_at > cur.end) cur.end = row.created_at;
+    } else {
+      cur = {
+        id: groups.length,
+        // firstSeq: the group's original opening row's seq — invariant even
+        // through the hideHandled filter's Object.assign copy (unlike
+        // rows[0], which changes if that row gets filtered out).
+        firstSeq: row.seq,
+        author: row.author,
+        rows: [row],
+        files: new Set([row.hash]),
+        start: row.created_at,
+        end: row.created_at,
+      };
+      groups.push(cur);
+    }
+  });
+  return groups;
+}
+
+/* ── formatting ───────────────────────────────────────────────────────────*/
+// HTML-escapes for both text-node and quoted-attribute contexts — every
+// string interpolated into an innerHTML template in this file (tags,
+// hashes, pubkeys, and free-text operator notes) goes through this, since
+// several call sites embed the result inside a "…" attribute value.
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function short(s, n) {
+  s = String(s == null ? "" : s);
+  return s.length > n ? s.slice(0, n) : s;
+}
+function fmtRel(ts) {
+  if (ts == null) return "—";
+  var d = Math.floor(Date.now() / 1000) - ts;
+  if (d < 0) d = 0;
+  if (d < 60) return d + "s ago";
+  if (d < 3600) return Math.floor(d / 60) + "m ago";
+  if (d < 86400) return Math.floor(d / 3600) + "h ago";
+  return Math.floor(d / 86400) + "d ago";
+}
+function fmtDuration(s) {
+  s = Math.floor(s || 0);
+  if (s < 60) return s + "s";
+  if (s < 3600) return Math.floor(s / 60) + "m";
+  return Math.floor(s / 3600) + "h" + Math.floor((s % 3600) / 60) + "m";
+}
+function fmtSpan(start, end) {
+  var base = fmtRel(end);
+  return end > start ? base + " (" + fmtDuration(end - start) + " span)" : base;
+}
+
+/* ── clipboard, with a fallback for contexts where the Clipboard API is
+ * unavailable (plain http off localhost) ──────────────────────────────── */
+function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).catch(function () { fallbackCopy(text); });
+  } else {
+    fallbackCopy(text);
+  }
+}
+function fallbackCopy(text) {
+  var ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  try { document.execCommand("copy"); } catch (e) { /* best effort */ }
+  document.body.removeChild(ta);
+}
+function copyButton(text, title) {
+  var b = document.createElement("button");
+  b.className = "btn ghost small";
+  b.type = "button";
+  b.textContent = "copy";
+  b.title = title || "copy to clipboard";
+  b.addEventListener("click", function (ev) {
+    ev.stopPropagation();
+    copyText(text);
+    b.textContent = "copied";
+    setTimeout(function () { b.textContent = "copy"; }, 1200);
+  });
+  return b;
+}
+
+/* ── error strip ──────────────────────────────────────────────────────────*/
+var errorStrip = document.getElementById("error-strip");
+function showError(msg) {
+  errorStrip.textContent = msg;
+  errorStrip.classList.add("on");
+}
+function clearError() {
+  errorStrip.classList.remove("on");
+  errorStrip.textContent = "";
+}
+
+/* ── fetch helpers ────────────────────────────────────────────────────────
+ * Every failure (network error, non-2xx) shows the server's plain-text body
+ * verbatim in the error strip and rethrows, so callers can bail out of
+ * whatever render/action they were doing without duplicating error UI. */
+async function fetchJSON(url, opts) {
+  var res;
+  try {
+    res = await fetch(url, opts);
+  } catch (e) {
+    showError("network error: " + e.message);
+    throw e;
+  }
+  var bodyText = await res.text();
+  if (!res.ok) {
+    showError(bodyText || ("HTTP " + res.status));
+    throw new Error(bodyText || ("HTTP " + res.status));
+  }
+  clearError();
+  if (!bodyText) return null;
+  try {
+    return JSON.parse(bodyText);
+  } catch (e) {
+    showError("bad JSON from server: " + e.message);
+    throw e;
+  }
+}
+function postJSON(url, body) {
+  return fetchJSON(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+/* ── disable a button (or a whole group of buttons) while an async action
+ * is in flight; always re-enables, success or failure ─────────────────── */
+async function withBusy(el, fn) {
+  var els = el instanceof Element ? [el] : Array.prototype.slice.call(el);
+  els.forEach(function (b) { b.disabled = true; });
+  try {
+    return await fn();
+  } finally {
+    els.forEach(function (b) { b.disabled = false; });
+  }
+}
+
+/* ── moderation actions ───────────────────────────────────────────────────
+ * Every action posts, then the caller refetches the affected view from the
+ * server — there is no locally-trusted optimistic state anywhere below. */
+function doDelete(pairs) {
+  return postJSON("/api/mod/delete", { pairs: pairs });
+}
+
+// Shared by every doDelete call site: `/api/mod/delete` replies 200 as soon
+// as the batch itself was well-formed, even when individual pairs came back
+// "not_found" or "error" (already gone, a store error, …) — a bare
+// `.then(reload)` on the raw POST would silently treat that as full
+// success. Every caller inspects the batch's outcomes through here and
+// shows an inline summary in the (existing) error strip when any pair
+// didn't come back "deleted".
+//
+// Must run AFTER the caller's own post-delete reload
+// (reloadFeedPreservingDepth / loadReports), not before: every successful
+// fetch clears the error strip (fetchJSON's clearError()), so showing this
+// first would just have the reload's own fetch immediately wipe it.
+function reportDeleteOutcome(resp) {
+  var results = (resp && resp.results) || [];
+  var failed = results.filter(function (r) { return r.outcome !== "deleted"; });
+  if (failed.length === 0) return;
+  var detail = failed
+    .map(function (r) { return r.tag + " (" + r.outcome + ")"; })
+    .join(", ");
+  showError(failed.length + " of " + results.length + " not deleted: " + detail);
+}
+function doBan(pubkey, banned) {
+  return postJSON("/api/mod/ban", { pubkey: pubkey, banned: banned });
+}
+function doDismiss(reportId) {
+  return postJSON("/api/mod/dismiss", { report_id: reportId });
+}
+function doNote(pubkey, note) {
+  return postJSON("/api/mod/account-note", { pubkey: pubkey, note: note });
+}
+
+/* ── top-level view switch ────────────────────────────────────────────────*/
+var VIEWS = ["feed", "reports", "accounts"];
+var currentView = "feed";
+function switchView(v) {
+  currentView = v;
+  document.querySelectorAll("#view-switch button").forEach(function (b) {
+    b.classList.toggle("active", b.dataset.v === v);
+  });
+  VIEWS.forEach(function (name) {
+    document.getElementById("view-" + name).classList.toggle("on", name === v);
+  });
+  if (v === "reports") loadReports();
+  if (v === "accounts") loadAccounts();
+  if (v === "feed" && FEED.groups.length === 0) loadFeed({ reset: true });
+}
+document.getElementById("view-switch").addEventListener("click", function (ev) {
+  var btn = ev.target.closest("button");
+  if (!btn) return;
+  switchView(btn.dataset.v);
+});
+
+/* ══ Feed ═══════════════════════════════════════════════════════════════ */
+var FEED = {
+  rows: [],
+  groups: [],
+  loading: false,
+  pendingReload: null, // Promise queued when a reload is requested while a load is already in flight; created lazily so concurrent callers share it, resolved (success OR failure) once the drained reload settles — see reloadFeedPreservingDepth
+  pendingReloadResolve: null, // resolver for pendingReload; always both-null or both-set together
+  exhausted: false,
+  filters: { author: "", q: "", hideHandled: false },
+  newestSeq: null,
+  oldestSeq: null,
+  pollTimer: null,
+  expanded: {}, // "hash|tag" -> true, tracks which rows have their file panel open
+  filePanelCache: {}, // hash -> FileContext (cleared on any write)
+  openGroups: {}, // "author|firstRowSeq" -> true, survives a refetch/re-render
+};
+
+function mountFeedView() {
+  var host = document.getElementById("view-feed");
+  host.innerHTML =
+    '<div class="marker">Feed</div>' +
+    '<div class="filter-bar" id="feed-filters">' +
+      '<input type="text" id="f-author" placeholder="author pubkey…" />' +
+      '<input type="text" id="f-q" placeholder="tag contains…" />' +
+      '<label><input type="checkbox" id="f-hide-handled" /> hide handled</label>' +
+      '<button class="btn small" type="button" id="f-clear">clear filters</button>' +
+    "</div>" +
+    '<div id="feed-active-filters"></div>' +
+    '<div id="feed-groups"><div class="nodata">loading…</div></div>' +
+    '<div id="feed-sentinel" style="height:1px;"></div>';
+
+  document.getElementById("f-author").addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter") { FEED.filters.author = ev.target.value.trim(); loadFeed({ reset: true }); }
+  });
+  document.getElementById("f-q").addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter") { FEED.filters.q = ev.target.value.trim(); loadFeed({ reset: true }); }
+  });
+  document.getElementById("f-hide-handled").addEventListener("change", function (ev) {
+    FEED.filters.hideHandled = ev.target.checked;
+    renderFeedGroups();
+  });
+  document.getElementById("f-clear").addEventListener("click", function () {
+    FEED.filters = { author: "", q: "", hideHandled: false };
+    document.getElementById("f-author").value = "";
+    document.getElementById("f-q").value = "";
+    document.getElementById("f-hide-handled").checked = false;
+    loadFeed({ reset: true });
+  });
+
+  // Delegated click handling — bound once, survives every re-render.
+  document.getElementById("feed-groups").addEventListener("click", onFeedGroupsClick);
+
+  // Infinite scroll: load the next page once the sentinel nears the viewport.
+  new IntersectionObserver(function (entries) {
+    if (entries[0].isIntersecting) loadFeed({ reset: false });
+  }, { rootMargin: "400px" }).observe(document.getElementById("feed-sentinel"));
+
+  document.getElementById("new-pill").addEventListener("click", function () {
+    document.getElementById("new-pill").classList.remove("on");
+    loadFeed({ reset: true });
+  });
+
+  FEED.pollTimer = setInterval(pollFeed, 30000);
+}
+
+function feedQueryUrl(beforeSeq, limit) {
+  var p = new URLSearchParams();
+  p.set("limit", String(limit || 200));
+  if (beforeSeq != null) p.set("before_seq", String(beforeSeq));
+  if (FEED.filters.author) p.set("author", FEED.filters.author);
+  if (FEED.filters.q) p.set("q", FEED.filters.q);
+  return "/api/mod/submissions?" + p.toString();
+}
+
+async function loadFeed(opts) {
+  if (FEED.loading) return;
+  if (!opts.reset && FEED.exhausted) return;
+  FEED.loading = true;
+  try {
+    var beforeSeq = opts.reset ? null : FEED.oldestSeq;
+    var j = await fetchJSON(feedQueryUrl(beforeSeq, 200));
+    if (!j) return;
+    var rows = j.rows || [];
+    if (opts.reset) {
+      FEED.rows = rows;
+      FEED.exhausted = false;
+    } else {
+      FEED.rows = FEED.rows.concat(rows);
+    }
+    if (rows.length === 0 && !opts.reset) FEED.exhausted = true;
+    if (rows.length < 200) FEED.exhausted = true;
+    if (FEED.rows.length > 0) {
+      FEED.newestSeq = FEED.rows[0].seq;
+      FEED.oldestSeq = FEED.rows[FEED.rows.length - 1].seq;
+    }
+    FEED.groups = groupBatches(FEED.rows, 900);
+    renderFeedGroups();
+  } catch (e) {
+    // error strip already populated by fetchJSON
+  } finally {
+    FEED.loading = false;
+    if (FEED.pendingReload) {
+      var resolvePending = FEED.pendingReloadResolve;
+      FEED.pendingReload = null; // clear before recursing, or a reload queued during
+      FEED.pendingReloadResolve = null; // the drained reload would resolve the stale promise
+      reloadFeedPreservingDepth().then(resolvePending, resolvePending); // resolve on failure too — callers must never hang
+    }
+  }
+}
+
+// Post-write refetch that keeps whatever infinite-scroll depth was already
+// loaded, instead of snapping back to page 1 like a plain loadFeed({reset:
+// true}) would: re-requests from the top with limit = current row count
+// (clamped to the server's 1..=1000 range), then re-groups the same window.
+// A moderator who scrolled 3 pages deep and deletes a row stays 3 pages
+// deep afterward. FEED.openGroups (see groupBatches/openGroupKey) is what
+// keeps expanded groups open across this rebuild; this only preserves scroll
+// depth. If the previously-loaded depth exceeded 1000 rows, the excess is
+// dropped — the server itself never returns more than 1000 rows in one call.
+// If a loadFeed or another reloadFeedPreservingDepth is already in flight,
+// this doesn't fire immediately — it lazily creates FEED.pendingReload (a
+// shared promise, so every concurrent caller awaits the same queued run) and
+// returns it; the finally block of whichever load is in flight drains the
+// queue, runs the real reload, and resolves that promise — on success OR
+// failure, so no caller ever hangs on a rejected refetch. This is why
+// callers may safely `.then()` off this function's return value even when a
+// reload was queued rather than run immediately: e.g. doDelete's call sites
+// chain `reloadFeedPreservingDepth().then(() => reportDeleteOutcome(resp))`
+// and rely on that continuation running strictly after the real refetch
+// lands, not before it (see the contract comment above doDelete). Without
+// the queue resolving only once real work finishes, a delete/ban that lands
+// mid-scroll would either have its post-write refetch silently dropped, or
+// let `reportDeleteOutcome` fire early and have the still-pending refetch's
+// own success wipe the per-pair delete-failure strip it just wrote.
+async function reloadFeedPreservingDepth() {
+  if (FEED.loading) {
+    if (!FEED.pendingReload) {
+      FEED.pendingReload = new Promise(function (resolve) {
+        FEED.pendingReloadResolve = resolve;
+      });
+    }
+    return FEED.pendingReload;
+  }
+  var limit = Math.min(Math.max(FEED.rows.length, 200), 1000);
+  FEED.loading = true;
+  try {
+    var j = await fetchJSON(feedQueryUrl(null, limit));
+    if (!j) return;
+    var rows = j.rows || [];
+    FEED.rows = rows;
+    FEED.exhausted = rows.length < limit;
+    if (FEED.rows.length > 0) {
+      FEED.newestSeq = FEED.rows[0].seq;
+      FEED.oldestSeq = FEED.rows[FEED.rows.length - 1].seq;
+    }
+    FEED.groups = groupBatches(FEED.rows, 900);
+    renderFeedGroups();
+  } catch (e) {
+    // error strip already populated by fetchJSON
+  } finally {
+    FEED.loading = false;
+    if (FEED.pendingReload) {
+      var resolvePending = FEED.pendingReloadResolve;
+      FEED.pendingReload = null; // clear before recursing, or a reload queued during
+      FEED.pendingReloadResolve = null; // the drained reload would resolve the stale promise
+      reloadFeedPreservingDepth().then(resolvePending, resolvePending); // resolve on failure too — callers must never hang
+    }
+  }
+}
+
+async function pollFeed() {
+  // Only bail on "not looking at the feed" — NOT on FEED.newestSeq == null,
+  // which is also true on a freshly-opened, still-empty repo. Bailing there
+  // meant the pill could never appear for the very first submission to land.
+  if (currentView !== "feed") return;
+  try {
+    var p = new URLSearchParams();
+    p.set("limit", "1");
+    if (FEED.filters.author) p.set("author", FEED.filters.author);
+    if (FEED.filters.q) p.set("q", FEED.filters.q);
+    var res = await fetch("/api/mod/submissions?" + p.toString());
+    if (!res.ok) return; // silent — the poll must never fight the error strip
+    var j = await res.json();
+    var rows = j.rows || [];
+    var baseline = FEED.newestSeq === null ? 0 : FEED.newestSeq;
+    if (rows.length > 0 && rows[0].seq > baseline) {
+      document.getElementById("new-pill").classList.add("on");
+    }
+  } catch (e) { /* poll failures are silent; the next tick tries again */ }
+}
+
+// DOM-scoped identity for ONE render pass: `id` is a plain array-position
+// ordinal, unique within FEED.groups right now (see groupBatches), so
+// FEED.groups.find(gr => groupKey(gr) === dataset.key) always resolves the
+// exact group that was rendered — no author/timestamp collision risk.
+// Preserved by the hideHandled filter's Object.assign copy (it never
+// overrides `id`).
+function groupKey(g) { return String(g.id); }
+
+// Cross-refetch identity: survives a full reload where groupBatches reruns
+// and ordinals can shift. Keyed on the group's opening row's `seq`, which
+// the server never reuses or changes — used only for FEED.openGroups
+// (persisting which groups a moderator left expanded across a refetch).
+function openGroupKey(g) { return g.author + "|" + g.firstSeq; }
+
+function renderFeedGroups() {
+  var host = document.getElementById("feed-groups");
+  var groups = FEED.groups
+    .map(function (g) {
+      if (!FEED.filters.hideHandled) return g;
+      var live = g.rows.filter(function (r) { return r.mapping_status === "current"; });
+      if (live.length === 0) return null;
+      return Object.assign({}, g, { rows: live, files: new Set(live.map(function (r) { return r.hash; })) });
+    })
+    .filter(Boolean);
+  if (groups.length === 0) {
+    host.innerHTML = '<div class="nodata">no submissions match the current filters</div>';
+    return;
+  }
+  host.innerHTML = groups.map(renderGroup).join("");
+  restoreOpenFilePanels();
+}
+
+function renderGroup(g) {
+  var key = groupKey(g);
+  var okey = openGroupKey(g);
+  var open = !!FEED.openGroups[okey];
+  var label = esc(short(g.rows[0].author_note || g.author, 12));
+  var files = g.files.size;
+  var liveCount = g.rows.filter(function (r) { return r.mapping_status === "current"; }).length;
+  var rowsHtml = g.rows.map(function (r) { return renderRow(r); }).join("");
+  return (
+    '<div class="group" data-key="' + esc(key) + '">' +
+      '<div class="group-header" data-key="' + esc(key) + '" data-okey="' + esc(okey) + '">' +
+        '<span class="author-link" data-author="' + esc(g.author) + '">' + label + "</span>" +
+        '<span class="meta">' + g.rows.length + " tags · " + files + " files · " + esc(fmtSpan(g.start, g.end)) + "</span>" +
+        '<span class="spacer"></span>' +
+        '<button type="button" class="btn small ban-btn" data-author="' + esc(g.author) + '">ban author</button>' +
+        (liveCount > 0
+          ? '<button type="button" class="btn small danger del-batch-btn" data-key="' + esc(key) + '">delete all (' + liveCount + ")</button>"
+          : "") +
+      "</div>" +
+      '<div class="group-body' + (open ? " open" : "") + '" data-key="' + esc(key) + '">' + rowsHtml + "</div>" +
+    "</div>"
+  );
+}
+
+function rowKey(r) { return r.hash + "|" + r.tag; }
+
+function renderRow(r) {
+  var rk = rowKey(r);
+  var struck = r.mapping_status && r.mapping_status !== "current";
+  var opGlyph = r.op === "remove" ? "−" : "+";
+  var open = !!FEED.expanded[rk];
+  return (
+    '<div class="row' + (struck ? " struck" : "") + '" data-hash="' + esc(r.hash) + '" data-tag="' + esc(r.tag) + '">' +
+      '<span class="op' + (r.op === "remove" ? " remove" : "") + '">' + opGlyph + "</span>" +
+      '<span class="tag expand-toggle" title="expand">' + esc(r.tag) + "</span>" +
+      '<span class="hash copy-hash" data-hash="' + esc(r.hash) + '" title="click to copy full hash">' + esc(short(r.hash, 12)) + "</span>" +
+      '<span class="time">' + esc(fmtRel(r.created_at)) + "</span>" +
+      '<button type="button" class="btn ghost small expand-toggle expand-btn">' + (open ? "▾" : "▸") + "</button>" +
+      (struck ? "" : '<button type="button" class="btn ghost small danger del-row-btn">delete</button>') +
+    "</div>" +
+    '<div class="file-panel' + (open ? " open" : "") + '" data-hash="' + esc(r.hash) + '" data-tag="' + esc(r.tag) + '"></div>'
+  );
+}
+
+// Fills in any file panels the user had left open across a re-render (the
+// group markup is rebuilt wholesale on every renderFeedGroups() call).
+function restoreOpenFilePanels() {
+  Object.keys(FEED.expanded).forEach(function (rk) {
+    if (!FEED.expanded[rk]) return;
+    var idx = rk.indexOf("|");
+    var hash = rk.slice(0, idx), tag = rk.slice(idx + 1);
+    var panel = document.querySelector('.file-panel[data-hash="' + CSS.escape(hash) + '"][data-tag="' + CSS.escape(tag) + '"]');
+    if (panel) fillFilePanel(panel, hash, tag);
+  });
+}
+
+async function fillFilePanel(panel, hash, tag) {
+  panel.innerHTML = '<span class="nodata">loading…</span>';
+  var ctx = FEED.filePanelCache[hash];
+  if (!ctx) {
+    try {
+      ctx = await fetchJSON("/api/mod/file?hash=" + encodeURIComponent(hash));
+      FEED.filePanelCache[hash] = ctx;
+    } catch (e) {
+      panel.innerHTML = '<span class="nodata">failed to load file context</span>';
+      return;
+    }
+  }
+  var others = (ctx.current_tags || []).filter(function (t) { return t !== tag; });
+  var tagsHtml = others.length
+    ? others.map(function (t) { return "<span>" + esc(t) + "</span>"; }).join("")
+    : '<span class="nodata" style="padding:0;">no other current tags</span>';
+  panel.innerHTML =
+    '<div class="marker" style="margin:0 0 4px;">other current tags</div>' +
+    '<div class="tags">' + tagsHtml + "</div>" +
+    '<div class="hashrow"><code></code></div>' +
+    '<div class="links"></div>';
+  panel.querySelector(".hashrow code").textContent = hash;
+  panel.querySelector(".hashrow").appendChild(copyButton(hash, "copy full hash"));
+  var linksHost = panel.querySelector(".links");
+  LINK_TEMPLATES.forEach(function (t) {
+    var a = document.createElement("a");
+    a.className = "btn small";
+    a.href = t.url.split("{hash}").join(hash); // ES5-safe global replace — a template may reference {hash} more than once
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.textContent = t.label;
+    linksHost.appendChild(a);
+  });
+}
+
+function onFeedGroupsClick(ev) {
+  var t = ev.target;
+
+  var copyHash = t.closest(".copy-hash");
+  if (copyHash) { copyText(copyHash.dataset.hash); return; }
+
+  var authorLink = t.closest(".author-link");
+  if (authorLink) {
+    FEED.filters.author = authorLink.dataset.author;
+    document.getElementById("f-author").value = authorLink.dataset.author;
+    loadFeed({ reset: true });
+    return;
+  }
+
+  var banBtn = t.closest(".ban-btn");
+  if (banBtn) {
+    var author = banBtn.dataset.author;
+    if (!confirm("Ban author " + author + "?")) return;
+    withBusy(banBtn, function () {
+      return doBan(author, true).then(reloadFeedPreservingDepth).catch(function () {});
+    });
+    return;
+  }
+
+  var delBatchBtn = t.closest(".del-batch-btn");
+  if (delBatchBtn) {
+    var g = FEED.groups.find(function (gr) { return groupKey(gr) === delBatchBtn.dataset.key; });
+    if (!g) return;
+    var pairs = g.rows
+      .filter(function (r) { return r.mapping_status === "current"; })
+      .map(function (r) { return { hash: r.hash, tag: r.tag }; });
+    if (pairs.length === 0) return;
+    if (!confirm("Delete " + pairs.length + " tag(s) from this batch?")) return;
+    withBusy(delBatchBtn, function () {
+      return doDelete(pairs)
+        .then(function (resp) {
+          FEED.filePanelCache = {};
+          return reloadFeedPreservingDepth().then(function () { reportDeleteOutcome(resp); });
+        })
+        .catch(function () {});
+    });
+    return;
+  }
+
+  var delRowBtn = t.closest(".del-row-btn");
+  if (delRowBtn) {
+    var row = delRowBtn.closest(".row");
+    withBusy(delRowBtn, function () {
+      return doDelete([{ hash: row.dataset.hash, tag: row.dataset.tag }])
+        .then(function (resp) {
+          FEED.filePanelCache = {};
+          return reloadFeedPreservingDepth().then(function () { reportDeleteOutcome(resp); });
+        })
+        .catch(function () {});
+    });
+    return;
+  }
+
+  var expandToggle = t.closest(".expand-toggle");
+  if (expandToggle) {
+    var rowEl = expandToggle.closest(".row");
+    var rk = rowEl.dataset.hash + "|" + rowEl.dataset.tag;
+    FEED.expanded[rk] = !FEED.expanded[rk];
+    var panel = rowEl.nextElementSibling;
+    panel.classList.toggle("open", FEED.expanded[rk]);
+    var btn = rowEl.querySelector(".expand-btn");
+    if (btn) btn.textContent = FEED.expanded[rk] ? "▾" : "▸";
+    if (FEED.expanded[rk]) fillFilePanel(panel, rowEl.dataset.hash, rowEl.dataset.tag);
+    return;
+  }
+
+  var header = t.closest(".group-header");
+  if (header) {
+    var okey = header.dataset.okey;
+    FEED.openGroups[okey] = !FEED.openGroups[okey];
+    // Scoped to this header's own .group, not a document-wide lookup — two
+    // groups can never share a data-key within one render pass now that
+    // groupKey() is the array-position ordinal, but staying scoped is both
+    // cheaper and removes any dependence on that invariant holding.
+    var body = header.closest(".group").querySelector(".group-body");
+    if (body) body.classList.toggle("open", FEED.openGroups[okey]);
+    return;
+  }
+}
+
+/* ══ Reports ═══════════════════════════════════════════════════════════ */
+function mountReportsView() {
+  var host = document.getElementById("view-reports");
+  host.innerHTML = '<div class="marker">Reports</div><div id="reports-body"><div class="nodata">loading…</div></div>';
+  document.getElementById("reports-body").addEventListener("click", onReportsClick);
+}
+
+async function loadReports() {
+  try {
+    var j = await fetchJSON("/api/mod/reports");
+    renderReports((j && j.rows) || []);
+  } catch (e) { /* error strip already shown */ }
+}
+
+function renderReports(rows) {
+  var host = document.getElementById("reports-body");
+  if (rows.length === 0) {
+    host.innerHTML = '<div class="nodata">no open reports</div>';
+    return;
+  }
+  var body = rows.map(function (r) {
+    return (
+      "<tr data-id=\"" + r.id + "\" data-hash=\"" + esc(r.hash) + "\" data-tag=\"" + esc(r.tag) + "\">" +
+        "<td>" + esc(short(r.hash, 12)) + "</td>" +
+        "<td>" + esc(r.tag) + "</td>" +
+        "<td>" + esc(short(r.reporter, 12)) + "</td>" +
+        "<td>" + esc(r.note || "—") + "</td>" +
+        "<td>" + esc(fmtRel(r.created_at)) + "</td>" +
+        "<td class=\"actions\">" +
+          '<button type="button" class="btn small danger del-mapping-btn">delete mapping</button>' +
+          '<button type="button" class="btn small dismiss-btn">dismiss</button>' +
+        "</td>" +
+      "</tr>"
+    );
+  }).join("");
+  host.innerHTML =
+    '<table class="mod-table"><thead><tr>' +
+      "<th>Hash</th><th>Tag</th><th>Reporter</th><th>Note</th><th>Age</th><th>Actions</th>" +
+    "</tr></thead><tbody>" + body + "</tbody></table>";
+}
+
+function onReportsClick(ev) {
+  var t = ev.target;
+  var row = t.closest("tr");
+  if (!row) return;
+
+  var delBtn = t.closest(".del-mapping-btn");
+  if (delBtn) {
+    withBusy(delBtn, function () {
+      return doDelete([{ hash: row.dataset.hash, tag: row.dataset.tag }])
+        .then(function (resp) {
+          return loadReports().then(function () { reportDeleteOutcome(resp); });
+        })
+        .catch(function () {});
+    });
+    return;
+  }
+  var dismissBtn = t.closest(".dismiss-btn");
+  if (dismissBtn) {
+    withBusy(dismissBtn, function () {
+      return doDismiss(Number(row.dataset.id)).then(loadReports).catch(function () {});
+    });
+    return;
+  }
+}
+
+/* ══ Accounts ══════════════════════════════════════════════════════════ */
+function mountAccountsView() {
+  var host = document.getElementById("view-accounts");
+  host.innerHTML = '<div class="marker">Accounts</div><div id="accounts-body"><div class="nodata">loading…</div></div>';
+  document.getElementById("accounts-body").addEventListener("click", onAccountsClick);
+  document.getElementById("accounts-body").addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter" && ev.target.classList.contains("note-input")) {
+      ev.target.blur();
+    }
+  });
+  document.getElementById("accounts-body").addEventListener("blur", function (ev) {
+    if (ev.target.classList && ev.target.classList.contains("note-input")) commitNote(ev.target);
+  }, true);
+}
+
+async function loadAccounts() {
+  try {
+    var j = await fetchJSON("/api/mod/accounts");
+    renderAccounts((j && j.rows) || []);
+  } catch (e) { /* error strip already shown */ }
+}
+
+function renderAccounts(rows) {
+  var host = document.getElementById("accounts-body");
+  if (rows.length === 0) {
+    host.innerHTML = '<div class="nodata">no accounts yet</div>';
+    return;
+  }
+  var body = rows.map(function (a) {
+    var noteText = a.note == null ? "" : a.note;
+    return (
+      "<tr data-pubkey=\"" + esc(a.pubkey) + "\">" +
+        "<td><span class=\"hash copy-hash\" data-hash=\"" + esc(a.pubkey) + "\" title=\"click to copy full pubkey\">" +
+          esc(short(a.pubkey, 12)) + "</span></td>" +
+        "<td>" + esc(a.role) + (a.banned ? ' <span class="badge banned">banned</span>' : "") + "</td>" +
+        "<td>" + a.submissions + "</td>" +
+        "<td>" + esc(fmtRel(a.last_seen)) + "</td>" +
+        '<td class="note-cell"><span class="note-view" title="click to edit">' + esc(noteText || "—") + "</span></td>" +
+        '<td class="actions">' +
+          '<button type="button" class="btn small ' + (a.banned ? "" : "danger") + ' ban-toggle-btn">' + (a.banned ? "unban" : "ban") + "</button>" +
+          '<button type="button" class="btn small view-feed-btn">view feed</button>' +
+        "</td>" +
+      "</tr>"
+    );
+  }).join("");
+  host.innerHTML =
+    '<table class="mod-table"><thead><tr>' +
+      "<th>Pubkey</th><th>Role</th><th>Submissions</th><th>Last seen</th><th>Note</th><th>Actions</th>" +
+    "</tr></thead><tbody>" + body + "</tbody></table>";
+}
+
+function commitNote(input) {
+  var cell = input.closest(".note-cell");
+  var row = input.closest("tr");
+  var value = input.value.trim();
+  withBusy(input, function () {
+    return doNote(row.dataset.pubkey, value === "" ? null : value)
+      .then(loadAccounts)
+      .catch(function () {
+        cell.innerHTML = '<span class="note-view" title="click to edit">' + esc(value || "—") + "</span>";
+      });
+  });
+}
+
+function onAccountsClick(ev) {
+  var t = ev.target;
+
+  var copyHash = t.closest(".copy-hash");
+  if (copyHash) { copyText(copyHash.dataset.hash); return; }
+
+  var noteView = t.closest(".note-view");
+  if (noteView) {
+    var cell = noteView.closest(".note-cell");
+    var current = noteView.textContent === "—" ? "" : noteView.textContent;
+    cell.innerHTML = '<input type="text" class="note-input" value="' + esc(current) + '" />';
+    var inp = cell.querySelector("input");
+    inp.focus();
+    inp.select();
+    return;
+  }
+
+  var row = t.closest("tr");
+  if (!row) return;
+
+  var banBtn = t.closest(".ban-toggle-btn");
+  if (banBtn) {
+    var wantBanned = banBtn.textContent.trim() === "ban";
+    if (wantBanned && !confirm("Ban account " + row.dataset.pubkey + "?")) return;
+    withBusy(banBtn, function () {
+      return doBan(row.dataset.pubkey, wantBanned).then(loadAccounts).catch(function () {});
+    });
+    return;
+  }
+
+  var viewFeedBtn = t.closest(".view-feed-btn");
+  if (viewFeedBtn) {
+    FEED.filters.author = row.dataset.pubkey;
+    switchView("feed");
+    var input = document.getElementById("f-author");
+    if (input) input.value = row.dataset.pubkey;
+    loadFeed({ reset: true });
+    return;
+  }
+}
+
+/* ══ init ══════════════════════════════════════════════════════════════ */
+mountFeedView();
+mountReportsView();
+mountAccountsView();
+loadFeed({ reset: true });
+</script>
+</body>
+</html>
+

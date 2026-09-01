@@ -73,6 +73,8 @@ pub const DEFAULT_STATS_LISTEN: &str = "127.0.0.1:9092";
 pub const DEFAULT_STATS_ALLOW_NON_LOOPBACK: bool = false;
 /// Default stats DB filename; a relative path resolves beside the repo db.
 pub const DEFAULT_STATS_DB: &str = "stats.db";
+/// Default: the loopback moderation UI is enabled. Env: `NAIAD_REPO_MOD_ENABLED`.
+pub const DEFAULT_MOD_ENABLED: bool = true;
 
 /// Which backend serves a repo's added SHA-256 domain (design §Decision).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
@@ -209,13 +211,17 @@ pub const SCAFFOLD: &str = "\
 # Env: NAIAD_REPO_STATS_LISTEN
 # listen = \"127.0.0.1:9092\"
 # Escape hatch: permit a non-loopback listen address. Leave false unless you
-# deliberately front the stats port behind your own access control.
+# deliberately front the stats port behind your own access control. Setting
+# this to true also disables the moderation UI, even on a loopback bind.
 # Env: NAIAD_REPO_STATS_ALLOW_NON_LOOPBACK
 # allow_non_loopback = false
 # stats.db path. A relative path resolves beside the repository database.
 # Delete the file to reset all history (rollback is trivial).
 # Env: NAIAD_REPO_STATS_DB
 # db_path = \"stats.db\"
+# Enable the loopback moderation UI riding the stats listener.
+# Env: NAIAD_REPO_MOD_ENABLED
+# mod_enabled = true
 
 [log]
 # Log filter: trace | debug | info | warn | error. RUST_LOG beats NAIAD_REPO_LOG_LEVEL beats this.
@@ -410,6 +416,9 @@ pub struct StatsSettings {
     /// `stats.db` path; a relative path resolves beside the repo db. Absent = `"stats.db"`.
     #[serde(default)]
     pub db_path: Option<String>,
+    /// Enable the loopback moderation UI riding the stats listener. Absent = `true`.
+    #[serde(default)]
+    pub mod_enabled: Option<bool>,
 }
 
 /// The settings-file path beside a database file: `<db dir>/repo.toml`.
@@ -1316,6 +1325,8 @@ pub struct StatsConfig {
     pub allow_non_loopback: bool,
     /// Resolved `stats.db` path (already `resolve_beside_db`-applied).
     pub db_path: PathBuf,
+    /// Enable the loopback moderation UI riding the stats listener.
+    pub mod_enabled: bool,
 }
 
 /// Resolve `[stats]` with precedence env > file > default. `getenv` is
@@ -1326,9 +1337,14 @@ pub struct StatsConfig {
 /// `allow_non_loopback` is fatal (unless `enabled = false`, which skips the
 /// guard entirely).
 ///
+/// Also resolves `mod_enabled` (the loopback moderation UI, mounted on this
+/// same stats listener) with the same env > file > default precedence, via
+/// `NAIAD_REPO_MOD_ENABLED` -- deliberately breaking the `NAIAD_REPO_STATS_*`
+/// prefix convention per spec. A malformed value is likewise fatal.
+///
 /// # Errors
-/// Returns `Err` on a malformed `LISTEN`/`ENABLED`/`ALLOW_NON_LOOPBACK` value,
-/// or when the loopback guard trips.
+/// Returns `Err` on a malformed `LISTEN`/`ENABLED`/`ALLOW_NON_LOOPBACK`/
+/// `MOD_ENABLED` value, or when the loopback guard trips.
 pub fn resolve_stats(
     file: &StatsSettings,
     db_path: &Path,
@@ -1380,6 +1396,18 @@ pub fn resolve_stats(
         .unwrap_or_else(|| DEFAULT_STATS_DB.to_owned());
     let resolved_db = resolve_beside_db(db_path, &db_raw);
 
+    let mod_enabled = match env_present(&getenv, "NAIAD_REPO_MOD_ENABLED") {
+        Some(s) if s.trim().is_empty() => file.mod_enabled.unwrap_or(DEFAULT_MOD_ENABLED),
+        Some(s) => parse_env_bool(&s).ok_or_else(|| {
+            anyhow::anyhow!(
+                "NAIAD_REPO_MOD_ENABLED: invalid value {:?} \
+                 (expected true/false, 1/0, yes/no, on/off)",
+                s.trim()
+            )
+        })?,
+        None => file.mod_enabled.unwrap_or(DEFAULT_MOD_ENABLED),
+    };
+
     // Loopback guard: a stats port that is accidentally world-reachable is
     // exactly the failure this feature must not have. Skip entirely when disabled.
     if enabled && !listen.ip().is_loopback() && !allow_non_loopback {
@@ -1396,6 +1424,7 @@ pub fn resolve_stats(
         listen,
         allow_non_loopback,
         db_path: resolved_db,
+        mod_enabled,
     })
 }
 
@@ -2824,6 +2853,7 @@ mod tests {
             listen: Some("127.0.0.1:9092".parse().unwrap()),
             allow_non_loopback: None,
             db_path: Some("file.db".into()),
+            mod_enabled: None,
         };
         let env = |k: &str| match k {
             "NAIAD_REPO_STATS_LISTEN" => Some("127.0.0.1:7000".to_string()),
@@ -2954,11 +2984,52 @@ mod tests {
     }
 
     #[test]
+    fn resolve_stats_mod_enabled_defaults_true() {
+        let cfg = resolve_stats(&StatsSettings::default(), Path::new("/srv/repo.db"), |_| {
+            None
+        })
+        .unwrap();
+        assert!(cfg.mod_enabled);
+    }
+
+    #[test]
+    fn resolve_stats_mod_enabled_file_false() {
+        let s = StatsSettings {
+            mod_enabled: Some(false),
+            ..Default::default()
+        };
+        let cfg = resolve_stats(&s, Path::new("/srv/repo.db"), |_| None).unwrap();
+        assert!(!cfg.mod_enabled);
+    }
+
+    #[test]
+    fn resolve_stats_mod_enabled_env_beats_file() {
+        let s = StatsSettings {
+            mod_enabled: Some(false),
+            ..Default::default()
+        };
+        let cfg = resolve_stats(&s, Path::new("/srv/repo.db"), |k| {
+            (k == "NAIAD_REPO_MOD_ENABLED").then(|| "true".to_owned())
+        })
+        .unwrap();
+        assert!(cfg.mod_enabled);
+    }
+
+    #[test]
+    fn resolve_stats_mod_enabled_malformed_env_fatal() {
+        let err = resolve_stats(&StatsSettings::default(), Path::new("/srv/repo.db"), |k| {
+            (k == "NAIAD_REPO_MOD_ENABLED").then(|| "yep".to_owned())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("NAIAD_REPO_MOD_ENABLED"), "{err}");
+    }
+
+    #[test]
     fn stats_section_parses_from_toml() {
         let d = dir();
         std::fs::write(
             d.path().join("repo.toml"),
-            "[stats]\nenabled = false\nlisten = \"127.0.0.1:9093\"\nallow_non_loopback = false\ndb_path = \"my-stats.db\"\n",
+            "[stats]\nenabled = false\nlisten = \"127.0.0.1:9093\"\nallow_non_loopback = false\ndb_path = \"my-stats.db\"\nmod_enabled = false\n",
         )
         .unwrap();
         let (s, ignored) = load(&d.path().join("repo.db")).expect("load");
@@ -2966,6 +3037,7 @@ mod tests {
         assert_eq!(s.stats.listen, Some("127.0.0.1:9093".parse().unwrap()));
         assert_eq!(s.stats.allow_non_loopback, Some(false));
         assert_eq!(s.stats.db_path.as_deref(), Some("my-stats.db"));
+        assert_eq!(s.stats.mod_enabled, Some(false));
         assert!(ignored.is_empty(), "no unknown keys: {ignored:?}");
     }
 

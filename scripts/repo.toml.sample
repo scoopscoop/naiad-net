@@ -90,13 +90,17 @@
 # Env: NAIAD_REPO_STATS_LISTEN
 # listen = "127.0.0.1:9092"
 # Escape hatch: permit a non-loopback listen address. Leave false unless you
-# deliberately front the stats port behind your own access control.
+# deliberately front the stats port behind your own access control. Setting
+# this to true also disables the moderation UI, even on a loopback bind.
 # Env: NAIAD_REPO_STATS_ALLOW_NON_LOOPBACK
 # allow_non_loopback = false
 # stats.db path. A relative path resolves beside the repository database.
 # Delete the file to reset all history (rollback is trivial).
 # Env: NAIAD_REPO_STATS_DB
 # db_path = "stats.db"
+# Enable the loopback moderation UI riding the stats listener.
+# Env: NAIAD_REPO_MOD_ENABLED
+# mod_enabled = true
 
 [log]
 # Log filter: trace | debug | info | warn | error. RUST_LOG beats NAIAD_REPO_LOG_LEVEL beats this.

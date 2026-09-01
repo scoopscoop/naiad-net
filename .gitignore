@@ -74,3 +74,6 @@ test-output/
 .lavish/
 node_modules/
 __pycache__/
+
+# Impeccable hook cache (machine-local side effect)
+.impeccable/hook.cache.json
