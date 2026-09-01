@@ -35,10 +35,10 @@ use std::time::{Duration, Instant};
 
 use naiad_core::{Tag, hash_bytes};
 use naiad_netproto::{Account, Op, PROTOCOL_VERSION, REPO_SNAPSHOT, RepoClient, Report};
-use naiad_server::settings::StatsConfig;
+use naiad_server::settings::ModConfig;
 use naiad_server::{
-    ModHttpState, RepoStore, StatsDb, StatsHttpState, app, mod_gate, mod_router, spawn_stats,
-    stats_http_app,
+    ModHttpState, RepoStore, StatsDb, StatsHttpState, app, mod_gate, mod_router, spawn_mod,
+    spawn_stats, stats_http_app,
 };
 
 // ── Harness: real-socket composition ────────────────────────────────────────────
@@ -61,29 +61,27 @@ async fn spawn_main(shared: Arc<Mutex<RepoStore>>) -> String {
     format!("http://{addr}")
 }
 
-/// Bind the stats+moderation listener on a second `127.0.0.1:0` socket,
-/// mirroring `stats/mod.rs::spawn_stats`'s production composition exactly:
-/// the stats router (`stats_http_app`) is always mounted; `mod_router` is
-/// merged onto it **only when `mod_gate(&cfg, read_only)` returns `Ok(())`**.
-/// `mount_intended` drives `cfg.mod_enabled` — the one gate field these tests
-/// toggle — so the merge decision on the wire comes from the real gate
-/// function, not a test-side `if`. `reader` and `writer` are the same `Arc`
+/// Bind a stats listener and optionally a mod listener on separate `127.0.0.1:0`
+/// sockets. The stats router is always mounted; `mod_router` is mounted on its
+/// **own** listener only when `mod_gate(&mod_cfg, read_only)` returns `Ok(())`.
+/// `mount_intended` drives `mod_cfg.enabled` — the one gate field these tests
+/// toggle — so the gate decision on the wire comes from the real gate function,
+/// not a test-side `if`. `reader` and `writer` are the same `Arc`
 /// (an in-memory `RepoStore` cannot be reopened read-only from a second
-/// connection — same convention as `mod_http.rs`'s
-/// `router_over`/`router_and_store` helpers).
+/// connection — same convention as `mod_http.rs`'s helpers).
 ///
-/// Returns `(base_url, stats_dir)`: the caller must hold `stats_dir` for the
-/// listener's lifetime — `StatsHttpState` keeps a read-only connection open
-/// against the `stats.db` file inside it.
-async fn spawn_mod(
+/// Returns `(mod_base_url, stats_dir)`: the caller must hold `stats_dir` for
+/// the listener's lifetime — `StatsHttpState` keeps a read-only connection
+/// open against the `stats.db` file inside it. When the mod gate denies,
+/// `mod_base_url` points to the stats listener (so the caller can still assert
+/// that `GET /` serves the stats dashboard while `/mod` 404s).
+async fn spawn_mod_harness(
     shared: Arc<Mutex<RepoStore>>,
     mount_intended: bool,
-) -> (String, tempfile::TempDir) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    // A real stats.db, exactly like production's spawn_stats: StatsDb::open
-    // runs migrations (writer), then StatsHttpState::open reopens read-only.
+) -> (String, String, tempfile::TempDir) {
+    // Stats listener: always bound, no mod routes.
+    let stats_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stats_addr = stats_listener.local_addr().unwrap();
     let stats_dir = tempfile::tempdir().unwrap();
     let db_path = stats_dir.path().join("stats.db");
     drop(StatsDb::open(&db_path).expect("StatsDb::open must succeed"));
@@ -91,45 +89,52 @@ async fn spawn_mod(
         StatsHttpState::open(&db_path, Instant::now()).expect("StatsHttpState::open must succeed"),
     );
     let stats_router = stats_http_app(stats_state);
-
-    // Same `StatsConfig` shape `naiad-repo serve` resolves from `[stats]`;
-    // `listen` is loopback and `allow_non_loopback` is unset so the only gate
-    // field under test is `mod_enabled`.
-    let cfg = StatsConfig {
-        enabled: true,
-        listen: addr,
-        allow_non_loopback: false,
-        db_path,
-        mod_enabled: mount_intended,
-    };
-
-    // The real gate — not a test-side bool — decides whether mod_router
-    // merges onto the stats router.
-    let router = match mod_gate(&cfg, /* read_only */ false) {
-        Ok(()) => {
-            let state = Arc::new(ModHttpState::new(Arc::clone(&shared), shared));
-            stats_router.merge(mod_router(state))
-        }
-        Err(_reason) => stats_router,
-    };
-
     tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(stats_listener, stats_router).await.unwrap();
     });
-    (format!("http://{addr}"), stats_dir)
+
+    // Mod gate and optional mod listener.
+    let mod_cfg = ModConfig {
+        enabled: mount_intended,
+        listen: "127.0.0.1:0".parse().unwrap(),
+        allow_non_loopback: false,
+    };
+    let mod_base = match mod_gate(&mod_cfg, /* read_only */ false) {
+        Ok(()) => {
+            let state = ModHttpState::new(Arc::clone(&shared), shared);
+            let mod_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mod_addr = mod_listener.local_addr().unwrap();
+            let router = mod_router(Arc::new(state));
+            tokio::spawn(async move {
+                axum::serve(mod_listener, router).await.unwrap();
+            });
+            format!("http://{mod_addr}")
+        }
+        Err(_reason) => {
+            // No mod listener — return the stats address so the caller can probe
+            // that /mod 404s there (it's not on the stats router).
+            format!("http://{stats_addr}")
+        }
+    };
+
+    (format!("http://{stats_addr}"), mod_base, stats_dir)
 }
 
-/// Spawn both listeners over one shared writer. Returns `(main_base,
-/// mod_base, shared, stats_dir)` — `shared` lets tests inspect/seed store
-/// state directly alongside driving it over HTTP; `stats_dir` must be held
-/// for the test's lifetime (see `spawn_mod`).
+/// Spawn the main listener and the stats+mod listeners over one shared writer.
+/// Returns `(main_base, mod_base, shared, stats_dir)` — `shared` lets tests
+/// inspect/seed store state directly alongside driving it over HTTP;
+/// `stats_dir` must be held for the test's lifetime.
+///
+/// When `mount_mod` is `false`, `mod_base` points at the stats listener so
+/// callers can assert `/mod` 404s while the stats dashboard still serves.
 async fn spawn_composed(
     store: RepoStore,
     mount_mod: bool,
 ) -> (String, String, Arc<Mutex<RepoStore>>, tempfile::TempDir) {
     let shared = Arc::new(Mutex::new(store));
     let main_base = spawn_main(Arc::clone(&shared)).await;
-    let (mod_base, stats_dir) = spawn_mod(Arc::clone(&shared), mount_mod).await;
+    let (_stats_base, mod_base, stats_dir) =
+        spawn_mod_harness(Arc::clone(&shared), mount_mod).await;
     (main_base, mod_base, shared, stats_dir)
 }
 
@@ -257,18 +262,13 @@ async fn e2e_submit_appears_report_delete_closes() {
     let store = RepoStore::open_in_memory().unwrap();
     let (main_base, mod_base, _shared, _stats_dir) = spawn_composed(store, true).await;
 
-    // With the mod router merged, the stats dashboard on the same listener
-    // must keep serving: `Router::merge` makes the two routers share a
-    // fallback, so the mod router's Host-guard layer reaching the dashboard's
-    // real routes would only be caught here, not by the gate-off test.
-    let (status, body) = bget(format!("{mod_base}/")).await;
+    // Verify the mod listener is live: GET /mod must return 200.
+    // (The stats dashboard lives on the separate stats listener — this test
+    // only drives the mod listener and the main repo listener.)
+    let (status, body) = bget(format!("{mod_base}/mod")).await;
     assert_eq!(
         status, 200,
-        "stats dashboard GET / must still serve with the mod router merged: {body}"
-    );
-    assert!(
-        body.contains("<!--naiad-stats-dashboard-->"),
-        "expected the stats dashboard's stable marker, got: {body}"
+        "mod UI GET /mod must return 200 on the dedicated mod listener: {body}"
     );
 
     let acct = Account::generate();
@@ -811,18 +811,15 @@ async fn concurrent_hammer_reads_and_writes_no_deadlock() {
     );
 }
 
-/// Pins the mount gate itself (Task 6), driven end to end: `spawn_mod`
-/// builds a `StatsConfig` with `mod_enabled = false` and calls the REAL
-/// `mod_gate(&cfg, false)`, which returns `Err("mod_enabled = false")`, so
-/// `mod_router` is never merged onto the stats router — this is the same
-/// code path `stats/mod.rs::spawn_stats` runs in production, not a
-/// test-side stand-in (review findings C2/I3). Asserts three things on ONE
-/// listener at once: `/mod` and `/api/mod/*` 404 (the merge never
-/// happened), while `GET /` — the stats dashboard, mounted unconditionally —
-/// still serves 200, proving the gate denies only the mod merge and never
-/// takes the stats router down with it. The main `/repo/*` surface on the
-/// OTHER listener keeps serving 200 throughout, proving moderation-gate
-/// failure never affects serving.
+/// Pins the mount gate: when `mod_gate` returns `Err` (here: `enabled =
+/// false`), `spawn_mod` is never called, so no mod listener is created at
+/// all. The harness's `Err` arm falls back to returning the stats listener
+/// address as `mod_base`, so `/mod` and `/api/mod/*` 404 there — the stats
+/// router carries no mod routes. The stats dashboard at `GET /` on that
+/// same address still serves 200 (the stats listener is always independent;
+/// this is a property of the harness fallback, not a gate interaction).
+/// The main `/repo/*` surface on the separate main listener keeps serving
+/// 200 throughout, proving moderation-gate denial never affects serving.
 #[tokio::test(flavor = "multi_thread")]
 async fn gate_off_mod_routes_404_main_still_serves() {
     let store = RepoStore::open_in_memory().unwrap();
@@ -840,17 +837,10 @@ async fn gate_off_mod_routes_404_main_still_serves() {
         "/api/mod/submissions must 404 when the mount gate denies mounting"
     );
 
-    // The stats dashboard on the SAME listener is mounted unconditionally —
-    // the gate denying the mod merge must not take it down.
-    let (status, body) = bget(format!("{mod_base}/")).await;
-    assert_eq!(
-        status, 200,
-        "stats dashboard GET / must still serve on the same listener when the mod gate denies the mount: {body}"
-    );
-    assert!(
-        body.contains("<!--naiad-stats-dashboard-->"),
-        "expected the stats dashboard's stable marker, got: {body}"
-    );
+    // mod_base is the stats listener addr (harness Err arm falls back to
+    // stats_addr when the gate denies). The dashboard at GET / is the stats
+    // router serving normally — it says nothing about gate behaviour and
+    // cannot violate an assertion here, so the check is omitted.
 
     let (status, _) = bget(format!("{main_base}{REPO_SNAPSHOT}")).await;
     assert_eq!(
@@ -859,7 +849,7 @@ async fn gate_off_mod_routes_404_main_still_serves() {
     );
 }
 
-// ── C. Real `spawn_stats` merge arm ─────────────────────────────────────────────
+// ── C. Real `spawn_mod` listener ─────────────────────────────────────────────────
 
 /// Seed one signed `Add` submission directly through the store — mirrors
 /// `tests/mod_http.rs`'s `add` helper (this file's sections A/B seed over
@@ -870,56 +860,32 @@ fn seed_submission(store: &RepoStore, acct: &Account, hash: &naiad_core::Hash, t
     store.apply_submission(&sub).unwrap();
 }
 
-/// Drives the REAL `spawn_stats` (not the replicated composition `spawn_mod`
-/// builds above) end-to-end for the first time: a port-0 `StatsConfig`,
-/// `mod_state: Some(..)`, and the new `StatsHandle::local_addr()` accessor to
-/// recover the OS-assigned port. Pins that `spawn_stats`'s own
-/// `mod_state`-merge arm — `stats_router.merge(mod_router(...))`, gated
-/// internally only on `mod_state.is_some()` — produces a live listener
-/// serving both the stats dashboard and the mod routes together, and that
-/// the seeded row is reachable through it.
+/// Drives the REAL `spawn_mod` (from `naiad_server`) end-to-end: a
+/// port-0 `ModConfig`, a real `ModHttpState`, and a seeded submission.
+/// Pins that `spawn_mod` produces a live listener serving `GET /mod` and
+/// `GET /api/mod/submissions`, and that the seeded row is reachable through it.
+/// The `spawn_stats` listener is independent and does NOT carry the mod routes.
 #[tokio::test(flavor = "multi_thread")]
-async fn spawn_stats_real_merge_arm_mounts_mod_routes() {
+async fn spawn_mod_real_listener_mounts_mod_routes() {
     let store = RepoStore::open_in_memory().unwrap();
     let acct = Account::generate();
-    let h = hash_bytes(b"real-spawn-stats-merge-arm");
+    let h = hash_bytes(b"real-spawn-mod-listener");
     seed_submission(&store, &acct, &h, "character:samus");
     let shared = Arc::new(Mutex::new(store));
 
-    let stats_dir = tempfile::tempdir().unwrap();
-    let cfg = StatsConfig {
+    let mod_cfg = ModConfig {
         enabled: true,
         listen: "127.0.0.1:0".parse().unwrap(),
         allow_non_loopback: false,
-        db_path: stats_dir.path().join("stats.db"),
-        mod_enabled: true, // inert here: spawn_stats never reads this field, the gate ran upstream in main.rs — what drives mounting below is the `Some(mod_state)` passed to spawn_stats
     };
-    // No repo.db is ever written here: spawn_stats only hands this path to
-    // the samplers, which tolerate a missing file with a `warn` (verified in
-    // `sampler.rs`: `store_disk_bytes`/`db_file_size` return 0 on a missing
-    // file, and the gauge sampler's `RepoStore::open_readonly` failure path
-    // is a `warn`, not a panic).
-    let repo_db = stats_dir.path().join("repo.db");
     let mod_state = ModHttpState::new(Arc::clone(&shared), shared);
 
-    let handle = spawn_stats(&cfg, &repo_db, None, None, Some(mod_state))
+    let addr = spawn_mod(&mod_cfg, mod_state)
         .await
-        .expect("spawn_stats must return Some when enabled and the listener binds");
-    let addr = handle
-        .local_addr()
-        .expect("local_addr must be Some: the stats listener bound on 127.0.0.1:0");
+        .expect("spawn_mod must return Some when enabled and the listener binds");
     let base = format!("http://{addr}");
 
-    // The stats dashboard is still live on the same listener through the
-    // real merge.
-    let (status, body) = bget(format!("{base}/")).await;
-    assert_eq!(status, 200, "stats dashboard body: {body}");
-    assert!(
-        body.contains("<!--naiad-stats-dashboard-->"),
-        "expected the stats dashboard's stable marker, got: {body}"
-    );
-
-    // `/mod` serves the real mod page over the real spawn_stats merge.
+    // `/mod` serves the real mod page via the real spawn_mod listener.
     let (status, body) = bget(format!("{base}/mod")).await;
     assert_eq!(status, 200, "mod page body: {body}");
     assert!(
@@ -927,7 +893,7 @@ async fn spawn_stats_real_merge_arm_mounts_mod_routes() {
         "expected the mod page's stable marker, got: {body}"
     );
 
-    // The seeded row is reachable through the same real listener.
+    // The seeded row is reachable through the same listener.
     let (status, body) = bget(format!("{base}/api/mod/submissions")).await;
     assert_eq!(status, 200, "submissions body: {body}");
     let j: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -935,31 +901,26 @@ async fn spawn_stats_real_merge_arm_mounts_mod_routes() {
     assert!(
         rows.iter()
             .any(|r| r["hash"] == h.to_hex() && r["tag"] == "character:samus"),
-        "seeded row must appear in the feed served by the real spawn_stats merge, got: {body}"
+        "seeded row must appear in the feed served by the real spawn_mod listener, got: {body}"
     );
 }
 
-/// The mirror image of the test above: `mod_state: None` through the REAL
-/// `spawn_stats`. This isn't constructible evidence that the merge itself
-/// became "unconditional" (there's no `mod_state` present here to merge in
-/// the first place) — what it actually pins is that no mod route leaks onto
-/// the live listener from any other source when `spawn_stats` is called with
-/// `mod_state: None`, and that the stats dashboard on that same listener is
-/// untouched. It's the control for the test above: together they show `/mod`
-/// tracks `mod_state.is_some()` and nothing else.
+/// Control test: `spawn_stats` with no mod integration never exposes `/mod`
+/// on its listener. The stats dashboard on that listener is untouched.
+/// Together with the test above, this shows mod routes live exclusively on
+/// the `spawn_mod` listener and never leak onto the stats listener.
 #[tokio::test(flavor = "multi_thread")]
-async fn spawn_stats_real_merge_arm_no_mod_state_leaves_mod_routes_unmounted() {
+async fn spawn_stats_listener_never_exposes_mod_routes() {
     let stats_dir = tempfile::tempdir().unwrap();
-    let cfg = StatsConfig {
+    let stats_cfg = naiad_server::settings::StatsConfig {
         enabled: true,
         listen: "127.0.0.1:0".parse().unwrap(),
         allow_non_loopback: false,
         db_path: stats_dir.path().join("stats.db"),
-        mod_enabled: false, // inert here: spawn_stats never reads this field, the gate ran upstream in main.rs — what drives the None arm below is passing `None` for mod_state
     };
     let repo_db = stats_dir.path().join("repo.db");
 
-    let handle = spawn_stats(&cfg, &repo_db, None, None, None)
+    let handle = spawn_stats(&stats_cfg, &repo_db, None, None)
         .await
         .expect("spawn_stats must return Some when enabled and the listener binds");
     let addr = handle
@@ -967,16 +928,18 @@ async fn spawn_stats_real_merge_arm_no_mod_state_leaves_mod_routes_unmounted() {
         .expect("local_addr must be Some: the stats listener bound on 127.0.0.1:0");
     let base = format!("http://{addr}");
 
+    // The mod routes are never on the stats listener.
     let (status, _) = bget(format!("{base}/mod")).await;
     assert_eq!(
         status, 404,
-        "/mod must 404 on the real spawn_stats listener when mod_state is None"
+        "/mod must 404 on the stats listener (mod has its own listener now)"
     );
 
+    // The stats dashboard is still served on the stats listener.
     let (status, body) = bget(format!("{base}/")).await;
     assert_eq!(
         status, 200,
-        "stats dashboard must still serve when mod_state is None: {body}"
+        "stats dashboard must still serve on the stats listener: {body}"
     );
     assert!(body.contains("<!--naiad-stats-dashboard-->"));
 }

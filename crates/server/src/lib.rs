@@ -21,12 +21,16 @@ pub use stats::{StatsHandle, spawn_stats};
 // these are the minimal surface needed by `tests/stats_http.rs`.
 #[doc(hidden)]
 pub use stats::http::{StatsHttpState, app as stats_http_app};
-// `mod_gate` is a real production consumer surface too: `naiad-repo serve`
-// (main.rs, a separate binary crate) calls it directly to decide whether to
-// mount the moderation UI and to get the exact reason string when it can't.
-pub use stats::mod_http::{ModHttpState, mod_gate, mod_router};
+// `mod_gate` and `spawn_mod` are real production consumer surfaces too:
+// `naiad-repo serve` (main.rs, a separate binary crate) calls them directly
+// to decide whether and where to mount the moderation UI.
+pub use stats::mod_http::{ModHttpState, mod_gate, mod_router, spawn_mod};
 #[doc(hidden)]
 pub use stats::store::StatsDb;
+// Re-export `ModConfig` at the settings module level so callers can reach it
+// as `naiad_server::settings::ModConfig` (the `settings` module is already
+// `pub` — this just makes `ModConfig` part of the visible API).
+pub use settings::ModConfig;
 
 use stats::middleware::StatsLayer;
 use std::future::Future;

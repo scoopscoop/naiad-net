@@ -60,14 +60,12 @@
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use naiad_core::{Tag, hash_bytes};
 use naiad_netproto::{Account, Op, RepoClient, Report};
-use naiad_server::settings::StatsConfig;
-use naiad_server::{
-    ModHttpState, RepoStore, StatsDb, StatsHttpState, app, mod_gate, mod_router, stats_http_app,
-};
+use naiad_server::settings::ModConfig;
+use naiad_server::{ModHttpState, RepoStore, app, mod_gate, mod_router};
 use tokio::sync::mpsc;
 
 // ── Harness: real-socket composition (copied/adapted from mod_e2e.rs) ──────────
@@ -89,52 +87,37 @@ async fn spawn_main(shared: Arc<Mutex<RepoStore>>) -> String {
     format!("http://{addr}")
 }
 
-/// Bind the stats+moderation listener on a second `127.0.0.1:0` socket,
-/// mirroring `stats/mod.rs::spawn_stats`'s production composition: the stats
-/// router is always mounted; `mod_router` is merged onto it only when the
-/// REAL `mod_gate(&cfg, false)` returns `Ok(())`. See `mod_e2e.rs`'s copy of
-/// this helper for the full rationale.
-async fn spawn_mod(shared: Arc<Mutex<RepoStore>>) -> (String, tempfile::TempDir) {
+/// Bind the moderation listener on a `127.0.0.1:0` socket, mirroring the
+/// production pattern: `mod_gate` with a `ModConfig` decides the mount, and
+/// `mod_router` is bound only when `mod_gate` returns `Ok(())`. See
+/// `mod_e2e.rs` for the full rationale.
+async fn spawn_mod(shared: Arc<Mutex<RepoStore>>) -> String {
+    let cfg = ModConfig {
+        enabled: true,
+        listen: "127.0.0.1:0".parse().unwrap(),
+        allow_non_loopback: false,
+    };
+
+    match mod_gate(&cfg, /* read_only */ false) {
+        Ok(()) => {}
+        Err(reason) => panic!("mod_gate unexpectedly denied the mount: {reason}"),
+    }
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
-    let stats_dir = tempfile::tempdir().unwrap();
-    let db_path = stats_dir.path().join("stats.db");
-    drop(StatsDb::open(&db_path).expect("StatsDb::open must succeed"));
-    let stats_state = Arc::new(
-        StatsHttpState::open(&db_path, Instant::now()).expect("StatsHttpState::open must succeed"),
-    );
-    let stats_router = stats_http_app(stats_state);
-
-    let cfg = StatsConfig {
-        enabled: true,
-        listen: addr,
-        allow_non_loopback: false,
-        db_path,
-        mod_enabled: true,
-    };
-
-    let router = match mod_gate(&cfg, /* read_only */ false) {
-        Ok(()) => {
-            let state = Arc::new(ModHttpState::new(Arc::clone(&shared), shared));
-            stats_router.merge(mod_router(state))
-        }
-        Err(reason) => panic!("mod_gate unexpectedly denied the mount: {reason}"),
-    };
-
+    let state = Arc::new(ModHttpState::new(Arc::clone(&shared), shared));
+    let router = mod_router(state);
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
-    (format!("http://{addr}"), stats_dir)
+    format!("http://{addr}")
 }
 
-async fn spawn_composed(
-    store: RepoStore,
-) -> (String, String, Arc<Mutex<RepoStore>>, tempfile::TempDir) {
+async fn spawn_composed(store: RepoStore) -> (String, String, Arc<Mutex<RepoStore>>) {
     let shared = Arc::new(Mutex::new(store));
     let main_base = spawn_main(Arc::clone(&shared)).await;
-    let (mod_base, stats_dir) = spawn_mod(Arc::clone(&shared)).await;
-    (main_base, mod_base, shared, stats_dir)
+    let mod_base = spawn_mod(Arc::clone(&shared)).await;
+    (main_base, mod_base, shared)
 }
 
 fn unix_now() -> i64 {
@@ -288,7 +271,7 @@ async fn serve_for_browser() {
     );
 
     // ── Spin up the real composed HTTP surface ──────────────────────────────
-    let (main_base, mod_base, _shared, _stats_dir) = spawn_composed(store).await;
+    let (main_base, mod_base, _shared) = spawn_composed(store).await;
 
     // ── Reports (must be real signed HTTP calls on the main listener) ───────
     // report1: targets author_a's h_a3/tag_a3_1 — a file that ALSO has a live

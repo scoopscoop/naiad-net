@@ -2,7 +2,7 @@
 
 [package]
 name = "naiad-desktop"
-version = "0.3.100"
+version = "0.3.101"
 description = "Naiad desktop shell"
 authors = ["you"]
 license = "WTFPL"

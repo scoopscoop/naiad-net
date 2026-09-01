@@ -106,19 +106,13 @@ impl StatsHandle {
 /// In mirror or native mode this must be `None` so the bridge gauges are not
 /// emitted (the native gauges already reflect the correct data for those modes).
 ///
-/// `mod_state` mounts the loopback moderation UI (`GET /mod` + `/api/mod/*`)
-/// onto this same stats listener when `Some` — the bound router becomes
-/// `stats_router.merge(mod_router(Arc::new(state)))`. The caller (`naiad-repo
-/// serve`) is responsible for the mount gate (spec: stats enabled + writable +
-/// loopback listen + `mod_enabled`); this function only merges what it is
-/// handed. `None` gives byte-identical behavior to before this parameter
-/// existed.
+/// The moderation UI now has its own dedicated listener (see
+/// `crate::stats::mod_http::spawn_mod`); this function no longer merges it.
 pub async fn spawn_stats(
     cfg: &StatsConfig,
     repo_db: &Path,
     bridge_state: Option<PathBuf>,
     sidecar_path: Option<PathBuf>,
-    mod_state: Option<crate::stats::mod_http::ModHttpState>,
 ) -> Option<StatsHandle> {
     if !cfg.enabled {
         tracing::warn!(target: "stats", "stats disabled in config; stats subsystem not started");
@@ -226,20 +220,6 @@ pub async fn spawn_stats(
                 Ok(listener) => {
                     local_addr = listener.local_addr().ok();
                     let router = crate::stats::http::app(state);
-                    let router = match mod_state {
-                        Some(ms) => {
-                            // Only here do we know the moderation UI actually
-                            // mounted: StatsDb::open, StatsHttpState::open, and
-                            // the listener bind all had to succeed first (each
-                            // has its own tolerant failure path above/below that
-                            // silently drops `mod_state` unused). Log here, not
-                            // at gate-decision time in main.rs, so "mounted"
-                            // never lies about a router that never got built.
-                            tracing::info!(target: "mod", "moderation UI mounted at /mod");
-                            router.merge(crate::stats::mod_http::mod_router(Arc::new(ms)))
-                        }
-                        None => router,
-                    };
                     tokio::spawn(async move {
                         if let Err(e) = axum::serve(listener, router).await {
                             tracing::warn!(

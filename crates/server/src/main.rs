@@ -10,8 +10,8 @@ use clap::{Parser, Subcommand};
 use naiad_core::{Hash, Tag};
 use naiad_netproto::{Account, HashDomain, Op};
 use naiad_server::{
-    DEFAULT_DRAIN_CAP, DomainConfig, ModHttpState, RepoStore, os_shutdown_signal,
-    serve_with_shutdown_domains_shared,
+    DEFAULT_DRAIN_CAP, DomainConfig, ModHttpState, RepoStore, mod_gate, os_shutdown_signal,
+    serve_with_shutdown_domains_shared, spawn_mod,
 };
 use serde::Deserialize;
 
@@ -564,6 +564,10 @@ fn main() -> anyhow::Result<()> {
             // propagates via `?` and aborts startup with a named message.
             let stats_cfg = naiad_server::settings::resolve_stats(&cfg.stats, &db, getenv)
                 .context("resolving stats settings")?;
+            // Resolve mod config (fully independent of stats): env > [mod] > deprecated
+            // [stats].mod_enabled fallback > default. Loopback guard here as well.
+            let mod_cfg = naiad_server::settings::resolve_mod(&cfg.r#mod, &cfg.stats, getenv)
+                .context("resolving moderation settings")?;
             // Fail fast: a snapshot-mode repo with a missing or unreadable
             // snapshot must NOT start and then serve empty sha256 results
             // (spec §6). The message names the configured path.
@@ -706,59 +710,49 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
 
-                // 3a. Gate the moderation UI via the crate's canonical `mod_gate`
-                //    (spec: stats enabled + mod_enabled + writable + stats listener
-                //    on loopback + allow_non_loopback unset). `Err` names exactly
-                //    which condition failed; when stats itself is disabled,
-                //    `spawn_stats` already logs its own "stats disabled" warn, so
-                //    skip a second "mod" warn there to avoid double-logging. The
-                //    extra reader open is tolerant (#202-style): a failure here
-                //    just means no mod mount, serving unaffected. The "mounted"
-                //    info log lives in `spawn_stats` itself (stats/mod.rs), not
-                //    here — only the merge site knows the mount actually happened
-                //    (StatsDb::open / StatsHttpState::open / listener bind can all
-                //    still fail after this point and silently drop `mod_state`).
-                let mod_state = if !stats_cfg.enabled {
-                    None
-                } else {
-                    match naiad_server::mod_gate(&stats_cfg, is_read_only) {
-                        Ok(()) => {
-                            let db4 = db_serve.clone();
-                            match tokio::task::spawn_blocking(move || {
-                                RepoStore::open_readonly(&db4)
-                            })
+                // 3a. Gate and spawn the moderation UI on its own listener.
+                //    `mod_gate` checks: mod enabled + writable. Loopback guard
+                //    already ran in `resolve_mod` before block_on. The extra reader
+                //    open is tolerant (#202-style): a failure here just means no
+                //    mod mount, serving unaffected. `spawn_mod` logs the "mounted"
+                //    info line only when the bind actually succeeds.
+                match mod_gate(&mod_cfg, is_read_only) {
+                    Ok(()) => {
+                        let db4 = db_serve.clone();
+                        match tokio::task::spawn_blocking(move || RepoStore::open_readonly(&db4))
                             .await
-                            {
-                                Ok(Ok(reader)) => Some(ModHttpState::new(
+                        {
+                            Ok(Ok(reader)) => {
+                                let mod_state = ModHttpState::new(
                                     Arc::new(Mutex::new(reader)),
                                     Arc::clone(&shared),
-                                )),
-                                Ok(Err(e)) => {
-                                    tracing::warn!(
-                                        target: "mod",
-                                        error = %e,
-                                        "moderation UI not mounted: mod reader open failed"
-                                    );
-                                    None
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        target: "mod",
-                                        error = %e,
-                                        "moderation UI not mounted: mod reader open task panicked"
-                                    );
-                                    None
-                                }
+                                );
+                                spawn_mod(&mod_cfg, mod_state).await;
+                            }
+                            Ok(Err(e)) => {
+                                tracing::warn!(
+                                    target: "mod",
+                                    error = %e,
+                                    "moderation UI not mounted: mod reader open failed"
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    target: "mod",
+                                    error = %e,
+                                    "moderation UI not mounted: mod reader open task panicked"
+                                );
                             }
                         }
-                        Err(reason) => {
-                            tracing::warn!(target: "mod", reason, "moderation UI not mounted");
-                            None
-                        }
                     }
-                };
+                    Err(reason) => {
+                        tracing::warn!(target: "mod", reason, "moderation UI not mounted");
+                    }
+                }
 
                 // 3b. Spawn the stats subsystem after the read pool is built.
+                //    Stats is now independent of mod — it serves its own dashboard
+                //    on its own listener without any mod merge.
                 //    resolve_stats already ran (before block_on) so the loopback guard
                 //    is already verified; spawn_stats is tolerant (returns None on failure).
                 let bridge_state_for_stats = bridge.enabled.then(|| {
@@ -780,7 +774,6 @@ fn main() -> anyhow::Result<()> {
                     &db_serve,
                     bridge_state_for_stats,
                     sidecar_path_for_stats,
-                    mod_state,
                 )
                 .await;
                 let stats_layer = stats_handle.as_ref().map(|h| h.make_layer());

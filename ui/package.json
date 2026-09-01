@@ -1,7 +1,7 @@
 {
   "name": "naiad-ui",
   "private": true,
-  "version": "0.3.100",
+  "version": "0.3.101",
   "license": "WTFPL",
   "type": "module",
   "scripts": {

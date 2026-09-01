@@ -33,7 +33,6 @@ fn stats_cfg_with_path(db_path: std::path::PathBuf) -> StatsConfig {
         listen: "127.0.0.1:0".parse().unwrap(), // port 0 = OS-assigned; fine for tests
         allow_non_loopback: false,
         db_path,
-        mod_enabled: true,
     }
 }
 
@@ -62,7 +61,7 @@ async fn broken_stats_db_directory_returns_none_and_main_router_serves() {
 
     let cfg = stats_cfg_with_path(stats_dir);
     // spawn_stats must return None (open failure) and not panic.
-    let handle = spawn_stats(&cfg, dir.path(), None, None, None).await;
+    let handle = spawn_stats(&cfg, dir.path(), None, None).await;
     assert!(
         handle.is_none(),
         "spawn_stats must return None when stats.db path is a directory"
@@ -98,7 +97,7 @@ async fn broken_stats_db_corrupt_file_returns_none() {
     std::fs::write(&stats_path, b"this is not a sqlite database").unwrap();
 
     let cfg = stats_cfg_with_path(stats_path);
-    let handle = spawn_stats(&cfg, dir.path(), None, None, None).await;
+    let handle = spawn_stats(&cfg, dir.path(), None, None).await;
     assert!(
         handle.is_none(),
         "spawn_stats must return None when stats.db contains corrupt data"
@@ -120,7 +119,7 @@ async fn stats_disabled_returns_none_and_main_router_serves() {
         .expect("resolve_stats must succeed for enabled=false");
     assert!(!cfg.enabled, "config must reflect enabled=false");
 
-    let handle = spawn_stats(&cfg, std::path::Path::new("/tmp/repo.db"), None, None, None).await;
+    let handle = spawn_stats(&cfg, std::path::Path::new("/tmp/repo.db"), None, None).await;
     assert!(
         handle.is_none(),
         "spawn_stats must return None when enabled=false"

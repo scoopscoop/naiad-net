@@ -20,7 +20,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.3.100"
+version = "0.3.101"
 edition = "2024"
 license = "WTFPL"
 repository = "https://github.com/scoopscoop/naiad-net"

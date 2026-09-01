@@ -152,11 +152,9 @@ raw IPs are never written to disk.
 - `db_path` — path for the stats database. Relative paths resolve beside the
   repo DB. Default `stats.db`. Delete the file to reset all history. Env:
   `NAIAD_REPO_STATS_DB`.
-- `mod_enabled` — enable the loopback moderation UI (`/mod`), which rides
-  this same stats listener. Default `true`. Env: `NAIAD_REPO_MOD_ENABLED`
-  (note: this name intentionally breaks the `NAIAD_REPO_STATS_*` prefix
-  convention above — the moderation UI is a distinct feature that happens to
-  share the stats listener, not a stats setting).
+- `mod_enabled` — **deprecated**; use `[mod].enabled` instead. Kept as a
+  fallback when `[mod].enabled` is absent. A startup warning is logged when
+  this value decides.
 
 Access from a remote machine via SSH tunnel:
 `ssh -L 9092:localhost:9092 <host>`, then open `http://localhost:9092`.
@@ -169,8 +167,11 @@ its loopback). Expose it host-loopback-only via the escape hatch:
     environment:
       NAIAD_REPO_STATS_LISTEN: "0.0.0.0:9092"
       NAIAD_REPO_STATS_ALLOW_NON_LOOPBACK: "true"
+      NAIAD_REPO_MOD_LISTEN: "0.0.0.0:9093"
+      NAIAD_REPO_MOD_ALLOW_NON_LOOPBACK: "true"
     ports:
       - "127.0.0.1:9092:9092"   # host loopback only — never a public bind
+      - "127.0.0.1:9093:9093"   # host loopback only — never a public bind
 ```
 
 The host-side `127.0.0.1:` prefix keeps the SSH tunnel the only remote path.
@@ -180,36 +181,52 @@ solid columns plus the in-progress window as a dimmed column ("so far"
 counts are live from memory; v0.3.77+). Counts reset on restart — the
 in-progress window's set is memory-only by design.
 
-**The moderation UI (v0.3.93+):**
+**`[mod]` keys:**
 
-Alongside the stats dashboard, the same loopback listener can also serve a
-small moderation web page at `GET /mod`, backed by JSON endpoints under
+Moderation UI (v0.3.101+): serves a small moderation web page at `GET /mod`,
+backed by JSON endpoints under `/api/mod/*`, on its **own** loopback-only
+listener (default `127.0.0.1:9093`). Fully independent of `[stats]` — stats
+and mod are separate listeners.
+
+- `enabled` — enable the moderation UI listener. Default `true`.
+  Env: `NAIAD_REPO_MOD_ENABLED`. (`[stats].mod_enabled` is deprecated;
+  when `[mod].enabled` is absent it is used as a fallback with a startup
+  warning.)
+- `listen` — bind address for the mod listener. **Must be a loopback
+  address** (`127.0.0.0/8` or `::1`). Default `127.0.0.1:9093`. A
+  non-loopback address without `allow_non_loopback = true` is a fatal startup
+  error. Env: `NAIAD_REPO_MOD_LISTEN`.
+- `allow_non_loopback` — escape hatch: permit a non-loopback mod bind.
+  Default `false`. Only set this if you deliberately front the mod port
+  behind your own access control. Docker recipe: bind `0.0.0.0:9093` +
+  `allow_non_loopback = true`, then publish `127.0.0.1:9093:9093` host-side
+  only so the tunnel is the only remote path. Env:
+  `NAIAD_REPO_MOD_ALLOW_NON_LOOPBACK`.
+
+**The moderation UI (v0.3.101+):**
+
+A small moderation web page at `GET /mod`, backed by JSON endpoints under
 `/api/mod/*`. It shows incoming submissions, per-file tag/submission history,
 account activity, and the open report queue, and lets a moderator batch-delete
 mappings, ban an account, dismiss a report, or set an account note — without
 reaching for the CLI commands in [Reports and moderation](#reports-and-moderation)
-below. It mounts on the **stats** listener, never on the main serving port
-that answers `/repo/*`.
+below. It has its own dedicated listener (default `127.0.0.1:9093`), never
+on the main serving port that answers `/repo/*`.
 
-The mount is gated: `/mod` and `/api/mod/*` only come up when **all** of the
-following hold at startup —
+The listener is gated: `/mod` and `/api/mod/*` only come up when **all** of
+the following hold at startup —
 
-1. `[stats].enabled` is `true` (the stats listener is up at all).
-2. `[stats].mod_enabled` is `true` (see the key above; default `true`).
-3. The repo is serving **writable**, i.e. not read-only — a snapshot or
+1. `[mod].enabled` is `true` (default `true`; `[stats].mod_enabled` is the
+   deprecated fallback).
+2. The repo is serving **writable**, i.e. not read-only — a snapshot or
    sidecar-only deployment running read-only serving never gets a `/mod`
    mount, since moderation writes need a writable native domain.
-4. The stats listener is actually bound to loopback (`127.0.0.0/8` or `::1`).
-5. `[stats].allow_non_loopback` is **not** set. Setting `allow_non_loopback`
-   disables the moderation UI outright, even if the listener still happens to
-   be bound to `127.0.0.1` — opting the stats port into non-loopback-capable
-   binding is treated as declaring it untrusted-network-reachable, and
-   moderation writes must never ride that.
+3. The mod listener actually binds (a bind failure = one `warn` log line;
+   no mount, but the main serving listener is never affected).
 
-If any check fails, `/mod` and `/api/mod/*` simply don't mount (a 404, same
-as any other unmounted route) and the server logs one line explaining why. No
-check ever blocks startup or affects the main `/repo/*` listener — **a
-moderation-UI failure or absence never affects serving.**
+If any check fails, the server logs one line explaining why and the mod
+listener simply doesn't start. **A moderation-UI failure never affects
+serving.**
 
 On top of the mount gate, every `/mod` and `/api/mod/*` request must also
 carry a local `Host` header (`127.0.0.1`, `localhost`, or `[::1]`, with or
@@ -218,15 +235,19 @@ without it, a hostile page in the moderator's browser could resolve a domain
 name to 127.0.0.1 and issue same-origin writes against the mount just because
 it's loopback-reachable. This is also why tunnelling in over SSH should use a
 local forward (`ssh -L`, as below) rather than a remote/dynamic one — it's
-what makes the browser address `localhost` in the first place.
+what makes the browser address `localhost` in the first place. **Note:** the
+`Host` check is DNS-rebinding hardening only, not an access-control
+boundary — anyone who can reach the port can set `Host: 127.0.0.1`. With
+`allow_non_loopback = true` the host-loopback-only Docker publish
+(`127.0.0.1:9093:9093`) is therefore load-bearing, never optional.
 
-Reach it the same way as the stats dashboard, over an SSH tunnel:
+Reach it over an SSH tunnel:
 
 ```
-ssh -L 9092:127.0.0.1:9092 user@host
+ssh -L 9093:127.0.0.1:9093 user@host
 ```
 
-then browse to `http://127.0.0.1:9092/mod`.
+then browse to `http://127.0.0.1:9093/mod`.
 
 **File link-out buttons (`LINK_TEMPLATES`):** the per-file expand panel in
 `/mod` can show one-click link-out buttons next to each file's hash — e.g. a
@@ -279,7 +300,9 @@ All names use the `NAIAD_REPO_` prefix that `NAIAD_REPO_BRIDGE_*` established.
 | `NAIAD_REPO_STATS_LISTEN` | Stats dashboard bind address (`IP:port`) | — | `[stats].listen` |
 | `NAIAD_REPO_STATS_ALLOW_NON_LOOPBACK` | Permit non-loopback stats bind (`true`/`false`) | — | `[stats].allow_non_loopback` |
 | `NAIAD_REPO_STATS_DB` | Stats database path | — | `[stats].db_path` |
-| `NAIAD_REPO_MOD_ENABLED` | Enable the loopback moderation UI (`true`/`false`) | — | `[stats].mod_enabled` |
+| `NAIAD_REPO_MOD_ENABLED` | Enable the moderation UI (`true`/`false`) | — | `[mod].enabled` (deprecated: `[stats].mod_enabled`) |
+| `NAIAD_REPO_MOD_LISTEN` | Moderation UI bind address (`IP:port`) | — | `[mod].listen` |
+| `NAIAD_REPO_MOD_ALLOW_NON_LOOPBACK` | Permit non-loopback mod bind (`true`/`false`) | — | `[mod].allow_non_loopback` |
 
 Notes:
 - `RUST_LOG` takes the top spot in the log-level ladder: `RUST_LOG` →

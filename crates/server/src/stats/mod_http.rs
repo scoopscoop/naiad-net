@@ -53,39 +53,77 @@ impl ModHttpState {
 
 /// Why the moderation surface may not mount. `Ok(())` = mount.
 ///
+/// Checks (in order):
+/// 1. `cfg.enabled` — `false` → `Err("mod_enabled = false")`.
+/// 2. `read_only` — `true` → existing read-only message.
+/// 3. Belt-and-braces loopback check: non-loopback `listen` without
+///    `allow_non_loopback` → `Err` with a named message.
+///
 /// Called directly by `naiad-repo serve` (main.rs) to decide whether to build
 /// a `ModHttpState` and to get the exact reason string for the one `warn
-/// target: "mod"` line when it can't mount.
-pub fn mod_gate(cfg: &crate::settings::StatsConfig, read_only: bool) -> Result<(), &'static str> {
+/// target: "mod"` line when it can't mount. The loopback guard in
+/// [`crate::settings::resolve_mod`] normally catches the non-loopback case at
+/// startup; this check is belt-and-braces for any future direct construction.
+pub fn mod_gate(cfg: &crate::settings::ModConfig, read_only: bool) -> Result<(), &'static str> {
     if !cfg.enabled {
-        return Err("stats listener disabled");
-    }
-    if !cfg.mod_enabled {
         return Err("mod_enabled = false");
     }
     if read_only {
         return Err("repo is serving read-only; moderation needs a writable native domain");
     }
-    // Spec: allow_non_loopback blocks the moderation mount outright, independent
-    // of the actual bind address — an operator who opted a stats listener into
-    // non-loopback-capable binding has declared it untrusted-network-reachable,
-    // and moderation writes must never ride that even if today's `listen`
-    // happens to still be 127.0.0.1.
-    if cfg.allow_non_loopback {
-        return Err(
-            "allow_non_loopback is set; the moderation surface never mounts alongside a non-loopback-capable listener",
-        );
-    }
     // Belt and braces: catch a non-loopback bind directly too, in case some
-    // future caller ever constructs a `StatsConfig` with a non-loopback
-    // `listen` and `allow_non_loopback = false` outside `resolve_stats`'s
-    // guard (which normally makes that combination fatal at startup).
-    if !cfg.listen.ip().is_loopback() {
+    // future caller ever constructs a `ModConfig` with a non-loopback `listen`
+    // and `allow_non_loopback = false` outside `resolve_mod`'s guard (which
+    // normally makes that combination fatal at startup).
+    if !cfg.listen.ip().is_loopback() && !cfg.allow_non_loopback {
         return Err(
-            "stats listener is not bound to loopback; the moderation surface never mounts on a non-loopback bind",
+            "mod listener is not bound to loopback; the moderation surface never mounts on a non-loopback bind",
         );
     }
     Ok(())
+}
+
+/// Spawn the moderation UI on its own listener.
+///
+/// Binds `cfg.listen`, serves `mod_router(Arc::new(state))` on a spawned task.
+/// Logs `info!(target: "mod", ...)` on success and `warn!(target: "mod", ...)`
+/// on bind failure (tolerant — the main server is never affected).
+///
+/// Returns the bound [`std::net::SocketAddr`] on success, or `None` on bind
+/// failure. Tests that bind port 0 use the returned address to recover the
+/// OS-assigned port.
+pub async fn spawn_mod(
+    cfg: &crate::settings::ModConfig,
+    state: ModHttpState,
+) -> Option<std::net::SocketAddr> {
+    match tokio::net::TcpListener::bind(cfg.listen).await {
+        Ok(listener) => {
+            let addr = match listener.local_addr() {
+                Ok(a) => a,
+                Err(e) => {
+                    tracing::warn!(target: "mod", error = %e, "mod listener: local_addr failed");
+                    return None;
+                }
+            };
+            let router = mod_router(Arc::new(state));
+            tokio::spawn(async move {
+                if let Err(e) = axum::serve(listener, router).await {
+                    tracing::warn!(target: "mod", error = %e, "mod listener exited with error");
+                }
+            });
+            tracing::info!(target: "mod", listen = %addr, "moderation UI mounted at /mod");
+            Some(addr)
+        }
+        Err(e) => {
+            tracing::warn!(
+                target: "mod",
+                listen = %cfg.listen,
+                error = %e,
+                "mod listener bind failed; moderation UI unavailable (main server unaffected)"
+            );
+            None
+        }
+    }
 }
 
 // ── Router ─────────────────────────────────────────────────────────────────────
@@ -506,44 +544,31 @@ fn mod_500(what: &str, e: anyhow::Error) -> Response {
 #[cfg(test)]
 mod gate_tests {
     use super::*;
-    use crate::settings::StatsConfig;
+    use crate::settings::ModConfig;
 
-    fn cfg(
-        enabled: bool,
-        mod_enabled: bool,
-        listen: &str,
-        allow_non_loopback: bool,
-    ) -> StatsConfig {
-        StatsConfig {
+    fn cfg(enabled: bool, listen: &str, allow_non_loopback: bool) -> ModConfig {
+        ModConfig {
             enabled,
             listen: listen.parse().expect("valid test SocketAddr"),
             allow_non_loopback,
-            db_path: std::path::PathBuf::from("/tmp/stats.db"),
-            mod_enabled,
         }
     }
 
     #[test]
     fn ok_when_enabled_writable_loopback_and_allow_non_loopback_unset() {
-        let c = cfg(true, true, "127.0.0.1:9092", false);
+        let c = cfg(true, "127.0.0.1:9093", false);
         assert_eq!(mod_gate(&c, false), Ok(()));
     }
 
     #[test]
-    fn stats_disabled_blocks_mount() {
-        let c = cfg(false, true, "127.0.0.1:9092", false);
-        assert_eq!(mod_gate(&c, false), Err("stats listener disabled"));
-    }
-
-    #[test]
     fn mod_enabled_false_blocks_mount() {
-        let c = cfg(true, false, "127.0.0.1:9092", false);
+        let c = cfg(false, "127.0.0.1:9093", false);
         assert_eq!(mod_gate(&c, false), Err("mod_enabled = false"));
     }
 
     #[test]
     fn read_only_blocks_mount() {
-        let c = cfg(true, true, "127.0.0.1:9092", false);
+        let c = cfg(true, "127.0.0.1:9093", false);
         assert_eq!(
             mod_gate(&c, true),
             Err("repo is serving read-only; moderation needs a writable native domain")
@@ -552,25 +577,38 @@ mod gate_tests {
 
     #[test]
     fn non_loopback_listen_blocks_mount() {
-        let c = cfg(true, true, "0.0.0.0:9092", false);
+        let c = cfg(true, "0.0.0.0:9093", false);
         assert_eq!(
             mod_gate(&c, false),
             Err(
-                "stats listener is not bound to loopback; the moderation surface never mounts on a non-loopback bind"
+                "mod listener is not bound to loopback; the moderation surface never mounts on a non-loopback bind"
             )
         );
     }
 
-    /// Spec: `allow_non_loopback` blocks the mount outright, independent of
-    /// the actual bind address — even a loopback `listen` doesn't save it.
+    /// `allow_non_loopback = true` permits a non-loopback bind (the loopback
+    /// guard in `resolve_mod` already verified the operator consented).
     #[test]
-    fn allow_non_loopback_blocks_mount_even_on_loopback_listen() {
-        let c = cfg(true, true, "127.0.0.1:9092", true);
-        assert_eq!(
-            mod_gate(&c, false),
-            Err(
-                "allow_non_loopback is set; the moderation surface never mounts alongside a non-loopback-capable listener"
-            )
+    fn allow_non_loopback_permits_non_loopback_listen() {
+        let c = cfg(true, "0.0.0.0:9093", true);
+        assert_eq!(mod_gate(&c, false), Ok(()));
+    }
+
+    /// spawn_mod binds port 0 and returns the OS-assigned address.
+    #[tokio::test]
+    async fn spawn_mod_binds_and_returns_addr() {
+        let store = crate::store::RepoStore::open_in_memory().unwrap();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let state = ModHttpState::new(std::sync::Arc::clone(&shared), shared);
+        let cfg = ModConfig {
+            enabled: true,
+            listen: "127.0.0.1:0".parse().unwrap(),
+            allow_non_loopback: false,
+        };
+        let addr = spawn_mod(&cfg, state).await;
+        assert!(
+            addr.is_some(),
+            "spawn_mod must return Some on a valid loopback bind"
         );
     }
 }
