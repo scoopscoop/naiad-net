@@ -1028,7 +1028,7 @@ pub fn run() {
                         log::warn!(
                             "db path: {} ({}) overrides {} ({})",
                             resolution.source.name(),
-                            &resolution.path,
+                            resolution.path,
                             loser_source.name(),
                             loser_val
                         );
