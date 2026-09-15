@@ -339,3 +339,134 @@ describe('TagSearchInput spinner', () => {
     expect(input.value).toBe('character:samus_aran ');
   });
 });
+
+// #309: closing the dropdown used to cancel only work already started — the
+// in-flight request and the spinner grace timer. The 120ms input debounce
+// survived, so a token typed just before leaving the field still ran a
+// completion pass afterwards and reopened the dropdown over the gallery.
+describe('TagSearchInput dismissal cancels scheduled completion (#309)', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('blur before the debounce fires cannot open system hints', async () => {
+    vi.useFakeTimers();
+    render(TagSearchInput, { onsearch: () => {}, onsearchtag: () => {} });
+    const input = screen.getByLabelText('search') as HTMLInputElement;
+
+    fireEvent.input(input, { target: { value: 'sys' } });
+    await vi.advanceTimersByTimeAsync(50); // still inside the debounce window
+    fireEvent.blur(input);
+    await vi.advanceTimersByTimeAsync(300); // well past the debounce
+
+    expect(screen.queryByText('system:untagged')).not.toBeInTheDocument();
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('blur before the debounce fires never issues the completion request', async () => {
+    vi.useFakeTimers();
+    render(TagSearchInput, { onsearch: () => {}, onsearchtag: () => {} });
+    const input = screen.getByLabelText('search') as HTMLInputElement;
+
+    fireEvent.input(input, { target: { value: 'character:sam' } });
+    await vi.advanceTimersByTimeAsync(50);
+    fireEvent.blur(input);
+    await vi.advanceTimersByTimeAsync(300);
+
+    expect(api.completeTags).not.toHaveBeenCalled();
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+  });
+
+  it('Escape before the debounce fires cannot reopen system hints', async () => {
+    vi.useFakeTimers();
+    render(TagSearchInput, { onsearch: () => {}, onsearchtag: () => {} });
+    const input = screen.getByLabelText('search') as HTMLInputElement;
+
+    fireEvent.input(input, { target: { value: 'sys' } });
+    await vi.advanceTimersByTimeAsync(50);
+    fireEvent.keyDown(input, { key: 'Escape' });
+    await vi.advanceTimersByTimeAsync(300);
+
+    expect(screen.queryByText('system:untagged')).not.toBeInTheDocument();
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('a response that resolves after blur cannot reopen the dropdown', async () => {
+    let resolve!: (v: {
+      namespaces: never[];
+      tags: { namespace: string; subtag: string; count: number }[];
+    }) => void;
+    vi.mocked(api.completeTags).mockReturnValue(new Promise((r) => { resolve = r; }));
+
+    vi.useFakeTimers();
+    render(TagSearchInput, { onsearch: () => {}, onsearchtag: () => {} });
+    const input = screen.getByLabelText('search') as HTMLInputElement;
+
+    fireEvent.input(input, { target: { value: 'character:sam' } });
+    await vi.advanceTimersByTimeAsync(120); // debounce fired → request in flight
+    fireEvent.blur(input);
+    await vi.runAllTimersAsync();
+
+    resolve({
+      namespaces: [],
+      tags: [{ namespace: 'character', subtag: 'samus_aran', count: 3 }],
+    });
+    await vi.runAllTimersAsync();
+
+    expect(screen.queryByText('character:samus_aran')).not.toBeInTheDocument();
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.getByRole('status')).toHaveTextContent('');
+  });
+
+  it('unmounting cancels the pending debounce', async () => {
+    vi.useFakeTimers();
+    const { unmount } = render(TagSearchInput, { onsearch: () => {}, onsearchtag: () => {} });
+    const input = screen.getByLabelText('search') as HTMLInputElement;
+
+    fireEvent.input(input, { target: { value: 'character:sam' } });
+    await vi.advanceTimersByTimeAsync(50);
+    unmount();
+    await vi.advanceTimersByTimeAsync(300);
+
+    expect(api.completeTags).not.toHaveBeenCalled();
+  });
+
+  it('typing again after a blur still completes normally', async () => {
+    vi.mocked(api.completeTags).mockResolvedValue({
+      namespaces: [],
+      tags: [{ namespace: 'character', subtag: 'samus_aran', count: 3 }],
+    });
+    render(TagSearchInput, { onsearch: () => {}, onsearchtag: () => {} });
+    const input = screen.getByLabelText('search') as HTMLInputElement;
+
+    await fireEvent.input(input, { target: { value: 'character:sam' } });
+    await fireEvent.blur(input);
+    await waitFor(() => expect(screen.queryByRole('listbox')).not.toBeInTheDocument());
+
+    // Refocus and keep typing: the dismissal must not poison later passes.
+    await fireEvent.focus(input);
+    await fireEvent.input(input, { target: { value: 'character:samu' } });
+    expect(await screen.findByText('character:samus_aran')).toBeInTheDocument();
+  });
+
+  it('a failed request does not cancel the debounce for newer typing', async () => {
+    // The error path closes the dropdown, but the user has already typed on —
+    // that newer, still-scheduled pass must survive.
+    vi.mocked(api.completeTags)
+      .mockRejectedValueOnce(new Error('network down'))
+      .mockResolvedValue({
+        namespaces: [],
+        tags: [{ namespace: 'character', subtag: 'samus_aran', count: 3 }],
+      });
+
+    render(TagSearchInput, { onsearch: () => {}, onsearchtag: () => {} });
+    const input = screen.getByLabelText('search') as HTMLInputElement;
+
+    await fireEvent.input(input, { target: { value: 'character:sa' } });
+    await waitFor(() => expect(api.completeTags).toHaveBeenCalledTimes(1));
+    await fireEvent.input(input, { target: { value: 'character:sam' } });
+
+    expect(await screen.findByText('character:samus_aran')).toBeInTheDocument();
+  });
+});

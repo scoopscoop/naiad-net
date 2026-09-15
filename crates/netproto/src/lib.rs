@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -634,20 +634,92 @@ enum WindowError {
     Fatal(anyhow::Error),
 }
 
-/// Parse the `Retry-After` header value as a delay. Accepts integer seconds
-/// (`"120"`) or, for now, returns `None` for HTTP-date forms (the capped
-/// exponential backoff is used as fallback; seconds form is preferred in
-/// practice by rate-limiting proxies). (#270)
+/// Parse the `Retry-After` header value as a delay (RFC 7231 §7.1.3).
+///
+/// Accepts both forms the RFC defines: integer seconds (`"120"`) and the
+/// IMF-fixdate HTTP-date (`"Wed, 21 Oct 2015 07:28:00 GMT"`). Both produce a
+/// plain [`Duration`], so a caller's ceiling applies identically to either —
+/// which is the point of #299. Previously the date form returned `None` and the
+/// caller silently fell back to its own exponential backoff, retrying *sooner*
+/// than the operator asked; INTENT.md:20 says an explicit instruction is not
+/// ours to shorten.
+///
+/// A date at or before now yields `Duration::ZERO` ("retry immediately"), and a
+/// clock that cannot be read yields `None` rather than a wrong delay.
+///
+/// The two obsolete formats RFC 7231 lists (RFC 850 and asctime) are not
+/// parsed: the RFC requires senders to emit IMF-fixdate, and returning `None`
+/// keeps the pre-#299 fallback for anything unrecognised. (#270, #299)
 fn parse_retry_after(header: Option<&str>) -> Option<Duration> {
     let s = header?.trim();
     // Try integer seconds first — the common form from rate-limiting proxies.
     if let Ok(secs) = s.parse::<u64>() {
         return Some(Duration::from_secs(secs));
     }
-    // HTTP-date parsing would require a date library; fall through to None so
-    // the caller uses rate_backoff_rate_limit. No known front-proxy returns a
-    // date for 429; if one does, the capped backoff still converges (#270).
-    None
+    let target = parse_imf_fixdate(s)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    // Saturating: a past date means no delay, never a wrapped huge one.
+    Some(Duration::from_secs(target.saturating_sub(now)))
+}
+
+/// Parse an IMF-fixdate (`"Wed, 21 Oct 2015 07:28:00 GMT"`) to Unix seconds.
+///
+/// Hand-rolled rather than pulling in a date crate for one header: the format
+/// is fixed-width and the civil-date arithmetic is Howard Hinnant's
+/// `days_from_civil`, the inverse of the `civil_from_days_utc` the backup
+/// filenames already use. Returns `None` for anything that is not exactly this
+/// shape, including the obsolete RFC 850 / asctime forms.
+fn parse_imf_fixdate(s: &str) -> Option<u64> {
+    // "Wed, 21 Oct 2015 07:28:00 GMT" — day-name, comma, then fixed fields.
+    let rest = s.split_once(", ")?.1;
+    let mut parts = rest.split(' ');
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    // Only GMT is legal in an IMF-fixdate; anything else is not this format.
+    if parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    let mut hms = time.split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let min: u64 = hms.next()?.parse().ok()?;
+    let sec: u64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || hour > 23 || min > 59 || sec > 60 || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    // Pre-epoch dates are in the past; the caller saturates them to zero delay.
+    if days < 0 {
+        return Some(0);
+    }
+    Some(days as u64 * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+/// (year, month, day) → days since 1970-01-01. Howard Hinnant's
+/// `days_from_civil`; the inverse of `civil_from_days_utc` in the daemon.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// Exponential backoff capped at [`RATE_BACKOFF_MAX`] for rate-limit waits.
@@ -761,9 +833,20 @@ pub enum PullPhase {
     /// `APPLY_PROGRESS_STRIDE` files and once unconditionally at completion.
     /// `done` is cross-leg-adjusted by the daemon's closure so the UI sees a
     /// monotonically increasing count across both domain legs.
+    ///
+    /// `work_done`/`work_total` (#284) are a separate, bar-only fraction: the
+    /// *summed* per-leg apply work (`blake3_n + sha256_n`), not distinct
+    /// files. Unlike `done`/`total` (the distinct-file union, #279), these
+    /// never pin early when both legs cover the same files — `work_done` is
+    /// monotonic across the leg boundary and lands on `work_total` at the
+    /// final tick. Like `done`, it rewinds at each interning→writing
+    /// sub-pass boundary within a leg (pre-existing #270 behavior).
+    /// `done`/`total` remain the source of truth for the label.
     Applying {
         done: usize,
         total: usize,
+        work_done: u64,
+        work_total: u64,
         mappings: u64,
         sub: ApplySub,
     },
@@ -2086,7 +2169,50 @@ impl RepoClient {
             }
         }
     }
+}
 
+/// Why one signed submission did not land. `submit` collapses all three into
+/// one `anyhow::Error`; the push job (#292) needs to tell them apart so it can
+/// ride out a rate limit, count a refusal, and abandon a dead repo.
+///
+/// `RateLimited` carries the repo's body text alongside the parsed delay for
+/// one reason only: [`RepoClient::submit`] is re-expressed on top of this type
+/// and its message must stay byte-identical to the pre-#292 text, which for a
+/// 429 was the generic `repo rejected submission (429): <body>`.
+#[derive(Debug)]
+pub enum SubmitFailure {
+    /// HTTP 429. `retry_after` parsed from the header — integer seconds or an
+    /// IMF-fixdate HTTP-date, both as a plain `Duration` so the caller's
+    /// ceiling applies to either (#299). `None` only when the header is
+    /// absent or unparseable, in which case the caller uses its own backoff.
+    RateLimited {
+        retry_after: Option<Duration>,
+        reason: String,
+    },
+    /// Any other non-2xx, with the repo's plain-text reason.
+    Rejected { code: u16, reason: String },
+    /// Transport failure (DNS, connect, timeout, reset) or a body that could
+    /// not be serialised. Already carries its full context sentence.
+    Transport(anyhow::Error),
+}
+
+impl std::fmt::Display for SubmitFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RateLimited { reason, .. } => {
+                write!(f, "repo rejected submission (429): {reason}")
+            }
+            Self::Rejected { code, reason } => {
+                write!(f, "repo rejected submission ({code}): {reason}")
+            }
+            Self::Transport(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for SubmitFailure {}
+
+impl RepoClient {
     /// Submit one signed operation to the repository. The request is
     /// additionally authenticated via the `x-naiad-*` auth headers so the
     /// server can auto-create the account (v6 requirement).
@@ -2095,9 +2221,32 @@ impl RepoClient {
     /// Returns an error if the request fails or the repo rejects it (non-2xx);
     /// the repo's plain-text reason is included.
     pub fn submit(&self, account: &Account, sub: &Submission) -> Result<()> {
+        // #292: the typed form is the implementation; this wrapper exists so the
+        // CLI and `ops::submit_to_repo` see exactly the message they saw before.
+        self.submit_typed(account, sub).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Submit one signed operation, returning a typed failure.
+    ///
+    /// Identical wire behaviour to [`RepoClient::submit`]; only the error type
+    /// differs. The `x-naiad-*` auth headers are sent so the server can
+    /// auto-create the account (v6 requirement).
+    ///
+    /// # Errors
+    /// [`SubmitFailure::RateLimited`] on HTTP 429, [`SubmitFailure::Rejected`] on
+    /// any other non-2xx, [`SubmitFailure::Transport`] on a transport failure or
+    /// an unserialisable body.
+    pub fn submit_typed(&self, account: &Account, sub: &Submission) -> Result<(), SubmitFailure> {
         let url = format!("{}{}", self.base, REPO_SUBMIT);
         let ts = now_secs();
-        let body = serde_json::to_vec(sub).map_err(|e| anyhow!("serialising submission: {e}"))?;
+        let body = match serde_json::to_vec(sub) {
+            Ok(b) => b,
+            Err(e) => {
+                return Err(SubmitFailure::Transport(anyhow!(
+                    "serialising submission: {e}"
+                )));
+            }
+        };
         let sig = account.sign_auth("POST", REPO_SUBMIT, NO_DOMAIN, ts, &body);
         match self
             .agent
@@ -2113,16 +2262,29 @@ impl RepoClient {
                 Ok(())
             }
             Err(ureq::Error::Status(code, resp)) => {
+                // Read the header before the response is consumed by into_string.
+                let retry_after = if code == 429 {
+                    parse_retry_after(resp.header("Retry-After"))
+                } else {
+                    None
+                };
                 let body = resp.into_string().unwrap_or_default();
-                tracing::warn!(target: "sync", %url, code, reason = %body.trim(), "repo rejected submission");
-                Err(anyhow!(
-                    "repo rejected submission ({code}): {}",
-                    body.trim()
-                ))
+                let reason = body.trim().to_string();
+                tracing::warn!(target: "sync", %url, code, reason = %reason, "repo rejected submission");
+                if code == 429 {
+                    Err(SubmitFailure::RateLimited {
+                        retry_after,
+                        reason,
+                    })
+                } else {
+                    Err(SubmitFailure::Rejected { code, reason })
+                }
             }
             Err(e) => {
                 tracing::warn!(target: "sync", %url, error = %e, "repo unreachable: submission not sent");
-                Err(anyhow!("submitting to {url}: {e}"))
+                Err(SubmitFailure::Transport(anyhow!(
+                    "submitting to {url}: {e}"
+                )))
             }
         }
     }
@@ -2471,6 +2633,267 @@ mod tests {
         assert!(
             verify(&tampered).is_err(),
             "tampered origin (None→Some) must fail verify"
+        );
+    }
+
+    // ── #292: typed submit failures ───────────────────────────────────────
+
+    // ── #299: Retry-After's HTTP-date form ──
+
+    /// Format Unix seconds as an IMF-fixdate, for building test headers.
+    fn imf(secs: u64) -> String {
+        const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let days = (secs / 86_400) as i64;
+        let rem = secs % 86_400;
+        // 1970-01-01 was a Thursday, which is DAYS[0].
+        let dow = DAYS[(days.rem_euclid(7)) as usize];
+        // Invert days_from_civil by search: the range is tiny for test inputs.
+        let (mut y, mut m, mut d) = (1970i64, 1i64, 1i64);
+        for year in 1970..2200 {
+            for month in 1..=12 {
+                for day in 1..=31 {
+                    if days_from_civil(year, month, day) == days {
+                        (y, m, d) = (year, month, day);
+                    }
+                }
+            }
+        }
+        format!(
+            "{dow}, {d:02} {} {y:04} {:02}:{:02}:{:02} GMT",
+            MONTHS[(m - 1) as usize],
+            rem / 3600,
+            (rem % 3600) / 60,
+            rem % 60
+        )
+    }
+
+    /// `days_from_civil` is the exact inverse of the daemon's
+    /// `civil_from_days_utc`, checked at the epoch and a known date.
+    #[test]
+    fn days_from_civil_matches_known_dates() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(1970, 1, 2), 1);
+        assert_eq!(days_from_civil(1969, 12, 31), -1);
+        // 2015-10-21 — the RFC 7231 example date.
+        assert_eq!(days_from_civil(2015, 10, 21), 16_729);
+        // A leap day, which the mp/doy arithmetic has to place correctly.
+        assert_eq!(days_from_civil(2024, 2, 29), 19_782);
+    }
+
+    /// The RFC's own example parses to the right instant.
+    #[test]
+    fn imf_fixdate_parses_the_rfc_example() {
+        // 2015-10-21T07:28:00Z = 1_445_412_480
+        assert_eq!(
+            parse_imf_fixdate("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(1_445_412_480)
+        );
+    }
+
+    /// Anything that is not an IMF-fixdate falls through to `None`, which keeps
+    /// the caller's own backoff — the pre-#299 behaviour for junk.
+    #[test]
+    fn non_imf_fixdate_forms_are_not_parsed() {
+        for bad in [
+            "Wednesday, 21-Oct-15 07:28:00 GMT", // RFC 850 (obsolete)
+            "Wed Oct 21 07:28:00 2015",          // asctime (obsolete)
+            "Wed, 21 Oct 2015 07:28:00 PST",     // not GMT
+            "Wed, 21 Oct 2015 07:28 GMT",        // missing seconds
+            "Wed, 21 Xxx 2015 07:28:00 GMT",     // bad month
+            "Wed, 21 Oct 2015 25:00:00 GMT",     // hour out of range
+            "Wed, 32 Oct 2015 07:28:00 GMT",     // day out of range
+            "Wed, 21 Oct 2015 07:28:00 GMT extra",
+            "not a date at all",
+            "",
+        ] {
+            assert_eq!(
+                parse_retry_after(Some(bad)),
+                None,
+                "must not parse: {bad:?}"
+            );
+        }
+    }
+
+    /// The integer-seconds form is unchanged.
+    #[test]
+    fn retry_after_seconds_form_still_parses() {
+        assert_eq!(
+            parse_retry_after(Some("120")),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(parse_retry_after(Some("  0  ")), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after(None), None);
+    }
+
+    /// A future date becomes the delay until then, so a caller's ceiling sees a
+    /// comparable `Duration` for either header form (#299).
+    #[test]
+    fn future_http_date_becomes_a_delay() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let d = parse_retry_after(Some(&imf(now + 600))).expect("future date must parse");
+        // Allow a second of slack for the clock ticking between the two reads.
+        assert!(
+            d.as_secs() >= 599 && d.as_secs() <= 600,
+            "expected ~600s, got {d:?}"
+        );
+    }
+
+    /// A date in the past means "retry now", not a wrapped enormous delay.
+    #[test]
+    fn past_http_date_is_zero_delay() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(
+            parse_retry_after(Some(&imf(now - 3600))),
+            Some(Duration::ZERO)
+        );
+        // Pre-epoch, the other side of the saturating subtraction.
+        assert_eq!(
+            parse_retry_after(Some("Thu, 01 Jan 1970 00:00:00 GMT")),
+            Some(Duration::ZERO)
+        );
+    }
+
+    /// The point of #299: a far-future date now produces a `Duration` a caller
+    /// can compare against its ceiling, exactly as it would an integer. The
+    /// push loop's 300s ceiling is `retry_after > CEILING`, so this value
+    /// fails the row instead of parking a worker on it.
+    #[test]
+    fn far_future_http_date_exceeds_a_300s_ceiling() {
+        const CEILING: Duration = Duration::from_secs(300);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let far = parse_retry_after(Some(&imf(now + 86_400))).expect("parses");
+        assert!(far > CEILING, "a day out must exceed the ceiling: {far:?}");
+
+        // And a date inside the ceiling is honoured verbatim, like "60".
+        let near = parse_retry_after(Some(&imf(now + 60))).expect("parses");
+        assert!(near <= CEILING, "a minute out must sit under it: {near:?}");
+    }
+
+    /// A 429 with `Retry-After: 7` must classify as RateLimited carrying the
+    /// parsed delay, not as a generic rejection.
+    #[test]
+    fn submit_typed_classifies_429_with_retry_after() {
+        let url = stub_status_multi(vec![build_status_response(
+            429,
+            "slow down",
+            Some("Retry-After: 7"),
+        )]);
+        let acct = Account::generate();
+        let sub = acct.sign(
+            Op::Add,
+            &naiad_core::hash_bytes(b"f"),
+            &naiad_core::Tag::parse("a:b").unwrap(),
+        );
+        let err = RepoClient::new(&url)
+            .submit_typed(&acct, &sub)
+            .expect_err("429 must be an error");
+        match err {
+            SubmitFailure::RateLimited { retry_after, .. } => {
+                assert_eq!(retry_after, Some(std::time::Duration::from_secs(7)));
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+    }
+
+    /// A 429 with no `Retry-After` still classifies as RateLimited; the caller
+    /// falls back to its own capped backoff.
+    #[test]
+    fn submit_typed_classifies_429_without_retry_after() {
+        let url = stub_status_multi(vec![build_status_response(429, "slow down", None)]);
+        let acct = Account::generate();
+        let sub = acct.sign(
+            Op::Add,
+            &naiad_core::hash_bytes(b"f"),
+            &naiad_core::Tag::parse("a:b").unwrap(),
+        );
+        let err = RepoClient::new(&url)
+            .submit_typed(&acct, &sub)
+            .expect_err("429 must be an error");
+        match err {
+            SubmitFailure::RateLimited { retry_after, .. } => assert_eq!(retry_after, None),
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+    }
+
+    /// A 400 keeps the repo's plain-text reason so the push's error sample can
+    /// name the real cause.
+    #[test]
+    fn submit_typed_classifies_a_400_as_rejected() {
+        let reason = "tag too long";
+        let url = stub_status(400, "Bad Request", reason.to_string());
+        let acct = Account::generate();
+        let sub = acct.sign(
+            Op::Add,
+            &naiad_core::hash_bytes(b"f"),
+            &naiad_core::Tag::parse("a:b").unwrap(),
+        );
+        let err = RepoClient::new(&url)
+            .submit_typed(&acct, &sub)
+            .expect_err("400 must be an error");
+        match err {
+            SubmitFailure::Rejected { code, reason: r } => {
+                assert_eq!(code, 400);
+                assert_eq!(r, reason);
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+    }
+
+    /// The wrapper's message must not move: the CLI and the single-tag submit
+    /// path both print it and their tests pin it.
+    #[test]
+    fn submit_still_returns_the_same_error_text() {
+        let reason = "tag too long";
+        let url = stub_status(400, "Bad Request", reason.to_string());
+        let acct = Account::generate();
+        let sub = acct.sign(
+            Op::Add,
+            &naiad_core::hash_bytes(b"f"),
+            &naiad_core::Tag::parse("a:b").unwrap(),
+        );
+        let err = RepoClient::new(&url)
+            .submit(&acct, &sub)
+            .expect_err("400 must be an error");
+        assert_eq!(
+            err.to_string(),
+            format!("repo rejected submission (400): {reason}"),
+            "submit's text is the wire contract the CLI prints"
+        );
+    }
+
+    /// A 429 must also render byte-identically through `submit`: this is the
+    /// whole reason `submit_typed` exists as a separate type rather than just
+    /// replacing `submit`'s return type outright.
+    #[test]
+    fn submit_429_returns_the_same_error_text() {
+        let reason = "slow down";
+        let url = stub_status(429, "Too Many Requests", reason.to_string());
+        let acct = Account::generate();
+        let sub = acct.sign(
+            Op::Add,
+            &naiad_core::hash_bytes(b"f"),
+            &naiad_core::Tag::parse("a:b").unwrap(),
+        );
+        let err = RepoClient::new(&url)
+            .submit(&acct, &sub)
+            .expect_err("429 must be an error");
+        assert_eq!(
+            err.to_string(),
+            format!("repo rejected submission (429): {reason}"),
+            "submit's text is the wire contract the CLI prints"
         );
     }
 

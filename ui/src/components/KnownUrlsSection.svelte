@@ -1,6 +1,9 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { fileUrls } from '../lib/api';
   import type { FileUrlItem } from '../lib/types';
+  import { createPending } from '../lib/pending.svelte';
+  import Spinner from './Spinner.svelte';
 
   interface Props {
     hash: string;
@@ -12,17 +15,27 @@
   let open = $state(false);
   let urls = $state<FileUrlItem[]>([]);
   let loadVersion = 0;
+  const loadPending = createPending();
 
   $effect(() => {
     const h = hash;
     void refreshTick;
     const v = ++loadVersion;
-    void fileUrls(h).then((result) => {
-      if (v === loadVersion) {
-        urls = result;
-      }
-    });
+    // untrack: start() reads `shown` ($state); without this the effect would
+    // pick up a dependency on it and the 150ms delay-timer flip would re-run
+    // the effect, firing a second identical fetch.
+    untrack(() => loadPending.start());
+    void fileUrls(h)
+      .then((result) => {
+        if (v === loadVersion) {
+          urls = result;
+        }
+      })
+      .finally(() => loadPending.end());
   });
+
+  // Timers armed against destroyed $state if a load is in flight at unmount.
+  $effect(() => () => loadPending.reset());
 
   /**
    * A URL is only safe to open if it parses as absolute http(s). The daemon's
@@ -93,11 +106,30 @@
       </ul>
     {/if}
   </div>
+{:else if loadPending.busy}
+  <div class="urls-section loading-line" role="status">
+    <Spinner size={12} />
+    <span class="head-label">KNOWN URLS</span>
+    <span class="sr">loading known urls</span>
+  </div>
 {/if}
 
 <style>
   .urls-section {
     margin-top: 10px;
+  }
+  .loading-line {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
   .head {
     display: flex;

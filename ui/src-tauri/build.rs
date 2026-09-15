@@ -10,15 +10,21 @@ const APP_COMMANDS: &[&str] = &[
     "load_view_state",
     "save_inspector_collapsed",
     "save_tile",
+    "set_taskbar_progress",
 ];
 
 fn main() {
+    // Sidecar first: `tauri_build::try_build` panics outright when the
+    // `externalBin` file is absent, and its message ("resource path
+    // `binaries\naiad-...exe` doesn't exist") says nothing about what to run.
+    // Staging before that call means a clean checkout either succeeds or fails
+    // with the actionable message below (#304).
+    stage_sidecar();
     tauri_build::try_build(
         tauri_build::Attributes::new()
             .app_manifest(tauri_build::AppManifest::new().commands(APP_COMMANDS)),
     )
     .expect("tauri-build");
-    stage_sidecar();
 }
 
 /// Copy the workspace-built `naiad` binary to `binaries/naiad-<target-triple>`
@@ -26,6 +32,13 @@ fn main() {
 /// workspace `target/<profile>/` dir is two levels up from this crate
 /// (`ui/src-tauri/` -> repo root) because the shell crate is excluded from the
 /// workspace and shares the repo-root target only by relative path.
+///
+/// Note this reads the repo-root `target/` by relative path and ignores
+/// `CARGO_TARGET_DIR`; a caller that redirects the target dir must stage the
+/// sidecar itself, as `scripts/package-windows.ps1` does.
+///
+/// Missing daemon is fatal, not a warning: `tauri_build::try_build` would panic
+/// a moment later anyway, and it does so without saying what to build (#304).
 fn stage_sidecar() {
     let triple = env::var("TARGET").expect("TARGET set by cargo");
     let profile = env::var("PROFILE").expect("PROFILE set by cargo"); // debug | release
@@ -42,13 +55,20 @@ fn stage_sidecar() {
     let dst = bin_dir.join(format!("naiad-{triple}{exe}"));
 
     fs::create_dir_all(&bin_dir).expect("create binaries/ dir");
-    if src.exists() {
-        fs::copy(&src, &dst).expect("copy naiad sidecar");
-    } else {
-        println!(
-            "cargo:warning=naiad sidecar not found at {} — run `cargo build` (or `cargo build --release`) at the repo root first",
-            src.display()
+    if !src.exists() {
+        let release_flag = if profile == "release" {
+            " --release"
+        } else {
+            ""
+        };
+        panic!(
+            "naiad sidecar not found at {}. Build the daemon at the repo root \
+             first: `cargo build -p naiad-cli{}` (or run `just check-desktop`, \
+             which stages this for you).",
+            src.display(),
+            release_flag,
         );
     }
+    fs::copy(&src, &dst).expect("copy naiad sidecar");
     println!("cargo:rerun-if-changed={}", src.display());
 }

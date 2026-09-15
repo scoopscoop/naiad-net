@@ -14,6 +14,15 @@ export interface GalleryTab {
   id: number;
   query: string;
   files: FileDto[];
+  /** The query `files` actually came from. Diverges from `query` only when a
+   *  search failed and the previous result set was left on screen (#311), so
+   *  anything describing the rows — the empty state, the stale strip — must
+   *  read this and never `query`. */
+  resultsQuery: string;
+  /** Message of the last failed search on this tab, or null when the last one
+   *  succeeded. Per-tab (unlike the app-level error toast) so a failure on a
+   *  background tab stays with that tab. */
+  failure: string | null;
   sort: GallerySort;
   scrollTop: number;
   /** A search is in flight for this tab and has been slow enough to admit it
@@ -81,6 +90,8 @@ export function createTabs() {
       id: nextId++,
       query: '',
       files: [],
+      resultsQuery: '',
+      failure: null,
       // New gallery tabs start from the persisted sort preference.
       sort: loadSort(),
       scrollTop: 0,

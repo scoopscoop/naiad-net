@@ -21,11 +21,3 @@ export function loadSaved(): SavedSearch[] {
     return [];
   }
 }
-
-export function saveSaved(list: SavedSearch[]): void {
-  try {
-    localStorage.setItem(RAIL_SAVED_KEY, JSON.stringify(list));
-  } catch {
-    // Private-mode / quota failures are non-fatal - keep the in-memory value.
-  }
-}

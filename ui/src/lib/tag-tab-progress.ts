@@ -103,7 +103,10 @@ export function tabOutcome(s: TabOutcomeInput): TabOutcome | null {
   if (!s.completed && s.error === null && resolved === 0) return null;
 
   if (s.error !== null) {
-    return { label: 'failed', title: `run failed — ${s.error}`, phase: 'failed' };
+    // The raw daemon/plugin text isn't shown in the tab tooltip — it's already
+    // demoted behind a Details toggle in the session pane itself (copy audit,
+    // 2026-09); this badge just points the reviewer there.
+    return { label: 'failed', title: 'run failed — open the tab to see why', phase: 'failed' };
   }
   if (s.errored > 0) {
     const noun = s.errored === 1 ? 'error' : 'errors';

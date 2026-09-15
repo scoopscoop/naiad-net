@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { trapFocus } from '../lib/focus-trap';
+  import { modalLayer } from '../lib/modal-stack.svelte';
 
   interface Props {
     onconfirm: () => void;
@@ -42,6 +43,7 @@
   aria-describedby="close-confirm-body"
   tabindex="-1"
   use:trapFocus
+  use:modalLayer={'close-tab-confirm'}
   onkeydown={(e) => {
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -59,11 +61,13 @@
   }}
   onclick={(e) => e.stopPropagation()}
 >
-  <h2 class="title" id="close-confirm-title">Close tagger session?</h2>
+  <!-- "Tab" throughout (not "session") — it's what the user sees; the title
+       used to say "session" while the buttons said "tab" (copy audit, 2026-09). -->
+  <h2 class="title" id="close-confirm-title">Close this tab?</h2>
 
   <p class="body-copy" id="close-confirm-body">
-    This session has unsaved curation. Closing the tab will discard all
-    proposals that have not been applied yet.
+    This tab has unsaved curation. Closing it will discard all proposals that
+    have not been applied yet.
   </p>
 
   <div class="actions">

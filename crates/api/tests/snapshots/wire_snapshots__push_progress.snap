@@ -1,0 +1,11 @@
+---
+source: crates/api/tests/wire_snapshots.rs
+expression: "PushProgress\n{ repo: \"ptr\".into(), done: 64, total: 133, pushed: 64, failed: 0, }"
+---
+{
+  "repo": "ptr",
+  "done": 64,
+  "total": 133,
+  "pushed": 64,
+  "failed": 0
+}

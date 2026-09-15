@@ -55,6 +55,53 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+  # The desktop shell is excluded from the cargo workspace (root Cargo.toml
+  # `exclude = ["ui/src-tauri"]`), so none of the jobs above compile it — a
+  # Rust error confined to ui/src-tauri/src used to reach a release candidate
+  # unchecked (#304). Windows-only: it is the Windows portable release, and the
+  # sidecar path is `naiad-x86_64-pc-windows-msvc.exe`.
+  #
+  # Deliberately NOT path-filtered. The shell's inputs span ui/src-tauri/**,
+  # crates/bootstrap, crates/taskbar, crates/cli (the sidecar), tauri.conf.json,
+  # capabilities/, ui/dist and scripts/package-windows.ps1; an under-specified
+  # filter would be worse than none, and this job is cheap next to the two
+  # workspace legs.
+  desktop-shell:
+    name: desktop shell (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # The shell is its own workspace with its own target dir, so it needs a
+      # second cache entry; the default only covers the repo-root workspace.
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            ui/src-tauri -> ui/src-tauri/target
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm --prefix ui ci
+
+      # Builds ui/dist and the daemon, stages the sidecar, then runs fmt,
+      # clippy -D warnings and the compile against ui/src-tauri. Same script
+      # `just check-desktop` runs on the dev box.
+      - name: Validate desktop shell
+        run: powershell -ExecutionPolicy Bypass -File scripts/check-desktop.ps1
+
   frontend:
     name: frontend check + test + build
     runs-on: ubuntu-latest

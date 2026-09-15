@@ -221,3 +221,41 @@ describe('trapFocus', () => {
     expect(e.defaultPrevented).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Nested traps (#307)
+// ---------------------------------------------------------------------------
+
+describe('trapFocus nested inside another trap', () => {
+  let outer: HTMLElement | undefined;
+
+  afterEach(() => {
+    outer?.remove();
+    outer = undefined;
+  });
+
+  it('the inner trap consumes the Tab it wraps, so the outer one never sees it', () => {
+    // The folder-removal confirmation is a DOM descendant of the Settings
+    // modal, so its Tab events bubble through the outer trap.
+    const outerFirst = btn('settings first');
+    outer = makeContainer(outerFirst);
+    const inner = document.createElement('div');
+    inner.setAttribute('tabindex', '-1');
+    const cancel = btn('Cancel');
+    const hide = btn('Hide files');
+    inner.append(cancel, hide);
+    outer.appendChild(inner);
+
+    const seen: KeyboardEvent[] = [];
+    outer.addEventListener('keydown', (e) => seen.push(e as KeyboardEvent));
+    trapFocus(outer);
+    trapFocus(inner);
+
+    hide.focus();
+    hide.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+
+    // Wrapped within the confirmation, not out to the Settings control behind it.
+    expect(document.activeElement).toBe(cancel);
+    expect(seen).toHaveLength(0);
+  });
+});

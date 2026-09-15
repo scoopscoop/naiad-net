@@ -59,6 +59,79 @@ export interface TagDetail {
   /** Generation source (ADR 0026): the tool that made this tag, e.g. 'hydrus'
    *  or 'wd14-tagger'. Absent = manual/local. Read-only display metadata. */
   origin?: string;
+  /** Shared repo display names this tag has already been pushed to (#292).
+   *  Absent or empty = not pushed. Drives the ↑ chip glyph. */
+  pushed?: string[];
+}
+
+// ── Push to repo (#292) ──────────────────────────────────────────────────
+
+/** Mirror of `naiad_api::PushServiceDto` — one local service supplying tags in
+ *  the current selection. `kind` is 'manual' | 'scraped' | 'generated'. */
+export interface PushServiceDto {
+  id: number;
+  name: string;
+  /** `services.origin` (ADR 0026). Absent = manual. */
+  origin?: string;
+  kind: string;
+  /** (file, tag) pairs attributed to this service in the selection. */
+  mappings: number;
+  /** Of those, pairs already in this repo's ledger. */
+  pushed: number;
+  /** Whether the dialog should tick this row on open. */
+  selected: boolean;
+}
+
+/** Mirror of `naiad_api::PushPreviewDto`. */
+export interface PushPreviewDto {
+  repo: string;
+  files: number;
+  /** Requested hashes that resolved to no file in the library. */
+  skipped_files: number;
+  services: PushServiceDto[];
+}
+
+/** SSE `connecting`: after this frame nothing can fail-fast any more. */
+export interface PushConnecting {
+  repo: string;
+  files: number;
+  services: number;
+  rows_total: number;
+  skipped: number;
+}
+
+/** SSE `progress`. */
+export interface PushProgress {
+  repo: string;
+  done: number;
+  total: number;
+  pushed: number;
+  failed: number;
+}
+
+/** One row the repo would not take. */
+export interface PushRowError {
+  file: string;
+  tag: string;
+  message: string;
+}
+
+/** SSE `summary` — terminal on success or partial failure. */
+export interface PushSummary {
+  repo: string;
+  pushed: number;
+  failed: number;
+  skipped: number;
+  errors: PushRowError[];
+  /** Failures beyond the daemon's sample cap. Absent on an old daemon. */
+  errors_truncated?: number;
+  /** True when the consecutive-failure breaker stopped the job early. */
+  aborted?: boolean;
+}
+
+/** SSE `error` — terminal, cannot-begin only. */
+export interface PushError {
+  message: string;
 }
 
 // ── Tagger-session URL/note capture DTOs (spec 2026-08-30-tagger-session-urls-notes, M4) ──
@@ -213,7 +286,7 @@ export interface FilePullRepoResult {
    *  builds), treat as 0. */
   missing_sha256?: number;
   error?: string;
-  /** Advisory notice from the daemon, e.g. a floor clamp-up (#179). At most
+  /** Advisory notice from the daemon, e.g. a refused floor leg (#179, #300). At most
    *  one per repo+domain per daemon session. */
   notice?: string;
 }
@@ -277,11 +350,18 @@ export interface SourceImportSummary {
   sha256_backfilled: number;
 }
 
-/** Mirror of `naiad_api::ImportProgress` — a tick during a streamed library import. */
+/** Mirror of `naiad_api::ImportProgress` — a tick during a streamed Hydrus import.
+ *  `phase` names the stage: `"library"` for a library-scoped import (the only
+ *  phase it has); `"backfill" | "mappings" | "resolve" | "done"` for a full
+ *  import. `files`/`total` are only meaningful during `"library"` (0 otherwise);
+ *  `mappings`/`siblings`/`parents` are running totals applied so far. */
 export interface ImportProgress {
+  phase: string;
   files: number;
   total: number;
   mappings: number;
+  siblings: number;
+  parents: number;
 }
 
 /** Result of a relations-only Hydrus import (issue #41). */
@@ -339,13 +419,30 @@ export interface WarmupStatus {
   complete: boolean;
 }
 
-/** Parsed `GET /api/health`: liveness, watch-registration, catch-up scan, and
- *  startup cache warmup. */
+/** Step of a mid-session relation-graph rebuild (mirror of the daemon's
+ *  `RelationRebuildDto.phase`). Same two working steps as the warmup: every tag
+ *  write invalidates the cached graph, and the next search rebuilds it inline —
+ *  tens of seconds cold on a large library, otherwise invisible. */
+export type RelationRebuildPhase = 'idle' | 'graph' | 'completion';
+
+/** Mirror of `naiad-daemon` `RelationRebuildDto` — a relation-graph rebuild in
+ *  flight on the read cache. `rebuilding` is false exactly when `phase` is
+ *  `idle`; `elapsed_ms` is 0 while idle. */
+export interface RelationRebuildStatus {
+  rebuilding: boolean;
+  phase: RelationRebuildPhase;
+  elapsed_ms: number;
+}
+
+/** Parsed `GET /api/health`: liveness, watch-registration, catch-up scan,
+ *  startup cache warmup, and any relation-graph rebuild in flight. */
 export interface HealthStatus {
   ok: boolean;
   watch: WatchStatus | null;
   scan: CatchupStatus | null;
   warmup: WarmupStatus | null;
+  /** `null` from a daemon that predates the field. */
+  relations: RelationRebuildStatus | null;
 }
 
 export interface TagSuggestion {
@@ -444,7 +541,7 @@ export interface PullRepoOutcome {
    *  interop hash. Optional on the wire; absent means 0. */
   missing_sha256?: number;
   error?: string;
-  /** Advisory notice from the daemon, e.g. a floor clamp-up (#179). At most one
+  /** Advisory notice from the daemon, e.g. a refused floor leg (#179, #300). At most one
    *  per repo+domain per daemon session; absent otherwise.
    *
    *  The streamed pull path populates this (#192): `naiad_api::PullRepoOutcome`
@@ -503,6 +600,13 @@ export interface PullStage {
   elapsed_ms?: number;
   /** Sliding-window size used for rate estimates (#174). */
   window?: number;
+  /** Bar-only apply-work progress (#284): summed per-leg apply work, distinct
+   *  from the `hashes`/`tags` label figures and from the `applying` phase's
+   *  distinct-file `chunk`/`chunk_total` (#279). Optional/additive — old
+   *  daemons omit both and the UI falls back to `chunk`/`chunk_total`. */
+  work_done?: number;
+  /** See `work_done`. Constant across both apply legs for a given repo. */
+  work_total?: number;
 }
 
 /** Mirror of `naiad_api::BackupSummary` — result of a successful VACUUM INTO backup. */
@@ -599,3 +703,46 @@ export interface FileNoteItem {
   origin?: string;
 }
 
+// ── Saved Searches (#286) ─────────────────────────────────────────────────────
+
+/** Mirror of `naiad_api::SavedSearchDto` — one DB-backed saved search row. */
+export interface SavedSearchRow {
+  id: number;
+  name: string;
+  query: string;
+}
+
+// ── Facet counts (#288) ──────────────────────────────────────────────────────
+
+/** File-type breakdown from `GET /api/facets/counts`.
+ *
+ * Counts match the corresponding predicate strings exactly:
+ *   image     ↔ system:type=image
+ *   animation ↔ system:type=animation
+ *   video     ↔ system:type=video
+ */
+export interface FacetTypeCounts {
+  image: number;
+  animation: number;
+  video: number;
+}
+
+/** Date-bucket counts for one date field.
+ *
+ *   last_7_days  ↔ system:<field><1w
+ *   last_30_days ↔ system:<field><1m
+ *   this_year    ↔ system:<field>>=<YYYY>-01-01 (current calendar year)
+ */
+export interface FacetDateCounts {
+  last_7_days: number;
+  last_30_days: number;
+  this_year: number;
+}
+
+/** Mirror of `naiad_api::FacetCountsDto` — all facet counts for the nav rail. */
+export interface FacetCounts {
+  type: FacetTypeCounts;
+  imported: FacetDateCounts;
+  created: FacetDateCounts;
+  modified: FacetDateCounts;
+}

@@ -4,10 +4,13 @@
   interface Props {
     sort: GallerySort;
     disabled?: boolean;
+    /** Narrow toolbar (#305): drop the "Sort:" prefix and tighten the cap. The
+     *  current sort stays on screen — it is state the user needs to see. */
+    compact?: boolean;
     onchange: (sort: GallerySort) => void;
   }
 
-  let { sort, disabled = false, onchange }: Props = $props();
+  let { sort, disabled = false, compact = false, onchange }: Props = $props();
   let open = $state(false);
 
   const labels: Record<SortKey, string> = {
@@ -49,6 +52,7 @@
 >
   <button
     class="trigger"
+    class:compact
     type="button"
     {disabled}
     aria-haspopup="menu"
@@ -56,7 +60,7 @@
     aria-label={`Sort: ${label} ${directionLabel}`}
     onclick={toggle}
   >
-    <span>Sort: {label}</span>
+    <span>{compact ? label : `Sort: ${label}`}</span>
     <span class="dir" aria-hidden="true">{glyph}</span>
   </button>
 
@@ -96,6 +100,13 @@
     color: var(--text);
     font: 600 12px/1 var(--mono);
     cursor: pointer;
+  }
+  /* Same control, less chrome: the label already ellipsises, so a tighter cap
+     shortens it rather than pushing the rest of the toolbar out (#305). */
+  .trigger.compact {
+    max-width: 104px;
+    gap: 5px;
+    padding: 0 8px;
   }
   .trigger:disabled {
     cursor: default;

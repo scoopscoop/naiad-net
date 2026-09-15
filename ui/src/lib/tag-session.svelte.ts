@@ -17,8 +17,29 @@ import type {
   UrlUndoFile,
 } from './types';
 import { tagSessionStream, applyTagSession, unapplyTagSession, tagsDetailed, fileTagsRaw, taggerKnownTags, syncTagSessionCuration } from './api';
+import { createManualTags } from './manual-tags.svelte';
 
 export type RowStatus = 'idle' | 'pending' | 'done' | 'no-results' | 'error';
+
+/** Known per-file tagger error causes, mapped to plain text for display
+ *  (copy audit, 2026-09 — "map known causes to plain text; fall back to raw
+ *  only when unmapped"). A cause not in this table renders as-is: the
+ *  daemon/plugin surface is open-ended, so an exhaustive table isn't
+ *  realistic, and an unmapped message is at least shown rather than hidden.
+ *  Internal identity (the per-cause sub-filter, the copyable report) always
+ *  keys on the raw message via `normalizeErrorMessage` — only what's shown
+ *  to the user goes through this map. */
+const KNOWN_CAUSES: Record<string, string> = {
+  'sha256 unavailable': "couldn't be matched to a file",
+  'source 404': 'file not found at source',
+};
+
+/** Map a row/cause error message to plain text for display, falling back to
+ *  the raw message when it isn't a known cause. */
+export function displayCause(raw: string | undefined): string {
+  const msg = raw ?? '';
+  return KNOWN_CAUSES[msg] ?? msg;
+}
 
 export interface Proposal {
   tag: string;
@@ -178,6 +199,17 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
    *  second sees nothing newly inserted, so `lastApplied` falls back to the full
    *  payload and a later Undo would over-remove tags that predated the session. */
   let busy = $state(false);
+  /** File-count progress for the in-flight apply()/undoApply() write, so the
+   *  CTA/Undo button shows "N/M files" instead of a bare "Applying…"/"Undoing…"
+   *  label while the JSON POST(s) are in flight (audit: tagger apply/unapply
+   *  are silent for their whole duration). `busyTotal` is the number of files
+   *  in this write (summed across concurrent per-plugin apply batches, or
+   *  across the sequential per-plugin undo batches); `busyDone` increments as
+   *  each batch's request settles — real progress on a multi-plugin write, a
+   *  single 0→N jump on the common single-plugin case. Neither is reset after
+   *  completion (only rendered while `busy`). */
+  let busyTotal = $state(0);
+  let busyDone = $state(0);
   /** True while the SSE stream is reconnecting after an unexpected body end (§9.4).
    *  Reset to false on the first event after reconnect. Drives the "reconnecting…"
    *  state in the header. */
@@ -208,6 +240,7 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
    *  but there is no Cancel and no stream to abort. Reuses prepTotal/prepDone
    *  for the count. */
   let hydrating = $state(false);
+  const manual = createManualTags(files.map((f) => f.hash), () => !running && !hydrating && !busy);
   /** Stream accounting for the completed latch and terminal event. */
   let outstanding = 0;
   let completedNormally = 0;
@@ -305,7 +338,7 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
   }
 
   const canApply = $derived(
-    acceptedCount >= 1 && !running && !hydrating && !applied && !busy && selected.length >= 1,
+    acceptedCount >= 1 && !running && !hydrating && !applied && !busy && !manual.busy && selected.length >= 1,
   );
 
   /** Ingest one stream result. `pluginId` is the id of the stream that produced
@@ -392,6 +425,7 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
 
   return {
     get rows() { return rows; },
+    manual,
     /** Compatibility getter: returns the single selected id when exactly one
      *  method is selected, else null. Used by TagSession.svelte source captions
      *  and runBlockedReason which are single-method-specific by design. */
@@ -419,18 +453,22 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
     get error() { return error; },
     get applied() { return applied; },
     get busy() { return busy; },
+    /** Files in the in-flight apply()/undoApply() write, and how many of that
+     *  write's per-plugin batches have settled so far. 0/0 outside a write. */
+    get busyTotal() { return busyTotal; },
+    get busyDone() { return busyDone; },
     /** True while the SSE stream is reconnecting after an unexpected body end (§9.4). */
     get reconnecting() { return reconnecting; },
     /** The durable session id, or null in in-memory mode. */
     get sessionId() { return sessionId; },
-    get canUndo() { return applied && lastApplied.length > 0 && !busy; },
+    get canUndo() { return applied && lastApplied.length > 0 && !busy && !manual.busy; },
     get acceptedCount() { return acceptedCount; },
     get canApply() { return canApply; },
     /** True when an errored-only retry (§9.22) can run: the session is settled
      *  (not running/hydrating/applying), a method is selected, and at least one
      *  row errored in the last run. Drives the "Retry N errored" affordance. */
     get canRetryErrored() {
-      return !running && !hydrating && !busy && selected.length >= 1 && tallyErrored > 0;
+      return !running && !hydrating && !busy && !manual.busy && selected.length >= 1 && tallyErrored > 0;
     },
     /** End-of-run tally by row category, maintained incrementally (a per-event
      *  full-row scan is O(files²) over a run — see the counter block above).
@@ -520,7 +558,7 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
      *  generation counter so any in-flight continuation after the await silently
      *  discards itself instead of opening a stale stream. */
     async run(): Promise<void> {
-      if (running || hydrating || selected.length === 0) return;
+      if (running || hydrating || manual.busy || selected.length === 0) return;
       // Set running synchronously — this is the real latch.
       running = true;
       const gen = ++generation;
@@ -684,7 +722,7 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
      *  rate-limit cause) without re-streaming files that failed for an
      *  unfixable reason. Omitting it retries every errored row (§9.22). */
     async retryErrored(only?: readonly string[]): Promise<void> {
-      if (running || hydrating || busy || selected.length === 0) return;
+      if (running || hydrating || busy || manual.busy || selected.length === 0) return;
       const onlySet = only ? new Set(only) : null;
       const erroredHashes: string[] = [];
       for (const r of rows) {
@@ -817,6 +855,11 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
       // Latch synchronously so a second click (canApply reads !busy) is rejected
       // before it can issue a duplicate write.
       busy = true;
+      // Reset the write-progress counters; busyTotal is filled in once the
+      // per-plugin groups are known below (0 until then, so the CTA shows a
+      // bare "Applying…" during the pre-request walk rather than a stale count).
+      busyTotal = 0;
+      busyDone = 0;
       // Clear any stale error from a prior failed write, so a successful retry
       // doesn't leave the old error bar showing above the applied confirmation.
       error = null;
@@ -876,11 +919,19 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
         if (largeApply && end < rows.length) await yieldToPaint();
       }
 
-      // One apply per plugin, concurrent.
+      // One apply per plugin, concurrent. busyTotal/busyDone give the CTA a
+      // real "N/M files" readout: total is known now (sum of each batch's file
+      // count — the same figure the daemon receives in each POST body), done
+      // increments as each batch's request settles (success or failure) so a
+      // multi-plugin apply shows real progress and the common single-plugin
+      // case jumps 0→N when its one request completes.
       const groupEntries = [...groups.entries()];
+      busyTotal = groupEntries.reduce((sum, [, files]) => sum + files.length, 0);
       const results = await Promise.allSettled(
         groupEntries.map(([pluginId, files]) =>
-          deps.apply(pluginId, files, sessionId).then((summary) => ({ pluginId, files, summary })),
+          deps.apply(pluginId, files, sessionId)
+            .then((summary) => ({ pluginId, files, summary }))
+            .finally(() => { busyDone += files.length; }),
         ),
       );
 
@@ -964,7 +1015,7 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
      *  applied/lastApplied and returns summed removals. On partial/full failure
      *  keeps the still-applied entries, sets error, returns null. */
     async undoApply(): Promise<TagSessionUnapplySummary | null> {
-      if (!applied || lastApplied.length === 0 || busy) return null;
+      if (!applied || lastApplied.length === 0 || busy || manual.busy) return null;
       // Latch synchronously so a double-click doesn't fire two unapply writes.
       busy = true;
       // Clear any stale error from a prior failed undo so a successful retry
@@ -972,6 +1023,12 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
       error = null;
 
       const entries = lastApplied.slice(); // stable snapshot
+      // busyTotal/busyDone give the Undo button a real "N/M files" readout.
+      // Unlike apply()'s concurrent batches, undo processes entries
+      // sequentially, so done grows one real step at a time as each
+      // plugin's unapply request completes.
+      busyTotal = entries.reduce((sum, e) => sum + e.files.length, 0);
+      busyDone = 0;
       let totalRemoved = 0;
       // Distinct hashes across succeeded unapplies (mirror of apply §4.6): two
       // plugins that both wrote a file undo that one file once, so the toast
@@ -997,6 +1054,7 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
           stillApplied.push(entry);
           failedMessages.push(e instanceof Error ? e.message : String(e));
         }
+        busyDone += entry.files.length;
       }
 
       if (stillApplied.length === 0) {
@@ -1027,9 +1085,14 @@ export function createTagSession(files: FileDto[], deps: TagSessionDeps = realDe
      *  Returns a summary of what this retry wrote, or null if all batches failed
      *  again (error is set in that case; the caller reads it). */
     async retryFailedApply(): Promise<TagSessionApplySummary | null> {
-      if (failedBatches.length === 0 || busy) return null;
+      if (failedBatches.length === 0 || busy || manual.busy) return null;
       // Latch synchronously so a second click is rejected before the await.
       busy = true;
+      // Reset the apply/undo write-progress counters (shared with apply() and
+      // undoApply() via `busy`) so a stale count from a prior write can't leak
+      // into the Undo button's label — this codepath doesn't render one itself.
+      busyTotal = 0;
+      busyDone = 0;
       error = null;
 
       const toRetry = failedBatches.slice(); // stable snapshot

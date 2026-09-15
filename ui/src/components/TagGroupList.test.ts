@@ -127,4 +127,29 @@ describe('TagGroupList', () => {
     await fireEvent.keyDown(chip('series:metroid'), { key: 'r' });
     expect(onreject).toHaveBeenCalledTimes(1);
   });
+
+  it('the ↑ glyph renders only for a pushed tag and names every repo', () => {
+    const pushedTag: TagDetail = {
+      tag: 'character:samus', presence: 'local', services: [], relations: false,
+      pushed: ['aaa-vps', 'ptr'],
+    };
+    const g: TagGroup<TagDetail>[] = [
+      { id: 'character', name: 'Character', color: '#5f9e6b', tags: [pushedTag] },
+    ];
+    render(TagGroupList, { groups: g, onremove: () => {}, onreject: () => {}, onsearchtag: () => {} });
+    expect(screen.getByLabelText('pushed to aaa-vps, ptr')).toBeInTheDocument();
+  });
+
+  it('a tag with only an origin chip renders no pushed glyph', () => {
+    const originOnly: TagDetail = {
+      tag: 'creator:botpic', presence: 'local', services: [], relations: false,
+      origin: 'wd14-tagger',
+    };
+    const g: TagGroup<TagDetail>[] = [
+      { id: 'creator', name: 'Creator', color: '#9a6fb0', tags: [originOnly] },
+    ];
+    render(TagGroupList, { groups: g, onremove: () => {}, onreject: () => {}, onsearchtag: () => {} });
+    expect(screen.getByTestId('origin-chip')).toBeInTheDocument();
+    expect(screen.queryByLabelText(/^pushed to /)).toBeNull();
+  });
 });

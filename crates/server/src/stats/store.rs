@@ -274,6 +274,8 @@ impl StatsDb {
     /// stale rows. Idempotent: `INSERT … ON CONFLICT DO NOTHING` guards all
     /// folds. Advances `stats_meta['last_rollup_hour']` on success.
     pub(crate) fn roll_and_prune(&self, now: i64) -> anyhow::Result<()> {
+        let started = std::time::Instant::now();
+        tracing::debug!(target: "stats", now, "roll_and_prune started");
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
 
@@ -383,6 +385,11 @@ impl StatsDb {
             rusqlite::params![cur_hour.to_string()],
         )?;
         tx.commit()?;
+        tracing::debug!(
+            target: "stats",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "roll_and_prune complete"
+        );
         Ok(())
     }
 }

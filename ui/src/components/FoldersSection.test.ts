@@ -4,6 +4,7 @@ import { render, screen, fireEvent } from '@testing-library/svelte';
 import FoldersSection from './FoldersSection.svelte';
 import * as api from '../lib/api';
 import { activity } from '../lib/activity.svelte';
+import { modals } from '../lib/modal-stack.svelte';
 
 vi.mock('../lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof api>();
@@ -16,6 +17,8 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
 // clear leftover (e.g. still-running) activities between tests to keep them isolated.
 afterEach(() => {
   for (const a of [...activity.activities]) activity.dismiss(a.id);
+  // An unmounted confirmation would otherwise leave its layer on the stack.
+  modals.reset();
 });
 
 describe('FoldersSection', () => {
@@ -70,7 +73,9 @@ describe('FoldersSection', () => {
     render(FoldersSection, { onimported: () => {} });
     await fireEvent.input(screen.getByLabelText('folder path'), { target: { value: '/photos' } });
     await fireEvent.click(screen.getByText('Scan'));
-    expect(await screen.findByText('could not reach daemon')).toBeInTheDocument();
+    expect(
+      await screen.findByText("Couldn't scan this folder. Check the daemon is running, then try again."),
+    ).toBeInTheDocument();
   });
 
   it('shows a determinate bar and live count while scanning', async () => {
@@ -285,7 +290,9 @@ describe('FoldersSection watched roots', () => {
     render(FoldersSection, { onimported: () => {}, onremoved });
     await fireEvent.click(await screen.findByLabelText('stop watching /media/photos'));
     await fireEvent.click(screen.getByRole('button', { name: 'Keep files' }));
-    expect(await screen.findByText('not a watched root: /media/photos')).toBeInTheDocument();
+    expect(
+      await screen.findByText("Couldn't stop watching this folder. It may already be gone: refresh and try again."),
+    ).toBeInTheDocument();
     expect(onremoved).not.toHaveBeenCalled();
   });
 
@@ -304,6 +311,84 @@ describe('FoldersSection watched roots', () => {
     await fireEvent.click(screen.getByLabelText('stop watching /b'));
     expect(await screen.findByRole('alert')).toHaveTextContent(/still being removed/i);
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('moves focus into the confirmation, onto the safe choice', async () => {
+    vi.mocked(api.listRoots).mockResolvedValue(['/media/photos']);
+    render(FoldersSection, { onimported: () => {} });
+    await fireEvent.click(await screen.findByLabelText('stop watching /media/photos'));
+    // Cancel, not a destroying action: a reflexive Enter must keep the folder.
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Cancel' }));
+  });
+
+  it('keeps Tab inside the confirmation, away from the rows behind it', async () => {
+    vi.mocked(api.listRoots).mockResolvedValue(['/media/photos', '/media/art']);
+    render(FoldersSection, { onimported: () => {} });
+    await fireEvent.click(await screen.findByLabelText('stop watching /media/photos'));
+
+    const cancel = screen.getByRole('button', { name: 'Cancel' });
+    const hide = screen.getByRole('button', { name: 'Hide files' });
+
+    // Forward off the last control wraps to the first, rather than reaching the
+    // other folder's remove button behind the dialog.
+    hide.focus();
+    await fireEvent.keyDown(hide, { key: 'Tab' });
+    expect(document.activeElement).toBe(cancel);
+
+    // And backward off the first wraps to the last.
+    await fireEvent.keyDown(cancel, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(hide);
+  });
+
+  it('Escape closes the confirmation and returns focus to the button that opened it', async () => {
+    vi.mocked(api.listRoots).mockResolvedValue(['/media/photos']);
+    render(FoldersSection, { onimported: () => {} });
+    const trigger = await screen.findByLabelText('stop watching /media/photos');
+    await fireEvent.click(trigger);
+
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    await tick();
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(api.removeRoot).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('Cancel returns focus to the button that opened the confirmation', async () => {
+    vi.mocked(api.listRoots).mockResolvedValue(['/media/photos']);
+    render(FoldersSection, { onimported: () => {} });
+    const trigger = await screen.findByLabelText('stop watching /media/photos');
+    await fireEvent.click(trigger);
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('owns the modal stack only while the confirmation is up', async () => {
+    vi.mocked(api.listRoots).mockResolvedValue(['/media/photos']);
+    render(FoldersSection, { onimported: () => {} });
+    expect(modals.blocked).toBe(false);
+
+    await fireEvent.click(await screen.findByLabelText('stop watching /media/photos'));
+    expect(modals.isTop('folder-remove')).toBe(true);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await tick();
+    expect(modals.blocked).toBe(false);
+  });
+
+  it('parks focus on the section when the confirmed row disappears', async () => {
+    vi.mocked(api.listRoots)
+      .mockResolvedValueOnce(['/media/photos'])
+      .mockResolvedValueOnce([]);
+    vi.mocked(api.removeRoot).mockResolvedValue();
+    const { container } = render(FoldersSection, { onimported: () => {} });
+    await fireEvent.click(await screen.findByLabelText('stop watching /media/photos'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Hide files' }));
+
+    // The triggering row is gone with the folder; focus must stay inside the
+    // panel rather than falling to <body>, where Tab would restart from the top.
+    await vi.waitFor(() => expect(document.activeElement).toBe(container.querySelector('.folders')));
   });
 
   it('marks the removed row busy across removeRoot and refreshRoots', async () => {

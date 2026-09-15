@@ -153,6 +153,7 @@ mod tests {
             origins: vec!["test".into()],
             settings_schema: specs,
             needs: vec![],
+            generated: false,
             dir: PathBuf::new(),
         }
     }

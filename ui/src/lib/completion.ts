@@ -14,7 +14,64 @@ export interface TagPick {
   namespace: string;
   subtag: string;
 }
-export type CompletionPick = NamespacePick | TagPick;
+/** A `system:` predicate hint chosen from the dropdown. `insert` is the full
+ *  replacement for the trailing token (leading `-` included when the user typed
+ *  one); `space` says whether the predicate is complete as written. */
+export interface SystemPick {
+  kind: 'system';
+  insert: string;
+  space: boolean;
+}
+export type CompletionPick = NamespacePick | TagPick | SystemPick;
+
+export interface SystemHint {
+  insert: string;
+  label: string;
+  hint: string;
+  space: boolean;
+}
+
+/** The `system:` predicate table, in dropdown order. Complete predicates insert
+ *  with a trailing space; ones still needing a comparator or value do not, so
+ *  the caret lands where the user types next. Mirrors the README cheat sheet. */
+const SYSTEM_HINTS: readonly Omit<SystemHint, 'label'>[] = [
+  { insert: 'system:untagged', hint: 'no visible tags', space: true },
+  { insert: 'system:imported_at', hint: 'date or age, e.g. <1d', space: false },
+  { insert: 'system:created_at', hint: 'date or age, e.g. >=2026-01-01', space: false },
+  { insert: 'system:modified_at', hint: 'date or age, e.g. <1w', space: false },
+  { insert: 'system:name=', hint: 'filename glob, e.g. IMG_*', space: false },
+  { insert: 'system:size', hint: 'bytes, e.g. >2mb', space: false },
+  { insert: 'system:width', hint: 'pixels', space: false },
+  { insert: 'system:height', hint: 'pixels', space: false },
+  { insert: 'system:duration', hint: 'length, e.g. >30s', space: false },
+  { insert: 'system:type=', hint: 'mime, e.g. image/png', space: false },
+  { insert: 'system:origin=', hint: 'tag source, e.g. manual', space: false },
+];
+
+/** Decision 19 trigger: after an optional leading `-`, the token starts with
+ *  `system:` or is a case-insensitive prefix of it at least three characters
+ *  long. Such a token can never match a tag, so the tag request is skipped
+ *  even when no hint entry matches it (`system:size>2`). */
+export function isSystemToken(token: string): boolean {
+  const body = (token.startsWith('-') ? token.slice(1) : token).toLowerCase();
+  return body.startsWith('system:') || (body.length >= 3 && 'system:'.startsWith(body));
+}
+
+/** Dropdown hints for a trailing token that is (a prefix of) a `system:`
+ *  predicate. Triggers only after three characters (`sys`) so real tags starting
+ *  with `s` are not buried; case-insensitive; an optional leading `-` is kept
+ *  on the inserted text. Returns `[]` when the token is not a system prefix. */
+export function systemHints(token: string): SystemHint[] {
+  if (!isSystemToken(token)) return [];
+  const negated = token.startsWith('-');
+  const body = (negated ? token.slice(1) : token).toLowerCase();
+  const sign = negated ? '-' : '';
+  return SYSTEM_HINTS.filter((h) => h.insert.startsWith(body)).map((h) => ({
+    ...h,
+    insert: `${sign}${h.insert}`,
+    label: `${sign}${h.insert}`,
+  }));
+}
 
 /** The trailing token of `query` and the index where it starts. Honors a quoted
  *  value so `character:"zero mission"` stays one token; mirrors the daemon's
@@ -58,12 +115,16 @@ export function quoteTagForQuery(tag: string): string {
 
 /** Replace the trailing token of `query` with `pick`. A namespace pick ends with
  *  `:` and keeps the dropdown open (no trailing space); a tag pick writes the full
- *  `namespace:subtag` (bare subtag when unnamespaced) plus a trailing space. */
+ *  `namespace:subtag` (bare subtag when unnamespaced) plus a trailing space; a
+ *  system pick writes `insert`, with a trailing space only when it is complete. */
 export function applyCompletion(query: string, pick: CompletionPick): string {
   const { start } = lastToken(query);
   const head = query.slice(0, start);
   if (pick.kind === 'namespace') {
     return `${head}${pick.namespace}:`;
+  }
+  if (pick.kind === 'system') {
+    return `${head}${pick.insert}${pick.space ? ' ' : ''}`;
   }
   const value = needsQuote(pick.subtag) ? `"${pick.subtag}"` : pick.subtag;
   const full = pick.namespace ? `${pick.namespace}:${value}` : value;

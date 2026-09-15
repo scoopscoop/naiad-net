@@ -106,7 +106,7 @@ describe('tabOutcome', () => {
     // win over the row-error branch so the badge names the whole-run failure.
     const o = tabOutcome({ ...unseen, completed: false, error: 'tagger offline', errored: 3 });
     expect(o).toMatchObject({ label: 'failed', phase: 'failed' });
-    expect(o?.title).toBe('run failed — tagger offline');
+    expect(o?.title).toBe('run failed — open the tab to see why');
   });
 
   it('is mutually exclusive with a live tabProgress badge', () => {

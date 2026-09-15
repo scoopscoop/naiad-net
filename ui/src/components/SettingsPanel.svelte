@@ -2,28 +2,36 @@
   import { onMount, tick } from 'svelte';
   import type { BackupSummary, ImportProgress, RelationsImportSummary, RelationsProgress, RepoDto, ScanSummary, SourceImportSummary } from '../lib/types';
   import { view, LEVEL_MIN, LEVEL_MAX } from '../lib/settings.svelte';
-  import { addRepo, backup, displayConfig, hydrusConfig, hydrusConfigure, hydrusRelationsStream, listRepos, purgeThumbs, reattachRepo, removeRepo, setRepoQueryBits, setThumbSize, sourceImport, sourceImportStream, type ThumbPurgeResult } from '../lib/api';
-  import { crowdForBits, crowdStops, effectiveBits, bytesPerLookup, formatBytes,
+  import { addRepo, backup, displayConfig, hydrusConfig, hydrusConfigure, hydrusRelationsStream, listRepos, purgeThumbs, reattachRepo, removeRepo, setRepoQueryBits, setThumbSize, sourceImportStream, type ThumbPurgeResult } from '../lib/api';
+  import { crowdForBits, crowdStops, effectiveBits, pullBlockedByFloor, bytesPerLookup, formatBytes,
            CROWD_FLOOR, SERVER_FLOOR_BITS, MAX_BITS } from '../lib/crowd';
   import { activity } from '../lib/activity.svelte';
+  import { tagData } from '../lib/tag-data.svelte';
   import FoldersSection from './FoldersSection.svelte';
   import TagCategoriesSection from './TagCategoriesSection.svelte';
   import Icon from './Icon.svelte';
   import PluginList from './PluginList.svelte';
-  import { trapFocus } from '../lib/focus-trap';
+  import PushDialog from './PushDialog.svelte';
+  import { trapFocus, focusOnMount } from '../lib/focus-trap';
+  import { modals, modalLayer } from '../lib/modal-stack.svelte';
 
   interface Props {
     onimported: (summary: ScanSummary) => void;
     onremoved: () => void;
     onrescope: () => void;
+    /** The set of attached repos changed (#298). App keeps its own copy for
+     *  the push menus and dialog; without this it only ever fetched at
+     *  startup, so a repo subscribed or detached mid-session was invisible —
+     *  or lingered as a target — until the next launch. */
+    onreposchanged: () => void;
   }
-  let { onimported, onremoved, onrescope }: Props = $props();
+  let { onimported, onremoved, onrescope, onreposchanged }: Props = $props();
 
   // Only the Tauri webview exposes the IPC bridge; in a plain browser the
   // native dialog is unavailable, so the picker button stays hidden.
   const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
-  type Tab = 'display' | 'tags' | 'library' | 'sync' | 'plugins';
+  type Tab = 'display' | 'tags' | 'library' | 'pull' | 'plugins';
 
   let open = $state(false);
   let tab = $state<Tab>('display');
@@ -43,6 +51,7 @@
   let importProgress = $state<ImportProgress | null>(null);
   let importError = $state<string | null>(null);
   let configError = $state<string | null>(null);
+  let hydrusSaving = $state(false);
   let relationsResult = $state<RelationsImportSummary | null>(null);
   let relationsProgress = $state<RelationsProgress | null>(null);
 
@@ -57,6 +66,7 @@
   let thumbGenSize = $state(360);
   let thumbSizeError = $state<string | null>(null);
   let purgeBusy = $state(false);
+  let thumbSizeBusy = $state(false);
   let purgeResult = $state<ThumbPurgeResult | null>(null);
   let purgeError = $state<string | null>(null);
 
@@ -128,17 +138,21 @@
   async function onThumbGenSize(e: Event) {
     const size = Number((e.currentTarget as HTMLSelectElement).value);
     thumbSizeError = null;
+    thumbSizeBusy = true;
     try {
       const cfg = await setThumbSize(size);
       thumbGenSize = cfg.thumb_size;
       markSaved();
     } catch (err) {
-      thumbSizeError = err instanceof Error ? err.message : String(err);
+      console.warn('setThumbSize failed', err);
+      thumbSizeError = "Couldn't change the thumbnail size.";
       try {
         thumbGenSize = (await displayConfig()).thumb_size;
       } catch {
         // Leave the last-known value if the re-read also fails.
       }
+    } finally {
+      thumbSizeBusy = false;
     }
   }
 
@@ -159,7 +173,7 @@
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      purgeError = msg;
+      purgeError = "Couldn't purge old thumbnails. Try again in a moment.";
       job.fail(msg);
     } finally {
       purgeBusy = false;
@@ -177,11 +191,15 @@
 
   async function saveHydrusConfig() {
     configError = null;
+    hydrusSaving = true;
     try {
       await hydrusConfigure(hydrusDir, parsedServices());
       markSaved();
     } catch (e) {
-      configError = e instanceof Error ? e.message : String(e);
+      console.warn('hydrusConfigure failed', e);
+      configError = "Couldn't save the Hydrus settings. Check the folder path, then try again.";
+    } finally {
+      hydrusSaving = false;
     }
   }
 
@@ -194,54 +212,68 @@
     } catch (e) {
       // A denied capability or missing bridge rejects here; surface it (the text
       // field still works as a fallback).
-      configError = e instanceof Error ? e.message : String(e);
+      console.warn('Hydrus DB picker failed', e);
+      configError = "Couldn't open the folder picker. Type the path instead.";
     }
   }
 
-  // The full import is one blocking request; the library import streams so tags
-  // land — and report — file-by-file. Both also report into the activity store
-  // (the seam for the future central indicator, #34).
+  // Human-readable text for one progress tick, both for the activity job
+  // detail line and the in-panel status paragraph. The library import has a
+  // file count to show; the full import doesn't (it streams by phase, not by
+  // file), so each phase gets its own line — the point is that *something*
+  // visibly moves instead of one static spinner.
+  function importPhaseDetail(p: ImportProgress): string {
+    switch (p.phase) {
+      case 'library':
+        return `${p.files.toLocaleString('en-US')}/${p.total.toLocaleString('en-US')} files · ${p.mappings.toLocaleString('en-US')} tags`;
+      case 'backfill':
+        return 'Backfilling file hashes…';
+      case 'mappings':
+        return `${p.mappings.toLocaleString('en-US')} tags staged so far…`;
+      case 'resolve':
+        return `Resolving ${p.mappings.toLocaleString('en-US')} staged tags…`;
+      default:
+        return `${p.mappings.toLocaleString('en-US')} tags`;
+    }
+  }
+
+  // Both the library and full import stream now: tags land — and report —
+  // incrementally either way (visibility fix: the full import used to be one
+  // blocking request with no progress at all). Both also report into the
+  // activity store (the seam for the future central indicator, #34).
   async function runImport(libraryOnly: boolean) {
     importBusy = true;
     importResult = null;
     importProgress = null;
     importError = null;
     const job = activity.begin({ label: 'Hydrus import', kind: 'import' });
-    if (!libraryOnly) {
-      try {
-        importResult = await sourceImport('hydrus', false);
-        job.succeed({ detail: `${importResult.mappings_resolved} resolved` });
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        importError = msg;
-        job.fail(msg);
-      } finally {
-        importBusy = false;
-      }
-      return;
-    }
-    sourceImportStream('hydrus', {
-      onProgress: (p) => {
-        importProgress = p;
-        job.progress({
-          detail: `${p.files}/${p.total} files · ${p.mappings} tags`,
-          done: p.files,
-          total: p.total,
-        });
+    sourceImportStream(
+      'hydrus',
+      {
+        onProgress: (p) => {
+          importProgress = p;
+          job.progress({
+            detail: importPhaseDetail(p),
+            done: libraryOnly ? p.files : undefined,
+            total: libraryOnly ? p.total : undefined,
+          });
+        },
+        onSummary: (s) => {
+          importResult = s;
+          importProgress = null;
+          importBusy = false;
+          job.succeed({ detail: `${s.mappings_resolved} resolved` });
+          onrescope(); // re-run the current search so newly-tagged files reflect it
+        },
+        onError: (m) => {
+          importError = "Couldn't import from Hydrus. Try again.";
+          importProgress = null;
+          importBusy = false;
+          job.fail(m);
+        },
       },
-      onSummary: (s) => {
-        importResult = s;
-        importProgress = null;
-        importBusy = false;
-        job.succeed({ detail: `${s.mappings_resolved} resolved` });
-        onrescope(); // re-run the current search so newly-tagged files reflect it
-      },
-      onError: (m) => {
-        importError = m;
-        importBusy = false;
-        job.fail(m);
-      },
-    });
+      libraryOnly,
+    );
   }
 
   async function runBackup() {
@@ -255,58 +287,121 @@
       job.succeed({ detail: `${(result.bytes / 1_048_576).toFixed(1)} MB` });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      backupError = msg;
+      backupError = "Couldn't back up the database. Try again.";
       job.fail(msg);
     } finally {
       backupBusy = false;
     }
   }
 
-  // Sync tab — repos state
+  // Pull tab — repos state
   let repos = $state<RepoDto[]>([]);
   let newRepoUrl = $state('');
   let repoError = $state<string | null>(null);
+  // The daemon's own reason (handshake refusal, bad scheme, already subscribed):
+  // kept under a Details label, same pattern as PullFailureModal (#228 decision 4).
+  let repoErrorDetail = $state<string | null>(null);
   let repoBusy = $state(false);
   let confirmRemove = $state<string | null>(null);
+  /** Repo the user asked to push the whole library to (#295); non-null shows
+   *  the push dialog. The dialog carries the service picker and the preview
+   *  counts, so this row needs no confirmation of its own. */
+  let pushAllTo = $state<string | null>(null);
   let purgeOnRemove = $state(false);
+  let reposLoading = $state(false);
+  /** Repos whose privacy width is being written. Per-repo so one save never
+   *  freezes another repo's control; `Record`, not `Set` — plain Sets are not
+   *  deeply reactive under runes (Inspector.svelte:70 uses the same shape). */
+  let savingBits = $state<Record<string, boolean>>({});
+
+  /** The attached repo names as of the last time this component reported them,
+   *  so a refresh that changed nothing does not make App re-fetch. NUL-joined
+   *  because a repo name cannot contain one. */
+  let reportedAttached = '';
 
   async function refreshRepos() {
+    reposLoading = true;
     try {
       repos = await listRepos();
+      // Signalled from here rather than from each mutation, so add, remove,
+      // purge-remove and re-attach are all covered and a future fifth route
+      // cannot forget to (#298). Detached rows are excluded because App's
+      // push menus exclude them: detaching or re-attaching changes the
+      // attached set without changing the row count.
+      const attached = repos
+        .filter((r) => !r.detached)
+        .map((r) => r.name)
+        .sort()
+        // NUL separator: a repo name cannot contain one, so the join is
+        // unambiguous. Written via fromCharCode to keep a control character
+        // out of the source file itself.
+        .join(String.fromCharCode(0));
+      if (attached !== reportedAttached) {
+        reportedAttached = attached;
+        onreposchanged();
+      }
     } catch (e) {
-      repoError = e instanceof Error ? e.message : String(e);
+      console.warn('listRepos failed', e);
+      repoError = "Couldn't load your repos. Try again in a moment.";
+      repoErrorDetail = null;
+    } finally {
+      reposLoading = false;
     }
   }
 
   async function doAddRepo() {
     const url = newRepoUrl.trim();
     if (!url) {
-      repoError = 'url is required';
+      repoError = 'Enter a repo URL first.';
+      repoErrorDetail = null;
       return;
     }
     repoBusy = true;
     repoError = null;
+    repoErrorDetail = null;
     try {
       await addRepo(url);
       newRepoUrl = '';
       markSaved();
       await refreshRepos();
     } catch (e) {
-      repoError = e instanceof Error ? e.message : String(e);
+      console.warn('addRepo failed', e);
+      repoError = "Couldn't add that repo. Check the URL and try again.";
+      repoErrorDetail = e instanceof Error ? e.message : String(e);
     } finally {
       repoBusy = false;
     }
   }
 
   async function doRemoveRepo(name: string) {
+    // A remove with "also delete its pulled tags" checked can purge hundreds
+    // of thousands of rows and take seconds; flag busy so the confirm button
+    // reads "purging…"/"removing…" and never looks idle mid-delete — same
+    // shape as doPurgeDetached (CLAUDE.md "Progress & logging for long / bulk
+    // work").
+    repoBusy = true;
     repoError = null;
+    repoErrorDetail = null;
     try {
       await removeRepo(name, purgeOnRemove);
       confirmRemove = null;
       markSaved();
       await refreshRepos();
+      // #314: a purge deletes this repo's mappings library-wide, so every view
+      // reading tags is now stale — a gallery filtered on a purged tag keeps
+      // showing its old tiles and count until something re-runs it. Only after
+      // the await, and only when tags were actually deleted: detaching keeps
+      // every mapping (the service row survives with a NULL url), so nothing a
+      // tag view shows can have changed.
+      if (purgeOnRemove) {
+        tagData.invalidate();
+        onrescope();
+      }
     } catch (e) {
-      repoError = e instanceof Error ? e.message : String(e);
+      console.warn('removeRepo failed', e);
+      repoError = "Couldn't remove that repo. Try again.";
+    } finally {
+      repoBusy = false;
     }
   }
 
@@ -324,13 +419,19 @@
     // looks idle mid-delete (CLAUDE.md "Progress & logging for long / bulk work").
     repoBusy = true;
     repoError = null;
+    repoErrorDetail = null;
     try {
       await removeRepo(name, true);
       confirmPurge = null;
       markSaved();
       await refreshRepos();
+      // #314: same staleness as doRemoveRepo's purge branch — this path is
+      // always a purge, so the refresh is unconditional.
+      tagData.invalidate();
+      onrescope();
     } catch (e) {
-      repoError = e instanceof Error ? e.message : String(e);
+      console.warn('purge detached repo failed', e);
+      repoError = "Couldn't purge that repo. Try again.";
     } finally {
       repoBusy = false;
     }
@@ -339,11 +440,13 @@
   async function doReattach(name: string) {
     const url = reattachUrl.trim();
     if (!url) {
-      repoError = 'url is required';
+      repoError = 'Enter a URL to re-attach to.';
+      repoErrorDetail = null;
       return;
     }
     repoBusy = true;
     repoError = null;
+    repoErrorDetail = null;
     try {
       await reattachRepo(name, url);
       reattachFor = null;
@@ -351,14 +454,16 @@
       markSaved();
       await refreshRepos();
     } catch (e) {
-      repoError = e instanceof Error ? e.message : String(e);
+      console.warn('reattachRepo failed', e);
+      repoError = "Couldn't re-attach that repo. Check the URL and try again.";
+      repoErrorDetail = e instanceof Error ? e.message : String(e);
     } finally {
       repoBusy = false;
     }
   }
 
   $effect(() => {
-    if (tab === 'sync') void refreshRepos();
+    if (tab === 'pull') void refreshRepos();
   });
 
   let nakedByRepo = $state<Record<string, boolean>>({});
@@ -373,24 +478,27 @@
   function nakedFor(repo: RepoDto): boolean {
     if (repo.name in nakedByRepo) return nakedByRepo[repo.name];
     if (repo.count != null) {
-      return crowdForBits(repo.count, effectiveBits(repo.advertised_bits, currentBits(repo), repo.min_query_bits)) < CROWD_FLOOR;
+      return crowdForBits(repo.count, effectiveBits(repo.advertised_bits, currentBits(repo))) < CROWD_FLOOR;
     }
     return currentBits(repo) > FALLBACK_CAP;
   }
   async function saveBits(repo: RepoDto, bits: number) {
+    // The width control uses aria-disabled (not disabled) so it keeps
+    // keyboard focus through the save — see the range input below. Guard
+    // here instead so a second change event while saving is a no-op rather
+    // than a duplicate request.
+    if (savingBits[repo.name]) return;
+    savingBits[repo.name] = true;
     try {
       await setRepoQueryBits(repo.name, bits);
       await refreshRepos();
     } catch (e) {
-      repoError = `failed to set query width for ${repo.name}: ${e}`;
+      console.warn(`setRepoQueryBits failed for ${repo.name}`, e);
+      repoError = `Couldn't change the privacy setting for ${repo.name}. Try again.`;
+      repoErrorDetail = null;
+    } finally {
+      delete savingBits[repo.name];
     }
-  }
-
-  /** Svelte action: focuses the node immediately after it mounts.
-   *  Used to move keyboard focus to the confirm button when the inline
-   *  confirm row appears (replacing the remove button). */
-  function focusOnMount(node: HTMLElement) {
-    node.focus();
   }
 
   // Relations pull: same SSE + activity treatment as the library import, but
@@ -418,7 +526,7 @@
         onrescope(); // aliases change how existing tags display/search
       },
       onError: (m) => {
-        importError = m;
+        importError = 'Pulling tag relations stopped. Try again.';
         importBusy = false;
         job.fail(m);
       },
@@ -426,9 +534,17 @@
   }
 </script>
 
+<!-- Escape is claimed on `window` rather than on the dialog element so it still
+     closes the panel when focus has drifted outside it. `isTop` is what keeps
+     that from over-reaching (#307): a nested confirmation owns Escape while it
+     is up. App's global handler is also on `window`, so it cannot be stopped
+     from here — it stands down on its own because `modals.blocked` is true for
+     as long as this panel is open. -->
 <svelte:window
   onkeydown={(e) => {
-    if (open && e.key === 'Escape') close();
+    if (!open || e.key !== 'Escape' || !modals.isTop('settings')) return;
+    e.preventDefault();
+    close();
   }}
 />
 
@@ -440,7 +556,7 @@
   <!-- Inert dim layer: clicking out must not discard mid-edit settings state;
        closing is the × button or Escape only. -->
   <div class="backdrop"></div>
-  <div class="modal" role="dialog" aria-modal="true" aria-label="settings" tabindex="-1" bind:this={modalEl} use:trapFocus>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="settings" tabindex="-1" bind:this={modalEl} use:trapFocus use:modalLayer={'settings'}>
     <header>
       <h2>Settings</h2>
       <button class="close" aria-label="close settings" onclick={close}><Icon name="close" size={16} /></button>
@@ -465,9 +581,9 @@
           onclick={() => (tab = 'library')}>Library</button>
         <button
           role="tab"
-          class:active={tab === 'sync'}
-          aria-selected={tab === 'sync'}
-          onclick={() => (tab = 'sync')}>Sync</button>
+          class:active={tab === 'pull'}
+          aria-selected={tab === 'pull'}
+          onclick={() => (tab = 'pull')}>Pull</button>
         <button
           role="tab"
           class:active={tab === 'plugins'}
@@ -506,7 +622,9 @@
               <select
                 aria-label="thumbnail generation size"
                 value={thumbGenSize}
-                onchange={onThumbGenSize}>
+                onchange={onThumbGenSize}
+                disabled={thumbSizeBusy}
+                aria-busy={thumbSizeBusy}>
                 {#each THUMB_SIZE_PRESETS as size (size)}
                   <option value={size}>{size}px</option>
                 {/each}
@@ -590,15 +708,17 @@
               <p class="import-error">{backupError}</p>
             {/if}
           </section>
-        {:else if tab === 'sync'}
+        {:else if tab === 'pull'}
           <section class="placeholder">
             <h3>Blocked tags</h3>
             <p class="soon">Coming soon — block individual tags, patterns, or authors.</p>
           </section>
           <section>
             <h3>Repos</h3>
-            {#if repos.length === 0}
-              <p class="soon">no repos subscribed</p>
+            {#if reposLoading && repos.length === 0}
+              <p class="loading-line" role="status">Loading repos…</p>
+            {:else if repos.length === 0}
+              <p class="soon">No repos added yet.</p>
             {/if}
             {#each repos as repo (repo.name)}
               <div class="row repo-row">
@@ -652,17 +772,38 @@
                   {/if}
                 {:else}
                 <span class="repo-id"><span class="repo-name">{repo.name}</span> <span class="repo-url">{repo.url}</span></span>
+                <!-- The ceiling is absolute (ADR 0001 §8): a repo whose floor is
+                     finer than the ceiling permits gets no query at all, so say
+                     what it wants and what allowing it costs (#300). One copy —
+                     both the known-size and bits-only rows render it. -->
+                {#snippet floorRefused(floorBits: number | undefined)}
+                  <span class="floor-warning">This repo won't answer queries coarser than {floorBits} bits. Your current width is coarser, so pulls from it are refused until you choose {floorBits} bits or finer — which reveals more of each hash to this repo. If that width isn't offered above, tick "allow naked pulls" to show it.</span>
+                {/snippet}
                 {#if repo.advertised_bits == null}
                   <span class="repo-width">no bucketing yet — pulled whole, or awaiting first handshake</span>
                 {:else if repo.count == null}
-                  <div class="repo-crowd">
+                  {@const blocked = pullBlockedByFloor(repo.advertised_bits, currentBits(repo), repo.min_query_bits)}
+                  <div class="repo-crowd" class:saving={savingBits[repo.name]} aria-busy={savingBits[repo.name] === true}>
                     <label class="repo-width">query width ≤
                       <input type="range" min={SERVER_FLOOR_BITS} max={nakedFor(repo) ? MAX_BITS : FALLBACK_CAP}
-                        value={currentBits(repo)} onchange={(e) => saveBits(repo, +e.currentTarget.value)} />
+                        value={currentBits(repo)}
+                        onchange={(e) => {
+                          if (savingBits[repo.name]) {
+                            // A drag that lands mid-save would otherwise be silently
+                            // swallowed by the guard in saveBits, leaving the thumb
+                            // showing an unsaved value the readout never agreed to.
+                            // Snap it back to the value actually being saved.
+                            e.currentTarget.value = String(currentBits(repo));
+                            return;
+                          }
+                          saveBits(repo, +e.currentTarget.value);
+                        }}
+                        aria-disabled={savingBits[repo.name] === true} />
                       {currentBits(repo)} bits
                     </label>
                     <label class="naked-opt">
                       <input type="checkbox" checked={nakedFor(repo)}
+                        disabled={savingBits[repo.name] === true}
                         onchange={(e) => {
                           const on = e.currentTarget.checked;
                           nakedByRepo[repo.name] = on;
@@ -670,10 +811,13 @@
                         }} />
                       allow naked pulls (near-exact hashes; VPN/trusted only)
                     </label>
+                    {#if blocked}
+                      {@render floorRefused(repo.min_query_bits)}
+                    {/if}
                   </div>
                 {:else}
                   {@const N = repo.count}
-                  {@const eff = effectiveBits(repo.advertised_bits, currentBits(repo), repo.min_query_bits)}
+                  {@const eff = effectiveBits(repo.advertised_bits, currentBits(repo))}
                   {@const naked = nakedFor(repo)}
                   <!-- Bit widths quantize the crowd by powers of two, so the real
                        choice set is a handful of discrete stops (#241), coarsest
@@ -687,7 +831,8 @@
                   {@const hiNonNaked = nonNaked.length > 0 ? nonNaked[nonNaked.length - 1].bits : floorBits}
                   {@const visible = naked ? stops : nonNaked}
                   {@const selBits = Math.min(Math.max(eff, (visible[0]?.bits ?? floorBits)), visible[visible.length - 1]?.bits ?? floorBits)}
-                  <div class="repo-crowd">
+                  {@const blocked = pullBlockedByFloor(repo.advertised_bits, currentBits(repo), repo.min_query_bits)}
+                  <div class="repo-crowd" class:saving={savingBits[repo.name]} aria-busy={savingBits[repo.name] === true}>
                     <span class="crowd-label">Cover crowd</span>
                     <div class="crowd-stops" role="radiogroup" aria-label="cover crowd for {repo.name}">
                       {#each visible as s (s.bits)}
@@ -695,6 +840,7 @@
                           title="{s.bits}-bit buckets · ~{formatBytes(bytesPerLookup(N, s.bits))} per file looked up">
                           <input type="radio" name="crowd-{repo.name}" value={s.bits}
                             checked={s.bits === selBits}
+                            disabled={savingBits[repo.name] === true}
                             onchange={() => saveBits(repo, s.bits)} />
                           {s.crowd.toLocaleString()}
                         </label>
@@ -706,8 +852,12 @@
                         <span class="soon">(server floor — the repo refuses coarser buckets)</span>
                       {/if}
                     </span>
+                    {#if blocked}
+                      {@render floorRefused(repo.min_query_bits)}
+                    {/if}
                     <label class="naked-opt">
                       <input type="checkbox" checked={naked}
+                        disabled={savingBits[repo.name] === true}
                         onchange={(e) => {
                           const on = e.currentTarget.checked;
                           nakedByRepo[repo.name] = on;
@@ -727,13 +877,24 @@
                       class="action-btn"
                       aria-label={`confirm remove ${repo.name}`}
                       use:focusOnMount
-                      onclick={() => doRemoveRepo(repo.name)}>confirm</button>
+                      disabled={repoBusy}
+                      onclick={() => doRemoveRepo(repo.name)}>{repoBusy ? (purgeOnRemove ? 'purging…' : 'removing…') : 'confirm'}</button>
                     <button
                       class="ghost-btn"
                       aria-label={`cancel remove ${repo.name}`}
+                      disabled={repoBusy}
                       onclick={() => (confirmRemove = null)}>cancel</button>
                   </span>
                 {:else}
+                  <!-- #295: the whole-library push lives on the repo row, next
+                       to remove, because it is a repo-scoped action rather than
+                       a selection one. Detached repos have no URL to push to,
+                       so this sits inside the attached branch. -->
+                  <button
+                    class="ghost-btn"
+                    aria-label={`push all tags to ${repo.name}`}
+                    disabled={repoBusy}
+                    onclick={() => (pushAllTo = repo.name)}>push all</button>
                   <button
                     class="ghost-btn"
                     aria-label={`remove repo ${repo.name}`}
@@ -748,6 +909,10 @@
             </div>
             {#if repoError}
               <p class="import-error">{repoError}</p>
+              {#if repoErrorDetail}
+                <p class="details-label">Details</p>
+                <p class="import-error-detail">{repoErrorDetail}</p>
+              {/if}
             {/if}
           </section>
         {:else if tab === 'plugins'}
@@ -783,7 +948,9 @@
               </label>
               <div class="row">
                 <span></span>
-                <button class="action-btn" onclick={saveHydrusConfig}>Save</button>
+                <button class="action-btn" onclick={saveHydrusConfig} disabled={hydrusSaving} aria-busy={hydrusSaving}>
+                  {hydrusSaving ? 'Saving…' : 'Save'}
+                </button>
               </div>
               {#if configError}
                 <p class="import-error">{configError}</p>
@@ -826,8 +993,7 @@
               </p>
               {#if importProgress}
                 <p class="import-result" role="status">
-                  Importing… {importProgress.files}/{importProgress.total} files,
-                  {importProgress.mappings} tags applied.
+                  Importing… {importPhaseDetail(importProgress)}
                 </p>
               {/if}
               {#if importResult}
@@ -864,6 +1030,17 @@
       {/if}
     {/key}
   </div>
+{/if}
+
+<!-- #295: reuses the selection push dialog — same service picker, same preview
+     counts, same activity job — with the file set resolved daemon-side. -->
+{#if pushAllTo}
+  <PushDialog
+    hashes={[]}
+    wholeLibrary
+    repos={[pushAllTo]}
+    onclose={() => (pushAllTo = null)}
+  />
 {/if}
 
 <style>
@@ -1109,6 +1286,19 @@
     font: 500 11.5px/1.5 var(--mono);
     color: var(--err);
   }
+  .details-label {
+    margin: 6px 0 0;
+    font: 600 10px/1 var(--mono);
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--text-faint);
+  }
+  .import-error-detail {
+    margin: 2px 0 0;
+    font: 400 11px/1.5 var(--mono);
+    color: var(--text-faint);
+    overflow-wrap: anywhere;
+  }
   .soon {
     margin: 0;
     font: 500 11.5px/1.5 var(--mono);
@@ -1135,7 +1325,7 @@
   }
   .repo-width {
     font: 11px/1 var(--mono);
-    color: var(--text-faint);
+    color: var(--text-mute);
     flex-basis: 100%;
     margin-top: 2px;
   }
@@ -1174,7 +1364,7 @@
     letter-spacing: 0.06em;
     color: var(--warn);
     border: 1px dashed var(--warn);
-    border-radius: 5px;
+    border-radius: 4px; /* badge */
     padding: 2px 5px;
   }
   .purge-opt {
@@ -1192,25 +1382,49 @@
     gap: 4px;
     margin-top: 2px;
   }
+  /* Disabled tone from DESIGN.md while a width write is in flight. */
+  .repo-crowd.saving {
+    opacity: 0.5;
+  }
+  .loading-line {
+    margin: 0;
+    font: 500 11.5px/1.5 var(--mono);
+    color: var(--text-mute);
+  }
   .repo-crowd label {
     display: inline-flex;
     align-items: center;
     gap: 8px;
     font: 11px/1 var(--mono);
-    color: var(--text-faint);
+    color: var(--text-mute);
     cursor: pointer;
   }
   .repo-crowd input[type='range'] {
     accent-color: var(--accent);
     cursor: pointer;
   }
+  /* Privacy explanations, not ghost controls. Faint read 3.01:1 on the panel
+     at 11px and buried the only description of what a width costs (#315). */
   .crowd-readout {
     font: 11px/1.4 var(--mono);
-    color: var(--text-faint);
+    color: var(--text-mute);
+  }
+  /* The server-floor parenthetical is part of that explanation, so it follows
+     the readout. `.soon` keeps its faint tone everywhere it marks a genuine
+     not-yet-built placeholder. */
+  .crowd-readout .soon {
+    color: inherit;
+  }
+  /* The ceiling is absolute (ADR 0001 §8, #300): when a repo's floor refuses
+     every width the ceiling permits, the pull is refused rather than
+     silently widened, and this line says so. */
+  .floor-warning {
+    font: 11px/1.4 var(--mono);
+    color: var(--warn);
   }
   .crowd-label {
     font: 11px/1 var(--mono);
-    color: var(--text-faint);
+    color: var(--text-mute);
   }
   .crowd-stops {
     display: flex;

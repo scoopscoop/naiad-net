@@ -257,7 +257,7 @@ describe('PluginList', () => {
     await fireEvent.click(header);
 
     expect(
-      screen.getByText('Configured from the Sync tab — nothing to set here.'),
+      screen.getByText('Configured from the Pull tab: nothing to set here.'),
     ).toBeInTheDocument();
   });
 
@@ -269,13 +269,15 @@ describe('PluginList', () => {
       expect(screen.getByText('Hydrus importer')).toBeInTheDocument();
     });
 
-    expect(screen.getByText(/No external plugins found/)).toBeInTheDocument();
+    expect(screen.getByText(/No plugins found yet/)).toBeInTheDocument();
   });
 
   it('shows an import-error line when listPlugins rejects on mount', async () => {
     vi.mocked(api.listPlugins).mockRejectedValue(new Error('daemon offline'));
     render(PluginList, { hydrusBody: makeEmptySnippet() });
-    expect(await screen.findByText('daemon offline')).toBeInTheDocument();
+    expect(
+      await screen.findByText("Couldn't load plugins. Check the daemon is running, then try again."),
+    ).toBeInTheDocument();
     expect(document.querySelector('.import-error')).toBeInTheDocument();
   });
 
@@ -286,7 +288,7 @@ describe('PluginList', () => {
       expect(screen.getByText('Hydrus importer')).toBeInTheDocument();
     });
 
-    expect(screen.queryByText(/No external plugins found/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/No plugins found yet/)).not.toBeInTheDocument();
   });
 
   // Test 8: reload flow

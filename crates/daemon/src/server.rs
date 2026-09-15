@@ -25,18 +25,20 @@ use naiad_api::{
     FileNoteDto, FilePullRepoResult, FilePullReq, FileUrlDto, GallerySortDto, HydrusConfigDto,
     HydrusConfigReq, ImportProgress, NoteCapture, NoteUndo, NoteUndoFile, ParentDto,
     PluginConfigResponse, PluginDto, PluginSettingDto, PullConnecting, PullError, PullProgress,
-    PullRepoOutcome, PullStage, PullSummary, RawTagDto, RejectRequest, RejectResponse,
-    RejectionDto, RelationEdgeDto, RelationPullReq, RelationPullSummary, RelationSectionDto,
-    RelationStatusDto, RelationSubmitReq, RelationTagDto, RelationsImportSummary,
-    RelationsProgress, RepoAddReq, RepoDto, RepoPriorityReq, RepoPullReq, RepoPullSummary,
-    RepoQueryBitsReq, RepoReattachReq, ReportRequest, ScanError, ScanProgress, ScanReq,
-    ScanSummary, SetFileNoteReq, SetPluginConfigReq, SiblingDto, SiblingRemoveReq, SourceImportReq,
-    SourceImportSummary, SubmitReq, TagDetailDto, TagRelationsDto, TagSessionApplyFile,
-    TagSessionApplyReq, TagSessionApplySummary, TagSessionCreateReq, TagSessionCreateResp,
-    TagSessionCurationReq, TagSessionFileError, TagSessionGetResp, TagSessionListResp,
-    TagSessionPair, TagSessionProposalDto, TagSessionResult, TagSessionRunSummary,
-    TagSessionStreamReq, TagSessionSummary, TagSessionUnapplyReq, TagSessionUnapplySummary,
-    TaggerKnownTagsReq, TaggerLookupItem, TaggerLookupReq, TagsReq, UrlCapture, UrlUndoFile,
+    PullRepoOutcome, PullStage, PullSummary, PushConnecting, PushError, PushPreviewDto,
+    PushProgress, PushReq, PushServiceDto, PushSummary, RailCollapsedDto, RailViewDto, RawTagDto,
+    RejectRequest, RejectResponse, RejectionDto, RelationEdgeDto, RelationPullReq,
+    RelationPullSummary, RelationSectionDto, RelationStatusDto, RelationSubmitReq, RelationTagDto,
+    RelationsImportSummary, RelationsProgress, RepoAddReq, RepoDto, RepoPriorityReq, RepoPullReq,
+    RepoPullSummary, RepoQueryBitsReq, RepoReattachReq, ReportRequest, ScanError, ScanProgress,
+    ScanReq, ScanSummary, SetFileNoteReq, SetPluginConfigReq, SiblingDto, SiblingRemoveReq,
+    SourceImportReq, SourceImportSummary, SubmitReq, TagDetailDto, TagRelationsDto,
+    TagSessionApplyFile, TagSessionApplyReq, TagSessionApplySummary, TagSessionCreateReq,
+    TagSessionCreateResp, TagSessionCurationReq, TagSessionFileError, TagSessionGetResp,
+    TagSessionListResp, TagSessionPair, TagSessionProposalDto, TagSessionResult,
+    TagSessionRunSummary, TagSessionStreamReq, TagSessionSummary, TagSessionUnapplyReq,
+    TagSessionUnapplySummary, TaggerKnownTagsReq, TaggerLookupItem, TaggerLookupReq, TagsReq,
+    UrlCapture, UrlUndoFile,
 };
 use naiad_core::Hash;
 use naiad_db::{Db, FileListing, TagSessionRow};
@@ -61,6 +63,10 @@ const THUMB_DECODE_WARN: Duration = Duration::from_secs(5);
 const DB_LOCK_WARN: Duration = Duration::from_secs(1);
 
 const GALLERY_SORT_SETTING_KEY: &str = "ui.gallery_sort";
+const RAIL_WIDTH_SETTING_KEY: &str = "ui.rail.width";
+const RAIL_COLLAPSED_SETTING_KEY: &str = "ui.rail.collapsed";
+const RAIL_WIDTH_MIN: u32 = 140;
+const RAIL_WIDTH_MAX: u32 = 400;
 
 /// Body limit for routes that carry the full file set in one JSON payload
 /// (tagger-session create/stream/apply, per-file pull-tags). A 90k-file
@@ -90,9 +96,11 @@ pub fn app(state: AppState) -> Router {
         .route(naiad_api::API_TAGS_DETAILED, get(tags_detailed_handler))
         .route(naiad_api::API_TAGS_RELATIONS, get(tags_relations_handler))
         .route(naiad_api::API_TAGS_ADD, post(tags_add_handler))
+        .route(naiad_api::API_TAGS_ADD_BATCH, post(tags_add_batch_handler))
         .route(naiad_api::API_TAGS_REMOVE, post(tags_remove_handler))
         .route(naiad_api::API_TAGS_COMPLETE, get(tags_complete_handler))
         .route(naiad_api::API_NAMESPACES, get(namespaces_handler))
+        .route(naiad_api::API_FACETS_COUNTS, get(facets_counts_handler))
         .route(naiad_api::API_SIBLINGS, get(siblings_handler))
         .route(naiad_api::API_SIBLINGS_ADD, post(siblings_add_handler))
         .route(
@@ -132,6 +140,14 @@ pub fn app(state: AppState) -> Router {
                 .delete(file_notes_delete_handler),
         )
         .route(naiad_api::API_REPOS_SUBMIT, post(repos_submit_handler))
+        .route(
+            naiad_api::API_REPOS_PUSH_PREVIEW,
+            post(repos_push_preview_handler),
+        )
+        .route(
+            naiad_api::API_REPOS_PUSH_STREAM,
+            post(repos_push_stream_handler),
+        )
         .route(naiad_api::API_REPOS_PRIORITY, post(repos_priority_handler))
         .route(
             naiad_api::API_REPOS_QUERY_BITS,
@@ -162,6 +178,20 @@ pub fn app(state: AppState) -> Router {
         .route(
             naiad_api::API_VIEW_SORT,
             get(view_sort_get_handler).post(view_sort_set_handler),
+        )
+        .route(
+            naiad_api::API_VIEW_RAIL,
+            get(view_rail_get_handler).post(view_rail_set_handler),
+        )
+        .route(
+            naiad_api::API_SAVED_SEARCHES,
+            get(saved_searches_list_handler)
+                .post(saved_search_create_handler)
+                .delete(saved_search_delete_handler),
+        )
+        .route(
+            naiad_api::API_SAVED_SEARCHES_REORDER,
+            post(saved_searches_reorder_handler),
         )
         .route(naiad_api::API_PLUGINS, get(plugins_handler))
         .route(naiad_api::API_PLUGINS_RELOAD, post(plugins_reload_handler))
@@ -665,11 +695,22 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthDto> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let warmup = state.warmup.status();
+    // Mid-session relation-graph rebuild (a search found the cached graph
+    // stale), on whichever cache is building: the pool's shared one, or the
+    // writer's when reads fall back to it.
+    let relations = state
+        .relation_caches
+        .iter()
+        .map(|c| c.rebuild_status())
+        .find(|s| s.phase != naiad_db::RelationRebuildPhase::Idle)
+        .unwrap_or_default()
+        .into();
     Json(HealthDto {
         status: "ok",
         watch,
         scan,
         warmup,
+        relations,
     })
 }
 
@@ -686,6 +727,48 @@ struct HealthDto {
     /// library" job during the window where the deferred catch-up scan still
     /// reports all-zero counters (#130).
     warmup: crate::warmup::WarmupStatus,
+    /// Mid-session relation-graph rebuild in flight on the read cache, so the
+    /// UI can show a "Rebuilding tag relations" job instead of a search that
+    /// looks hung for tens of seconds.
+    relations: RelationRebuildDto,
+}
+
+/// Serialized form of [`naiad_db::RelationRebuildStatus`] in `/api/health`.
+/// The UI shows a "Rebuilding tag relations" job while `rebuilding` is true;
+/// `phase` reuses the warmup's `graph` / `completion` wording so the detail
+/// text is shared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+struct RelationRebuildDto {
+    rebuilding: bool,
+    phase: RelationRebuildPhaseDto,
+    /// Time since the rebuild began; 0 while idle.
+    elapsed_ms: u64,
+}
+
+/// Wire form of [`naiad_db::RelationRebuildPhase`], same snake_case shape as
+/// [`crate::warmup::WarmupPhase`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RelationRebuildPhaseDto {
+    Idle,
+    Graph,
+    Completion,
+}
+
+impl From<naiad_db::RelationRebuildStatus> for RelationRebuildDto {
+    fn from(s: naiad_db::RelationRebuildStatus) -> Self {
+        use naiad_db::RelationRebuildPhase as P;
+        let phase = match s.phase {
+            P::Idle => RelationRebuildPhaseDto::Idle,
+            P::Graph => RelationRebuildPhaseDto::Graph,
+            P::Completion => RelationRebuildPhaseDto::Completion,
+        };
+        Self {
+            rebuilding: s.phase != P::Idle,
+            phase,
+            elapsed_ms: s.elapsed.map_or(0, |d| d.as_millis() as u64),
+        }
+    }
 }
 
 /// `GET /thumb/{hash}` — cached aspect-preserving thumbnail, generated on first request.
@@ -1170,6 +1253,16 @@ async fn roots_remove_handler(
     })
     .await?;
     if removed {
+        // Stop live-watching too. Removing only the database row left the OS
+        // watch open, so changes under a "stopped" folder kept entering the
+        // library until the daemon restarted (#303). Absolutized to match the
+        // form the watcher registered (`ops::import_path` absolutizes roots).
+        // Events already queued behind the 500ms debouncer are dropped
+        // separately, by the apply loop's coverage check.
+        if let Some(w) = &state.watch {
+            let abs = std::path::absolute(&q.path).unwrap_or_else(|_| PathBuf::from(&q.path));
+            w.unregister(abs);
+        }
         Ok(StatusCode::OK)
     } else {
         Err(ApiError(
@@ -1695,7 +1788,7 @@ async fn repos_pull_handler(
     let key_path = state.key_path.clone().map(|arc| (*arc).clone());
     let max_query_bits = repo_max_query_bits(&state, &req.name);
     let repo_name = req.name.clone();
-    let stats = tokio::task::spawn_blocking(move || {
+    let pulled = tokio::task::spawn_blocking(move || {
         ops::pull_repo(
             &db,
             &caps_cache,
@@ -1705,13 +1798,17 @@ async fn repos_pull_handler(
         )
     })
     .await
-    .map_err(internal)?
-    .map_err(bad)?;
+    .map_err(internal)?;
     // §7.3 / #179: drain any pending clamp notice for this service and surface
     // it in the summary so the UI can toast. The service id is resolved by a
     // fresh DB read: the spawn_blocking closure has already completed and
     // released the DB lock by this point, so a second read is the straightforward
     // way to map the repo name to its id without threading the id out of the closure.
+    //
+    // Drained whether the pull succeeded or failed (#300): a refused floor both
+    // pushes the notice and fails the pull, and the notice is written for exactly
+    // that moment. Leaving it queued would strand the explanation here and then
+    // toast it on some later pull that actually worked.
     let notice = {
         let svc = on_read_db(&state, move |db| {
             Ok(ops::list_repos(db)?
@@ -1722,6 +1819,15 @@ async fn repos_pull_handler(
         .ok()
         .flatten();
         svc.and_then(|s| state.caps_cache.drain_pending_notice(s.id))
+    };
+    let stats = match pulled {
+        Ok(stats) => stats,
+        Err(e) => {
+            return Err(bad(match notice {
+                Some(n) => format!("{e:#} — {n}"),
+                None => format!("{e:#}"),
+            }));
+        }
     };
     Ok(Json(RepoPullSummary {
         matched_files: stats.matched_files,
@@ -1897,6 +2003,8 @@ impl naiad_netproto::PullObserver for SseObserver {
                     elapsed_ms: self.started.elapsed().as_millis() as u64,
                     window,
                     retries: self.retries.get(),
+                    work_done: 0,
+                    work_total: 0,
                 }));
             }
             ChunkReceived {
@@ -1946,6 +2054,8 @@ impl naiad_netproto::PullObserver for SseObserver {
                     elapsed_ms: self.started.elapsed().as_millis() as u64,
                     window,
                     retries: self.retries.get(),
+                    work_done: 0,
+                    work_total: 0,
                 }));
             }
             Merging => {
@@ -1963,6 +2073,8 @@ impl naiad_netproto::PullObserver for SseObserver {
                     elapsed_ms: self.started.elapsed().as_millis() as u64,
                     window: 0,
                     retries: self.retries.get(),
+                    work_done: 0,
+                    work_total: 0,
                 }));
             }
             // Apply-phase progress (#270). `done`/`total` are already cross-leg-
@@ -1970,9 +2082,14 @@ impl naiad_netproto::PullObserver for SseObserver {
             // observer emits them verbatim — chunk/chunk_total are monotonic
             // across both domain legs with no additional base cell needed here.
             // `tags` carries the running mapping count (same quantity, same field).
+            // `work_done`/`work_total` (#284) are the bar-only apply-work
+            // fraction, passed through verbatim with no scaling here — the
+            // closure already computed the summed per-leg totals.
             Applying {
                 done,
                 total,
+                work_done,
+                work_total,
                 mappings,
                 ..
             } => {
@@ -1990,6 +2107,8 @@ impl naiad_netproto::PullObserver for SseObserver {
                     elapsed_ms: self.started.elapsed().as_millis() as u64,
                     window: 0,
                     retries: self.retries.get(),
+                    work_done,
+                    work_total,
                 }));
             }
             Done => {
@@ -2008,6 +2127,8 @@ impl naiad_netproto::PullObserver for SseObserver {
                     elapsed_ms: self.started.elapsed().as_millis() as u64,
                     window: 0,
                     retries: self.retries.get(),
+                    work_done: 0,
+                    work_total: 0,
                 }));
             }
             // Within-window streaming row tick (#176): silently update the
@@ -2063,6 +2184,8 @@ impl naiad_netproto::PullObserver for SseObserver {
                     elapsed_ms: self.started.elapsed().as_millis() as u64,
                     window: new_window,
                     retries,
+                    work_done: 0,
+                    work_total: 0,
                 }));
             }
         }
@@ -2301,6 +2424,273 @@ async fn repos_submit_handler(
     }
 }
 
+/// `POST /api/repos/push/preview` — every local service supplying at least one
+/// (file, tag) pair in the selection, with its kind, its attributed pair count,
+/// how many of those are already in this repo's ledger, and whether the dialog
+/// should tick it.
+///
+/// Kind, counts and the already-pushed subtraction all come from ONE
+/// enumeration (§5.3): splitting them across two endpoints would mean two
+/// round-trips whose answers could disagree.
+async fn repos_push_preview_handler(
+    State(state): State<AppState>,
+    Json(req): Json<PushReq>,
+) -> Result<Json<PushPreviewDto>, ApiError> {
+    // A whole-library preview sends no hashes; the daemon resolves the file set
+    // from the database, exactly as the whole-library push does (#295).
+    let whole = req.whole_library;
+    if !whole && req.hashes.is_empty() {
+        return Err(bad("nothing selected to push"));
+    }
+    let mut hashes = req
+        .hashes
+        .iter()
+        .map(|h| {
+            h.parse::<Hash>()
+                .map_err(|e| bad(format!("bad hash {h:?}: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    hashes.sort_unstable();
+    hashes.dedup();
+    // Snapshot the registry OUTSIDE the blocking closure: RegistryHandle is a
+    // cheap clone, and the closure must not capture AppState.
+    let generated = state.plugin_registry.generated_origins();
+    let repo = req.repo.clone();
+
+    let dto = on_read_db(&state, move |db| {
+        let svc = db
+            .shared_service_by_name(&repo)?
+            .ok_or_else(|| anyhow::anyhow!("no such repo: {repo}"))?;
+
+        let mut skipped_files: u64 = 0;
+        let file_ids = if whole {
+            // Every file is in the library by construction, so nothing is
+            // skipped for being absent.
+            db.every_file_id()?
+        } else {
+            let mut ids = Vec::with_capacity(hashes.len());
+            for h in &hashes {
+                match db.file_id_by_hash(h)? {
+                    Some(id) => ids.push(id),
+                    None => skipped_files += 1,
+                }
+            }
+            ids
+        };
+
+        // (service_id) -> (mappings, already pushed)
+        let mut counts: std::collections::HashMap<i64, (u64, u64)> =
+            std::collections::HashMap::new();
+        for chunk in file_ids.chunks(ops::PUSH_FILE_CHUNK) {
+            for row in db.push_rows_for_files(svc.id, chunk)? {
+                let e = counts.entry(row.service_id).or_insert((0, 0));
+                e.0 += 1;
+                if row.pushed {
+                    e.1 += 1;
+                }
+            }
+        }
+
+        // The remembered tick set (§9). Ids that no longer resolve are
+        // ignored; an absent or empty array falls back to the D4 default.
+        let remembered: Option<Vec<i64>> = db
+            .app_setting(&ops::push_services_setting_key(svc.id))?
+            .and_then(|v| serde_json::from_str::<Vec<i64>>(&v).ok())
+            .filter(|v| !v.is_empty());
+
+        // `local_services()` is already in attribution order.
+        let services: Vec<PushServiceDto> = db
+            .local_services()?
+            .into_iter()
+            .filter_map(|s| {
+                let (mappings, pushed) = counts.get(&s.id).copied()?;
+                let kind = ops::push_service_kind(s.origin.as_deref(), &generated);
+                let selected = match &remembered {
+                    Some(ids) => ids.contains(&s.id),
+                    None => kind != "generated",
+                };
+                Some(PushServiceDto {
+                    id: s.id,
+                    name: s.name,
+                    origin: s.origin,
+                    kind: kind.to_string(),
+                    mappings,
+                    pushed,
+                    selected,
+                })
+            })
+            .collect();
+
+        Ok(PushPreviewDto {
+            repo,
+            files: file_ids.len() as u64,
+            skipped_files,
+            services,
+        })
+    })
+    .await?;
+    Ok(Json(dto))
+}
+
+/// Frames the push stream can emit. Mirrors `PullMsg`.
+enum PushMsg {
+    Connecting(PushConnecting),
+    Progress(PushProgress),
+    Summary(PushSummary),
+    /// Cannot-begin only. Terminal, and never preceded by `Connecting`.
+    Error(String),
+}
+
+/// Bridges `ops::PushObserver` onto the SSE channel. `send` is non-blocking
+/// and thread-safe, so the blocking job posts frames directly.
+struct SsePushObserver {
+    tx: tokio::sync::mpsc::UnboundedSender<PushMsg>,
+    repo: String,
+}
+
+impl ops::PushObserver for SsePushObserver {
+    fn connecting(&self, files: u64, services: u64, rows_total: u64, skipped: u64) {
+        let _ = self.tx.send(PushMsg::Connecting(PushConnecting {
+            repo: self.repo.clone(),
+            files,
+            services,
+            rows_total,
+            skipped,
+        }));
+    }
+    fn progress(&self, done: u64, total: u64, pushed: u64, failed: u64) {
+        let _ = self.tx.send(PushMsg::Progress(PushProgress {
+            repo: self.repo.clone(),
+            done,
+            total,
+            pushed,
+            failed,
+        }));
+    }
+}
+
+/// Turn a `SubmitError` into the one plain sentence the user sees (§8.6). The
+/// raw chain goes to the log, never to the toast: this is the copy audit's
+/// ruling applied at the point of origin rather than retrofitted in the UI.
+fn push_error_sentence(repo: &str, e: &ops::SubmitError) -> String {
+    match e {
+        // BadRequest messages are already written as user-facing copy
+        // ("no such repo: ptr", "nothing selected to push").
+        ops::SubmitError::BadRequest(inner) | ops::SubmitError::Unsupported(inner) => {
+            format!("{inner}")
+        }
+        ops::SubmitError::Upstream(_) => {
+            format!("Couldn't reach {repo}. Check its address in Settings, then try again.")
+        }
+    }
+}
+
+/// `POST /api/repos/push/stream` — SSE: sign and submit every not-yet-pushed
+/// (file, tag) pair in the selection to one repo.
+async fn repos_push_stream_handler(
+    State(state): State<AppState>,
+    Json(req): Json<PushReq>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<PushMsg>();
+
+    let whole = req.whole_library;
+    let prepared = (|| -> Result<(Vec<Hash>, Vec<i64>, String, std::path::PathBuf), String> {
+        // A whole-library push sends no hashes; the daemon resolves the file
+        // set from the database instead (#295).
+        if !whole && req.hashes.is_empty() {
+            return Err("nothing selected to push".to_string());
+        }
+        if req.services.is_empty() {
+            return Err("no tag sources selected to push from".to_string());
+        }
+        let mut hashes = req
+            .hashes
+            .iter()
+            .map(|h| {
+                h.parse::<Hash>()
+                    .map_err(|e| format!("bad hash {h:?}: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        hashes.sort_unstable();
+        hashes.dedup();
+        let key = state
+            .key_path
+            .clone()
+            .ok_or_else(|| "no account key location configured".to_string())?;
+        Ok((
+            hashes,
+            req.services.clone(),
+            req.repo.clone(),
+            (*key).clone(),
+        ))
+    })();
+
+    match prepared {
+        Err(message) => {
+            let _ = tx.send(PushMsg::Error(message));
+        }
+        Ok((hashes, services, repo, key)) => {
+            let db = state.db.clone();
+            let caps_cache = state.caps_cache.clone();
+            tokio::task::spawn_blocking(move || {
+                // §9: remember the tick set BEFORE connecting, from what the
+                // user actually confirmed. A write failure must not fail a push.
+                {
+                    let guard = db.lock_recover();
+                    if let Ok(Some(svc)) = guard.shared_service_by_name(&repo)
+                        && let Ok(value) = serde_json::to_string(&services)
+                        && let Err(e) =
+                            guard.set_app_setting(&ops::push_services_setting_key(svc.id), &value)
+                    {
+                        tracing::warn!(target: "sync", repo = %repo, error = %e,
+                                       "could not remember the push service choice");
+                    }
+                }
+                let obs = SsePushObserver {
+                    tx: tx.clone(),
+                    repo: repo.clone(),
+                };
+                let scope = if whole {
+                    ops::PushScope::WholeLibrary
+                } else {
+                    ops::PushScope::Files(&hashes)
+                };
+                match ops::push_to_repo(&db, &caps_cache, &key, &repo, scope, &services, &obs) {
+                    Ok(outcome) => {
+                        let _ = tx.send(PushMsg::Summary(PushSummary {
+                            repo,
+                            pushed: outcome.pushed,
+                            failed: outcome.failed,
+                            skipped: outcome.skipped,
+                            errors: outcome.errors,
+                            errors_truncated: outcome.errors_truncated,
+                            aborted: outcome.aborted,
+                        }));
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "sync", repo = %repo, error = ?e,
+                                       "push could not start");
+                        let _ = tx.send(PushMsg::Error(push_error_sentence(&repo, &e)));
+                    }
+                }
+            });
+        }
+    }
+
+    let stream = UnboundedReceiverStream::new(rx).map(|msg| {
+        let ev = match msg {
+            PushMsg::Connecting(c) => Event::default().event("connecting").json_data(c),
+            PushMsg::Progress(p) => Event::default().event("progress").json_data(p),
+            PushMsg::Summary(s) => Event::default().event("summary").json_data(s),
+            PushMsg::Error(m) => Event::default()
+                .event("error")
+                .json_data(PushError { message: m }),
+        };
+        Ok(ev.unwrap_or_else(|_| Event::default().event("error").data("serialize error")))
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
 /// `POST /api/relations/submit` — sign one relation op and submit it to a repo.
 async fn relations_submit_handler(
     State(state): State<AppState>,
@@ -2486,6 +2876,7 @@ async fn tags_detailed_handler(
             services: t.services,
             relations: t.relations,
             origin: t.origin,
+            pushed: t.pushed,
         })
         .collect();
     Ok(Json(dto))
@@ -2558,6 +2949,55 @@ async fn tags_add_handler(
 ) -> Result<StatusCode, ApiError> {
     on_db(&state, move |db| ops::add_tags(db, &req.file, &req.tags)).await?;
     Ok(StatusCode::OK)
+}
+
+/// `POST /api/tags/add-batch` — one local tag, bounded atomic write.
+async fn tags_add_batch_handler(
+    State(state): State<AppState>,
+    Json(req): Json<naiad_api::TagBatchReq>,
+) -> Result<Json<naiad_api::TagBatchSummary>, ApiError> {
+    if req.hashes.is_empty() || req.hashes.len() > naiad_api::TAG_BATCH_MAX_FILES {
+        return Err(bad("expected between 1 and 256 file hashes"));
+    }
+    let tag = naiad_core::Tag::parse(&req.tag).map_err(bad)?;
+    // This route accepts content hashes only; the single-file CLI route also accepts paths.
+    let hashes = req
+        .hashes
+        .iter()
+        .map(|raw| raw.parse::<naiad_core::Hash>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(bad)?;
+    let total = hashes.len();
+    tracing::info!(target: "tags", files = total, tag = %tag, "manual tag batch: start");
+    let result = on_db(&state, move |db| {
+        let mut seen = std::collections::HashSet::new();
+        let mut items = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            let id = db
+                .file_id_by_hash(&hash)?
+                .ok_or_else(|| anyhow::anyhow!("{hash}: not in library; scan it first"))?;
+            if seen.insert(id) {
+                items.push((id, tag.clone()));
+            }
+        }
+        // Resolve every file before the transactional write, so an unknown
+        // file cannot leave a partly applied batch.
+        let service = db.local_service_id()?;
+        let added = db.apply_mappings_batch(service, &items)?;
+        Ok(naiad_api::TagBatchSummary {
+            files: items.len() as u64,
+            added,
+            tag: tag.to_string(),
+        })
+    })
+    .await;
+    match &result {
+        Ok(summary) => {
+            tracing::info!(target: "tags", files = summary.files, added = summary.added, "manual tag batch: done")
+        }
+        Err(_) => tracing::warn!(target: "tags", files = total, "manual tag batch: failed"),
+    }
+    result.map(Json)
 }
 
 /// `POST /api/tags/remove`.
@@ -2671,6 +3111,143 @@ async fn namespaces_handler(
             })
             .collect(),
     ))
+}
+
+/// Derive the UTC calendar year from a count of days since the Unix epoch
+/// (1970-01-01 = day 0). Uses Howard Hinnant's civil_from_days algorithm
+/// with the full `month <= 2` correction so Jan/Feb return the correct year.
+///
+/// Extracted as a pure function so it can be unit-tested with pinned inputs
+/// without touching the wall clock (#288 spec-review fix 1).
+fn utc_year_from_epoch_days(days_since_epoch: i64) -> i64 {
+    // Shift to a proleptic Gregorian epoch whose era boundary is 1 Mar 0000.
+    let z = days_since_epoch + 719_468;
+    // 400-year era number.
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    // Day-of-era [0, 146096].
+    let doe = (z - era * 146_097) as u64;
+    // Year-of-era [0, 399].
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    // Civil year in the Mar-epoch (Jan/Feb of year Y sit in the Mar-epoch of Y-1).
+    let y = yoe as i64 + era * 400;
+    // Day-of-year-of-era [0, 365].
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    // Month-of-year in the Mar-epoch [0, 11] where 0 = Mar, 11 = Feb.
+    let mp = (5 * doy + 2) / 153;
+    // Apply the correction: months 10/11 in the Mar-epoch are Jan/Feb of y+1,
+    // but Jan/Feb (mp < 10 in the civil sense means mp >= 10 in Mar-epoch) of
+    // the civil year y belong to Mar-epoch year y-1.  The canonical Hinnant
+    // correction is: `y + (mp >= 10) as i64`.  Equivalently in civil months:
+    // month = mp + 3 if mp < 10 else mp - 9; year += month <= 2.
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    y + (if month <= 2 { 1 } else { 0 })
+}
+
+/// Current UTC calendar year, derived from the system clock.
+fn current_utc_year() -> i64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    utc_year_from_epoch_days(secs / 86_400)
+}
+
+/// Query-string parameters for `GET /api/facets/counts`.
+#[derive(serde::Deserialize)]
+struct FacetsCountsQuery {
+    /// Optional client-supplied calendar year (1970..=9999) for the `this_year`
+    /// date buckets.  When present the client's local year is used, avoiding a
+    /// UTC/local mismatch around New Year.  When absent the server's UTC year is
+    /// used as fallback.  Values outside 1970..=9999 return HTTP 400.
+    year: Option<i64>,
+}
+
+/// `GET /api/facets/counts[?year=YYYY]` — type and date-bucket counts for the
+/// nav-rail BROWSE section (#288). Counts have exactly the semantics of the
+/// predicate strings the rail runs, so the UI count and the query result are
+/// never out of step.
+///
+/// `?year=YYYY` (optional, 1970..=9999): when the client provides its local
+/// calendar year the three `this_year` buckets use that year, avoiding a
+/// UTC/local discrepancy around New Year. Absent → server UTC year.
+///
+/// Approximate/stale-by-seconds is fine; this endpoint runs no caching or
+/// trigger-maintained counters — it reruns the search predicates on each call.
+async fn facets_counts_handler(
+    State(state): State<AppState>,
+    Query(params): Query<FacetsCountsQuery>,
+) -> Result<Json<naiad_api::FacetCountsDto>, ApiError> {
+    let started = Instant::now();
+
+    // Validate and resolve the year for `this_year` buckets.
+    let year = match params.year {
+        Some(y) if (1970..=9999).contains(&y) => y,
+        Some(y) => {
+            return Err(bad(format!("year out of range: {y}; must be 1970..=9999")));
+        }
+        None => current_utc_year(),
+    };
+
+    let this_year_str = format!("{year:04}-01-01");
+    // Clone tokens for use inside the closure.
+    let this_year_imported = format!("system:imported_at>={this_year_str}");
+    let this_year_created = format!("system:created_at>={this_year_str}");
+    let this_year_modified = format!("system:modified_at>={this_year_str}");
+
+    let dto = on_read_db(&state, move |db| {
+        // Count files matching a query predicate string.
+        fn cp(db: &naiad_db::Db, tok: &str) -> anyhow::Result<u64> {
+            use naiad_core::{parse_query, tokenize};
+            use naiad_db::{Expansion, ReadScope};
+            let q = parse_query(&tokenize(tok))
+                .map_err(|e| anyhow::anyhow!("facet predicate parse error: {e}"))?;
+            db.search_count(&q, ReadScope::Merged, Expansion::Expanded)
+                .map_err(|e| anyhow::anyhow!("facet search error: {e}"))
+        }
+
+        let image = cp(db, "system:type=image")?;
+        let animation = cp(db, "system:type=animation")?;
+        let video = cp(db, "system:type=video")?;
+
+        let imported_7 = cp(db, "system:imported_at<1w")?;
+        let imported_30 = cp(db, "system:imported_at<1m")?;
+        let imported_year = cp(db, &this_year_imported)?;
+
+        let created_7 = cp(db, "system:created_at<1w")?;
+        let created_30 = cp(db, "system:created_at<1m")?;
+        let created_year = cp(db, &this_year_created)?;
+
+        let modified_7 = cp(db, "system:modified_at<1w")?;
+        let modified_30 = cp(db, "system:modified_at<1m")?;
+        let modified_year = cp(db, &this_year_modified)?;
+
+        Ok(naiad_api::FacetCountsDto {
+            kind: naiad_api::FacetTypeCountsDto {
+                image,
+                animation,
+                video,
+            },
+            imported: naiad_api::FacetDateCountsDto {
+                last_7_days: imported_7,
+                last_30_days: imported_30,
+                this_year: imported_year,
+            },
+            created: naiad_api::FacetDateCountsDto {
+                last_7_days: created_7,
+                last_30_days: created_30,
+                this_year: created_year,
+            },
+            modified: naiad_api::FacetDateCountsDto {
+                last_7_days: modified_7,
+                last_30_days: modified_30,
+                this_year: modified_year,
+            },
+        })
+    })
+    .await?;
+
+    tracing::debug!(target: "facets", "GET /api/facets/counts took {:?}", started.elapsed());
+    Ok(Json(dto))
 }
 
 /// Log a thumbnail route's latency at `debug` under the `thumb` target. Only the
@@ -3080,6 +3657,127 @@ async fn view_sort_set_handler(
         Ok(())
     })
     .await?;
+    Ok(StatusCode::OK)
+}
+
+fn decode_rail_view(width_raw: Option<String>, collapsed_raw: Option<String>) -> RailViewDto {
+    let width = width_raw
+        .as_deref()
+        .and_then(|s| s.parse::<u32>().ok())
+        .map(|w| w.clamp(RAIL_WIDTH_MIN, RAIL_WIDTH_MAX))
+        .unwrap_or_else(|| RailViewDto::default().width);
+    let collapsed = collapsed_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<RailCollapsedDto>(s).ok())
+        .unwrap_or_default();
+    RailViewDto { width, collapsed }
+}
+
+/// `GET /api/view/rail` — read the nav rail view preference from `app_settings`.
+async fn view_rail_get_handler(
+    State(state): State<AppState>,
+) -> Result<Json<RailViewDto>, ApiError> {
+    let (width_raw, collapsed_raw) = on_read_db(&state, |db| {
+        Ok((
+            db.app_setting(RAIL_WIDTH_SETTING_KEY)?,
+            db.app_setting(RAIL_COLLAPSED_SETTING_KEY)?,
+        ))
+    })
+    .await?;
+    Ok(Json(decode_rail_view(width_raw, collapsed_raw)))
+}
+
+/// `POST /api/view/rail` — persist the nav rail view preference to `app_settings`.
+async fn view_rail_set_handler(
+    State(state): State<AppState>,
+    Json(req): Json<RailViewDto>,
+) -> Result<StatusCode, ApiError> {
+    if !(RAIL_WIDTH_MIN..=RAIL_WIDTH_MAX).contains(&req.width) {
+        return Err(bad(format!(
+            "rail width {} is out of range {RAIL_WIDTH_MIN}-{RAIL_WIDTH_MAX}",
+            req.width
+        )));
+    }
+    let width_str = req.width.to_string();
+    let collapsed_str =
+        serde_json::to_string(&req.collapsed).map_err(|e| internal(e.to_string()))?;
+    on_db(&state, move |db| {
+        db.set_app_setting(RAIL_WIDTH_SETTING_KEY, &width_str)?;
+        db.set_app_setting(RAIL_COLLAPSED_SETTING_KEY, &collapsed_str)?;
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::OK)
+}
+
+// ── Saved-searches handlers (#286) ───────────────────────────────────────────
+
+/// `GET /api/saved-searches` — list all saved searches ordered by position.
+async fn saved_searches_list_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<naiad_api::SavedSearchDto>>, ApiError> {
+    let rows = on_read_db(&state, |db| Ok(db.list_saved_searches()?)).await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|s| naiad_api::SavedSearchDto {
+                id: s.id,
+                name: s.name,
+                query: s.query,
+            })
+            .collect(),
+    ))
+}
+
+/// `POST /api/saved-searches` — create a new saved search.
+/// Rejects an empty/whitespace-only `query` with 400.
+async fn saved_search_create_handler(
+    State(state): State<AppState>,
+    Json(req): Json<naiad_api::SavedSearchCreateDto>,
+) -> Result<Json<naiad_api::SavedSearchDto>, ApiError> {
+    if req.query.trim().is_empty() {
+        return Err(bad("query must not be empty"));
+    }
+    let name = req.name;
+    let query = req.query;
+    let s = on_db(&state, move |db| Ok(db.insert_saved_search(&name, &query)?)).await?;
+    Ok(Json(naiad_api::SavedSearchDto {
+        id: s.id,
+        name: s.name,
+        query: s.query,
+    }))
+}
+
+/// Query params for `DELETE /api/saved-searches?id=<n>`.
+#[derive(serde::Deserialize)]
+struct SavedSearchDeleteParams {
+    id: i64,
+}
+
+/// `DELETE /api/saved-searches?id=<n>` — delete a saved search by id.
+/// Returns 404 when the id doesn't exist.
+async fn saved_search_delete_handler(
+    State(state): State<AppState>,
+    Query(params): Query<SavedSearchDeleteParams>,
+) -> Result<StatusCode, ApiError> {
+    let found = on_db(&state, move |db| Ok(db.delete_saved_search(params.id)?)).await?;
+    if found {
+        Ok(StatusCode::OK)
+    } else {
+        Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "saved search not found".into(),
+        ))
+    }
+}
+
+/// `POST /api/saved-searches/reorder` — reorder saved searches.
+/// Returns 400 on unknown or duplicate id.
+async fn saved_searches_reorder_handler(
+    State(state): State<AppState>,
+    Json(req): Json<naiad_api::SavedSearchReorderDto>,
+) -> Result<StatusCode, ApiError> {
+    let ids = req.ids;
+    on_db(&state, move |db| Ok(db.reorder_saved_searches(&ids)?)).await?;
     Ok(StatusCode::OK)
 }
 
@@ -3646,6 +4344,15 @@ async fn source_import_handler(
 #[derive(Deserialize)]
 struct ImportStreamQuery {
     plugin_id: Option<String>,
+    /// Hydrus only: library-scoped (tags for files already in the library) vs
+    /// full (every Hydrus-owned file). Defaults to `true` — matches the
+    /// handler's pre-existing behavior for callers that omit it.
+    #[serde(default = "default_library_only")]
+    library_only: bool,
+}
+
+fn default_library_only() -> bool {
+    true
 }
 
 enum ImportMsg {
@@ -3656,11 +4363,16 @@ enum ImportMsg {
 
 /// `GET /api/source/import/stream` — SSE streaming import for any source plugin.
 ///
-/// `plugin_id = "hydrus"` (or absent) routes to the Hydrus library import with
-/// file-by-file `progress` ticks.  Any other id routes to the external plugin
-/// registry: the child's `progress` notifications are relayed as SSE `progress`
-/// events (using `files` = `done`, `total` = `total`, `mappings` = 0).
-/// A terminal `summary` or `error` event closes the stream.
+/// `plugin_id = "hydrus"` (or absent) routes to the Hydrus path: `library_only`
+/// (default `true`) selects the library-scoped import, with file-by-file
+/// `progress` ticks; `library_only=false` selects the full import, with
+/// phase-level `progress` ticks (`phase` = `"backfill"` | `"mappings"` |
+/// `"resolve"` | `"done"`, counts filled in as each phase produces them —
+/// see [`crate::plugins::run_import_with_progress`]).  Any other id routes to
+/// the external plugin registry: the child's `progress` notifications are
+/// relayed as SSE `progress` events (`phase` = `"library"`, `files` = `done`,
+/// `total` = `total`, `mappings` = 0).  A terminal `summary` or `error` event
+/// closes the stream.
 async fn source_import_stream_handler(
     State(state): State<AppState>,
     Query(q): Query<ImportStreamQuery>,
@@ -3670,18 +4382,52 @@ async fn source_import_stream_handler(
     let cfg = hydrus_config(&state);
     let registry = state.plugin_registry.clone();
     let plugin_id = q.plugin_id.unwrap_or_else(|| "hydrus".to_owned());
+    let library_only = q.library_only;
 
     tokio::task::spawn_blocking(move || {
-        if plugin_id == "hydrus" {
+        if plugin_id == "hydrus" && library_only {
             let tx_prog = tx.clone();
             let res = crate::plugins::run_library_import_with_progress(
                 &db,
                 &cfg,
                 |files, total, mappings| {
                     let _ = tx_prog.send(ImportMsg::Progress(ImportProgress {
+                        phase: "library".to_owned(),
                         files,
                         total,
                         mappings,
+                        siblings: 0,
+                        parents: 0,
+                    }));
+                },
+            );
+            match res {
+                Ok(o) => {
+                    let _ = tx.send(ImportMsg::Done(SourceImportSummary {
+                        mappings_staged: o.mappings_staged,
+                        mappings_resolved: o.mappings_resolved,
+                        siblings: o.siblings,
+                        parents: o.parents,
+                        sha256_backfilled: o.sha256_backfilled,
+                    }));
+                }
+                Err(e) => {
+                    let _ = tx.send(ImportMsg::Failed(e.to_string()));
+                }
+            }
+        } else if plugin_id == "hydrus" {
+            let tx_prog = tx.clone();
+            let res = crate::plugins::run_import_with_progress(
+                &db,
+                &cfg,
+                |phase, mappings, siblings, parents| {
+                    let _ = tx_prog.send(ImportMsg::Progress(ImportProgress {
+                        phase: phase.to_owned(),
+                        files: 0,
+                        total: 0,
+                        mappings,
+                        siblings,
+                        parents,
                     }));
                 },
             );
@@ -3710,9 +4456,12 @@ async fn source_import_stream_handler(
                 &std::collections::HashMap::new(),
                 |done, total| {
                     let _ = tx_prog.send(ImportMsg::Progress(ImportProgress {
+                        phase: "library".to_owned(),
                         files: done,
                         total: total.unwrap_or(0),
                         mappings: 0,
+                        siblings: 0,
+                        parents: 0,
                     }));
                 },
             );
@@ -4872,7 +5621,8 @@ async fn hydrus_relations_stream_handler(
 #[cfg(test)]
 mod lane_tests {
     use super::{
-        app, flatten_note_ledger, flatten_url_ledger, regroup_note_ledger, regroup_url_ledger,
+        RelationRebuildDto, app, flatten_note_ledger, flatten_url_ledger, regroup_note_ledger,
+        regroup_url_ledger,
     };
     use crate::lock::LockRecover;
     use axum::body::Body;
@@ -5475,7 +6225,32 @@ mod lane_tests {
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["warmup"]["phase"], "queued");
         assert_eq!(v["warmup"]["complete"], false);
+        // No search has run, so no mid-session relation rebuild is in flight.
+        assert_eq!(v["relations"]["rebuilding"], false);
+        assert_eq!(v["relations"]["phase"], "idle");
+        assert_eq!(v["relations"]["elapsed_ms"], 0);
         drop(db_dir);
+    }
+
+    #[test]
+    fn relation_rebuild_dto_mirrors_the_db_status() {
+        use naiad_db::{RelationRebuildPhase, RelationRebuildStatus};
+        let idle = RelationRebuildDto::from(RelationRebuildStatus {
+            phase: RelationRebuildPhase::Idle,
+            elapsed: None,
+        });
+        assert_eq!(
+            serde_json::to_value(idle).unwrap(),
+            serde_json::json!({"rebuilding": false, "phase": "idle", "elapsed_ms": 0})
+        );
+        let building = RelationRebuildDto::from(RelationRebuildStatus {
+            phase: RelationRebuildPhase::Completion,
+            elapsed: Some(std::time::Duration::from_millis(34_500)),
+        });
+        assert_eq!(
+            serde_json::to_value(building).unwrap(),
+            serde_json::json!({"rebuilding": true, "phase": "completion", "elapsed_ms": 34_500})
+        );
     }
 
     /// Once the startup gate releases, the warmup advances through the real
@@ -8029,10 +8804,13 @@ mod tests {
         assert_eq!(done.tags, 21, "done carries last_tags=21");
     }
 
-    /// Test 10 (#270): `SseObserver` maps `Applying` → `PullStage { phase:
-    /// "applying" }` with cross-leg monotonic chunk/chunk_total (the daemon's
-    /// closure pre-adjusts done with the blake3 base), `tags == mappings`, and
-    /// `hashes` never ticks backward (last_hashes is unchanged by Applying).
+    /// Test 10 (#270, extended #284): `SseObserver` maps `Applying` → `PullStage
+    /// { phase: "applying" }` with cross-leg monotonic chunk/chunk_total (the
+    /// daemon's closure pre-adjusts done with the blake3 base), `tags ==
+    /// mappings`, `hashes` never ticks backward (last_hashes is unchanged by
+    /// Applying), and (#284) `work_done`/`work_total` pass through verbatim:
+    /// monotonic across the leg boundary and the final frame lands exactly on
+    /// `work_total`.
     #[test]
     fn sse_observer_applying_phase_mapping() {
         use super::{PullMsg, SseObserver};
@@ -8064,10 +8842,17 @@ mod tests {
         // distinct-file union_total = 2000 (#279: the total is the deduplicated
         // union, not the per-leg sum; disjoint legs make them coincide here).
         obs.on_phase(Merging);
+        // work_total is deliberately NOT equal to done's total (2000) here:
+        // work_total = 3000, work_done = 700/1500/2200/3000, so a bug that
+        // wired work_done/work_total from done/total verbatim (rather than
+        // from the closure's own summed-per-leg computation) would fail this
+        // test (#284).
         // Blake3 leg: done=512/2000 (first stride tick).
         obs.on_phase(Applying {
             done: 512,
             total: 2000,
+            work_done: 700,
+            work_total: 3000,
             mappings: 15_000,
             sub: ApplySub::Interning,
         });
@@ -8075,6 +8860,8 @@ mod tests {
         obs.on_phase(Applying {
             done: 1000,
             total: 2000,
+            work_done: 1500,
+            work_total: 3000,
             mappings: 20_000,
             sub: ApplySub::Writing,
         });
@@ -8082,6 +8869,8 @@ mod tests {
         obs.on_phase(Applying {
             done: 1512,
             total: 2000,
+            work_done: 2200,
+            work_total: 3000,
             mappings: 35_000,
             sub: ApplySub::Interning,
         });
@@ -8089,6 +8878,8 @@ mod tests {
         obs.on_phase(Applying {
             done: 2000,
             total: 2000,
+            work_done: 3000,
+            work_total: 3000,
             mappings: 42_000,
             sub: ApplySub::Writing,
         });
@@ -8124,6 +8915,25 @@ mod tests {
         for s in &applying {
             assert_eq!(s.chunk_total, 2000, "chunk_total == union_total");
         }
+
+        // ── work_done/work_total pass through verbatim, monotonic, final == total (#284) ──
+        let work_done: Vec<u64> = applying.iter().map(|s| s.work_done).collect();
+        for w in work_done.windows(2) {
+            assert!(w[0] <= w[1], "work_done not monotonic across legs: {w:?}");
+        }
+        assert_eq!(
+            work_done,
+            [700, 1500, 2200, 3000],
+            "work_done passes through verbatim (distinct from done/chunk, unlike total)"
+        );
+        for s in &applying {
+            assert_eq!(s.work_total, 3000, "work_total constant across both legs");
+        }
+        assert_eq!(
+            applying.last().unwrap().work_done,
+            applying.last().unwrap().work_total,
+            "final applying frame lands exactly on work_total"
+        );
 
         // ── tags == mappings at each tick ────────────────────────────────────
         assert_eq!(applying[0].tags, 15_000, "tags == mappings at first tick");
@@ -9359,5 +10169,701 @@ mod display_and_purge_tests {
         assert_eq!(store.get("bb22", 720), None);
 
         drop(db_dir);
+    }
+}
+
+#[cfg(test)]
+mod rail_view_tests {
+    use super::decode_rail_view;
+    use naiad_api::{RailCollapsedDto, RailViewDto};
+
+    #[test]
+    fn decode_rail_view_defaults_on_missing() {
+        let view = decode_rail_view(None, None);
+        assert_eq!(view.width, 180);
+        assert_eq!(view.collapsed, RailCollapsedDto::default());
+    }
+
+    #[test]
+    fn decode_rail_view_parses_valid_values() {
+        let view = decode_rail_view(
+            Some("220".to_string()),
+            Some(r#"{"saved":true,"browse":false,"namespaces":true}"#.to_string()),
+        );
+        assert_eq!(view.width, 220);
+        assert!(view.collapsed.saved);
+        assert!(!view.collapsed.browse);
+        assert!(view.collapsed.namespaces);
+    }
+
+    #[test]
+    fn decode_rail_view_clamps_width_to_bounds() {
+        let low = decode_rail_view(Some("50".to_string()), None);
+        assert_eq!(low.width, 140);
+        let high = decode_rail_view(Some("9999".to_string()), None);
+        assert_eq!(high.width, 400);
+    }
+
+    #[test]
+    fn decode_rail_view_defaults_on_garbage() {
+        let view = decode_rail_view(
+            Some("not-a-number".to_string()),
+            Some("bad json".to_string()),
+        );
+        assert_eq!(view, RailViewDto::default());
+    }
+}
+
+#[cfg(test)]
+mod rail_view_round_trip_tests {
+    use super::app;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use naiad_api::{RailCollapsedDto, RailViewDto};
+    use tower::ServiceExt;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn post_then_get_rail_view_round_trips() {
+        let db = naiad_db::Db::open_in_memory().unwrap();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(
+            db,
+            crate::thumb_store::ThumbStore::open(&thumbs.path().join("thumbs.db")).unwrap(),
+            180,
+        );
+
+        let payload = RailViewDto {
+            width: 260,
+            collapsed: RailCollapsedDto {
+                saved: true,
+                browse: false,
+                namespaces: true,
+            },
+        };
+
+        // POST to persist.
+        let post_req = Request::builder()
+            .method("POST")
+            .uri(naiad_api::API_VIEW_RAIL)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_string(&payload).unwrap()))
+            .unwrap();
+        let post_status = app(state.clone()).oneshot(post_req).await.unwrap().status();
+        assert_eq!(post_status, StatusCode::OK, "POST must succeed");
+
+        // GET to retrieve.
+        let get_req = Request::builder()
+            .uri(naiad_api::API_VIEW_RAIL)
+            .body(Body::empty())
+            .unwrap();
+        let get_resp = app(state.clone()).oneshot(get_req).await.unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK, "GET must succeed");
+        let body = axum::body::to_bytes(get_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let got: RailViewDto = serde_json::from_slice(&body).unwrap();
+        assert_eq!(got.width, 260);
+        assert!(got.collapsed.saved);
+        assert!(!got.collapsed.browse);
+        assert!(got.collapsed.namespaces);
+
+        drop(thumbs);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn post_out_of_range_width_is_rejected() {
+        let db = naiad_db::Db::open_in_memory().unwrap();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(
+            db,
+            crate::thumb_store::ThumbStore::open(&thumbs.path().join("thumbs.db")).unwrap(),
+            180,
+        );
+
+        let payload = RailViewDto {
+            width: 50,
+            collapsed: RailCollapsedDto::default(),
+        };
+        let req = Request::builder()
+            .method("POST")
+            .uri(naiad_api::API_VIEW_RAIL)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_string(&payload).unwrap()))
+            .unwrap();
+        let status = app(state).oneshot(req).await.unwrap().status();
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "out-of-range width must be rejected"
+        );
+
+        drop(thumbs);
+    }
+}
+
+#[cfg(test)]
+mod facets_tests {
+    use super::app;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    fn test_store(dir: &tempfile::TempDir) -> crate::thumb_store::ThumbStore {
+        crate::thumb_store::ThumbStore::open(&dir.path().join("thumbs.db")).unwrap()
+    }
+
+    /// Seed a DB with discriminating fixture data:
+    ///
+    /// - `a.png`  (image/png)  — imported "now", present in all date buckets.
+    /// - `b.gif`  (image/gif)  — imported "now", present in all date buckets.
+    /// - A fake video/mp4 row  — inserted directly via SQL so the `LIKE 'video/%'`
+    ///   arm has a positive test; its imported_at is also "now".
+    /// - `a.png` is then back-dated (imported_at, created_at, mtime) to 60 days
+    ///   ago so that `last_7_days < last_30_days < this_year` for imported-at.
+    ///
+    /// Result layout:
+    ///   image:             1 (only the PNG; GIF is animation)
+    ///   animation:         1 (GIF only)
+    ///   video:             1 (fake video row)
+    ///   imported last_7d:  2 (GIF + fake video; PNG is 60 days old)
+    ///   imported last_30d: 2 (same)
+    ///   imported this_yr:  3 (all three, assuming the test year is the current year)
+    fn seed_db() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        std::path::PathBuf,
+        naiad_db::Db,
+    ) {
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("test.db");
+        let files_dir = tempfile::tempdir().unwrap();
+
+        // PNG: 8x8 pixels.
+        let img = image::RgbImage::from_fn(8, 8, |x, y| {
+            image::Rgb([(x * 30) as u8, (y * 30) as u8, 100])
+        });
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        std::fs::write(files_dir.path().join("a.png"), &png_bytes).unwrap();
+
+        // GIF: minimal valid GIF89a (1x1, 1 frame).
+        let gif_bytes: &[u8] = &[
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, // GIF89a
+            0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, // logical screen descriptor
+            0xff, 0xff, 0xff, 0x00, 0x00, 0x00, // global colour table (white, black)
+            0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, // image descriptor
+            0x02, 0x02, 0x4c, 0x01, 0x00, // image data
+            0x3b, // trailer
+        ];
+        std::fs::write(files_dir.path().join("b.gif"), gif_bytes).unwrap();
+
+        let db = naiad_db::Db::open(&db_path).unwrap();
+        crate::ops::import_path(&db, files_dir.path(), |_| {}).unwrap();
+
+        // Insert a fake video/mp4 row directly so the LIKE 'video/%' arm has a
+        // positive result without needing an actual video decoder.  The hash is a
+        // 64-char placeholder hex string that won't collide with real files.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        db.execute_batch_for_test(&format!(
+            "INSERT OR IGNORE INTO files (blake3, size, mime, state, imported_at)
+             VALUES ('ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',
+                     0, 'video/mp4', 'active', {now});
+             INSERT OR IGNORE INTO file_locations (file_id, path, mtime, created_at, present, last_seen)
+             SELECT id, cast('fake_video.mp4' as blob), {now}, {now}, 1, {now}
+               FROM files
+              WHERE blake3 = 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff';",
+        ))
+        .unwrap();
+
+        // Back-date the PNG's imported_at and the associated location timestamps
+        // to 60 days ago so the date buckets are not all equal.
+        let sixty_days_ago = now - 60 * 86400;
+        db.execute_batch_for_test(&format!(
+            "UPDATE files SET imported_at = {sixty_days_ago}
+             WHERE mime = 'image/png';
+             UPDATE file_locations SET created_at = {sixty_days_ago},
+                                       mtime     = {sixty_days_ago}
+             WHERE file_id = (SELECT id FROM files WHERE mime = 'image/png');",
+        ))
+        .unwrap();
+
+        (db_dir, files_dir, db_path, db)
+    }
+
+    /// GET /api/facets/counts returns 200 and valid JSON with correct counts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn facets_counts_returns_ok() {
+        let (db_dir, _files, db_path, db) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 4).with_read_db(&db_path);
+
+        let req = Request::builder()
+            .uri(naiad_api::API_FACETS_COUNTS)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let dto: naiad_api::FacetCountsDto = serde_json::from_slice(&body).unwrap();
+
+        // image category excludes gif -> only the PNG.
+        assert_eq!(dto.kind.image, 1, "image category should count 1 PNG");
+        // animation = gif only -> 1 GIF.
+        assert_eq!(dto.kind.animation, 1, "animation should count 1 GIF");
+        // video = the directly-inserted fake video/mp4 row.
+        assert_eq!(
+            dto.kind.video, 1,
+            "video category should count 1 fake video row"
+        );
+
+        // PNG was back-dated 60 days; GIF + video/mp4 are "now".
+        // last_7_days: GIF + video = 2 (PNG is 60 days old → excluded).
+        assert_eq!(
+            dto.imported.last_7_days, 2,
+            "GIF + video imported this week (PNG is 60 days old)"
+        );
+        assert_eq!(
+            dto.imported.last_30_days, 2,
+            "GIF + video imported this month (PNG is 60 days old)"
+        );
+        // this_year: PNG is 60 days back-dated. In early January (day-of-year ≤ 60)
+        // the back-date crosses the year boundary and only 2 files are in this year.
+        // Derive the expected count rather than hard-coding 3 to avoid Jan/Feb flakes.
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let sixty_days_ago = now_secs - 60 * 86400;
+        let current_year = super::current_utc_year();
+        let jan1_secs = {
+            // Seconds since epoch for Jan 1 00:00:00 UTC of the current year.
+            // Use the inverse: days from year 0 to Jan 1 of current_year.
+            // Simplified: iterate from known anchor (2000-01-01 = day 10957).
+            // Lean on utc_year_from_epoch_days to verify: find the first epoch-day
+            // whose year is current_year.
+            let approx_days = (current_year - 1970) * 365 + (current_year - 1969) / 4;
+            let mut d = approx_days - 2;
+            while super::utc_year_from_epoch_days(d) < current_year {
+                d += 1;
+            }
+            d * 86400
+        };
+        let expected_this_year = if sixty_days_ago >= jan1_secs {
+            3u64
+        } else {
+            2u64
+        };
+        assert_eq!(
+            dto.imported.this_year, expected_this_year,
+            "imported.this_year: PNG is 60 days old (crosses year boundary in Jan/Feb)"
+        );
+
+        drop(db_dir);
+    }
+
+    /// `?year=` out of range returns HTTP 400.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn facets_counts_bad_year_returns_400() {
+        let (db_dir, _files, db_path, db) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 4).with_read_db(&db_path);
+
+        for bad in ["0", "1969", "10000", "abc"] {
+            let req = Request::builder()
+                .uri(format!("{}?year={bad}", naiad_api::API_FACETS_COUNTS))
+                .body(Body::empty())
+                .unwrap();
+            let resp = app(state.clone()).oneshot(req).await.unwrap();
+            assert!(
+                resp.status() == StatusCode::BAD_REQUEST
+                    || resp.status() == StatusCode::UNPROCESSABLE_ENTITY,
+                "year={bad:?} should return 400 or 422, got {}",
+                resp.status()
+            );
+        }
+        drop(db_dir);
+    }
+
+    /// `?year=YYYY` is used for the `this_year` buckets.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn facets_counts_year_param_used() {
+        let (db_dir, _files, db_path, db) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 4).with_read_db(&db_path);
+
+        // Year far in the future -> this_year buckets = 0 (nothing imported that year).
+        let req = Request::builder()
+            .uri(format!("{}?year=9999", naiad_api::API_FACETS_COUNTS))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let dto: naiad_api::FacetCountsDto = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            dto.imported.this_year, 0,
+            "year=9999 -> imported.this_year must be 0"
+        );
+        drop(db_dir);
+    }
+
+    /// Each of the 12 count fields equals the length of the search result for the
+    /// corresponding predicate string. (#288 spec-review fix 3)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn facets_counts_equal_search_lengths() {
+        let (db_dir, _files, db_path, db) = seed_db();
+        let thumbs = tempfile::tempdir().unwrap();
+        let current_year = super::current_utc_year();
+        // Build state and capture a read handle for direct search comparison.
+        let state = crate::AppState::new(db, test_store(&thumbs), 4).with_read_db(&db_path);
+
+        // Fetch the DTO (no ?year parameter → server UTC year).
+        let req = Request::builder()
+            .uri(naiad_api::API_FACETS_COUNTS)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let dto: naiad_api::FacetCountsDto = serde_json::from_slice(&body).unwrap();
+
+        // Open a fresh read-only connection to the same DB file for direct search.
+        let read_db = naiad_db::Db::open_readonly(&db_path).expect("open_readonly for comparison");
+
+        // Helper: count files matching a predicate string via the read db.
+        let count_search = |tok: &str| -> u64 {
+            use naiad_core::{parse_query, tokenize};
+            use naiad_db::{Expansion, ReadScope};
+            let q = parse_query(&tokenize(tok)).unwrap();
+            read_db
+                .search(&q, ReadScope::Merged, Expansion::Expanded)
+                .unwrap()
+                .len() as u64
+        };
+
+        let this_year = format!("{current_year:04}-01-01");
+
+        // Type facets.
+        assert_eq!(
+            dto.kind.image,
+            count_search("system:type=image"),
+            "kind.image"
+        );
+        assert_eq!(
+            dto.kind.animation,
+            count_search("system:type=animation"),
+            "kind.animation"
+        );
+        assert_eq!(
+            dto.kind.video,
+            count_search("system:type=video"),
+            "kind.video"
+        );
+        // Imported-at date buckets.
+        assert_eq!(
+            dto.imported.last_7_days,
+            count_search("system:imported_at<1w"),
+            "imported.last_7_days"
+        );
+        assert_eq!(
+            dto.imported.last_30_days,
+            count_search("system:imported_at<1m"),
+            "imported.last_30_days"
+        );
+        assert_eq!(
+            dto.imported.this_year,
+            count_search(&format!("system:imported_at>={this_year}")),
+            "imported.this_year"
+        );
+        // Created-at date buckets.
+        assert_eq!(
+            dto.created.last_7_days,
+            count_search("system:created_at<1w"),
+            "created.last_7_days"
+        );
+        assert_eq!(
+            dto.created.last_30_days,
+            count_search("system:created_at<1m"),
+            "created.last_30_days"
+        );
+        assert_eq!(
+            dto.created.this_year,
+            count_search(&format!("system:created_at>={this_year}")),
+            "created.this_year"
+        );
+        // Modified-at date buckets.
+        assert_eq!(
+            dto.modified.last_7_days,
+            count_search("system:modified_at<1w"),
+            "modified.last_7_days"
+        );
+        assert_eq!(
+            dto.modified.last_30_days,
+            count_search("system:modified_at<1m"),
+            "modified.last_30_days"
+        );
+        assert_eq!(
+            dto.modified.this_year,
+            count_search(&format!("system:modified_at>={this_year}")),
+            "modified.this_year"
+        );
+
+        drop(db_dir);
+    }
+}
+
+// ── Civil-year pure-function tests (#288 spec-review fix 1) ─────────────────
+
+#[cfg(test)]
+mod civil_year_tests {
+    use super::utc_year_from_epoch_days;
+
+    #[test]
+    fn epoch_day_0_is_1970() {
+        // 1970-01-01 = epoch day 0.
+        assert_eq!(utc_year_from_epoch_days(0), 1970);
+    }
+
+    #[test]
+    fn mid_january_1970() {
+        // 1970-01-15 = epoch day 14 (still January → 1970).
+        assert_eq!(utc_year_from_epoch_days(14), 1970);
+    }
+
+    #[test]
+    fn late_february_1970() {
+        // 1970-02-28 = epoch day 58 (last day of Feb in 1970 → still 1970).
+        assert_eq!(utc_year_from_epoch_days(58), 1970);
+    }
+
+    #[test]
+    fn march_first_1970() {
+        // 1970-03-01 = epoch day 59.
+        assert_eq!(utc_year_from_epoch_days(59), 1970);
+    }
+
+    #[test]
+    fn december_31_1970() {
+        // 1970-12-31 = epoch day 364.
+        assert_eq!(utc_year_from_epoch_days(364), 1970);
+    }
+
+    #[test]
+    fn january_1_1971() {
+        // 1971-01-01 = epoch day 365.
+        assert_eq!(utc_year_from_epoch_days(365), 1971);
+    }
+
+    #[test]
+    fn january_in_2026() {
+        // 2026-01-01: days_from_civil(2026,1,1) = 20454 → epoch day 20454.
+        // (pinned; same constant used in query.rs tests).
+        assert_eq!(utc_year_from_epoch_days(20_454), 2026);
+    }
+
+    #[test]
+    fn february_in_2026() {
+        // 2026-02-15 = epoch day 20454 + 46 = 20500.
+        assert_eq!(utc_year_from_epoch_days(20_500), 2026);
+    }
+}
+
+#[cfg(test)]
+mod saved_searches_tests {
+    use super::app;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn test_store(dir: &tempfile::TempDir) -> crate::thumb_store::ThumbStore {
+        crate::thumb_store::ThumbStore::open(&dir.path().join("thumbs.db")).unwrap()
+    }
+
+    fn make_state() -> (crate::AppState, tempfile::TempDir) {
+        let db = naiad_db::Db::open_in_memory().unwrap();
+        let thumbs = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(db, test_store(&thumbs), 64);
+        (state, thumbs)
+    }
+
+    async fn body_bytes(resp: axum::response::Response) -> bytes::Bytes {
+        resp.into_body().collect().await.unwrap().to_bytes()
+    }
+
+    #[tokio::test]
+    async fn get_returns_empty_list() {
+        let (state, _thumbs) = make_state();
+        let req = Request::builder()
+            .uri(naiad_api::API_SAVED_SEARCHES)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = body_bytes(resp).await;
+        let list: Vec<naiad_api::SavedSearchDto> = serde_json::from_slice(&bytes).unwrap();
+        assert!(list.is_empty());
+    }
+
+    #[tokio::test]
+    async fn post_creates_search_and_get_returns_it() {
+        let (state, _thumbs) = make_state();
+        let body = serde_json::json!({"name": "Samus", "query": "character:samus"}).to_string();
+        let create_req = Request::builder()
+            .method("POST")
+            .uri(naiad_api::API_SAVED_SEARCHES)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let create_resp = app(state.clone()).oneshot(create_req).await.unwrap();
+        assert_eq!(create_resp.status(), StatusCode::OK);
+        let created: naiad_api::SavedSearchDto =
+            serde_json::from_slice(&body_bytes(create_resp).await).unwrap();
+        assert_eq!(created.name, "Samus");
+        assert_eq!(created.query, "character:samus");
+        assert!(created.id > 0);
+
+        let get_req = Request::builder()
+            .uri(naiad_api::API_SAVED_SEARCHES)
+            .body(Body::empty())
+            .unwrap();
+        let get_resp = app(state).oneshot(get_req).await.unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let list: Vec<naiad_api::SavedSearchDto> =
+            serde_json::from_slice(&body_bytes(get_resp).await).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, created.id);
+    }
+
+    #[tokio::test]
+    async fn post_rejects_empty_query() {
+        let (state, _thumbs) = make_state();
+        let body = serde_json::json!({"name": "Test", "query": "   "}).to_string();
+        let req = Request::builder()
+            .method("POST")
+            .uri(naiad_api::API_SAVED_SEARCHES)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn delete_removes_by_id() {
+        let (state, _thumbs) = make_state();
+        // Create one.
+        let body = serde_json::json!({"name": "A", "query": "q:a"}).to_string();
+        let create_req = Request::builder()
+            .method("POST")
+            .uri(naiad_api::API_SAVED_SEARCHES)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let create_resp = app(state.clone()).oneshot(create_req).await.unwrap();
+        let created: naiad_api::SavedSearchDto =
+            serde_json::from_slice(&body_bytes(create_resp).await).unwrap();
+
+        // Delete it.
+        let del_req = Request::builder()
+            .method("DELETE")
+            .uri(format!(
+                "{}?id={}",
+                naiad_api::API_SAVED_SEARCHES,
+                created.id
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let del_resp = app(state.clone()).oneshot(del_req).await.unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+
+        // Must be gone.
+        let get_req = Request::builder()
+            .uri(naiad_api::API_SAVED_SEARCHES)
+            .body(Body::empty())
+            .unwrap();
+        let list: Vec<naiad_api::SavedSearchDto> =
+            serde_json::from_slice(&body_bytes(app(state).oneshot(get_req).await.unwrap()).await)
+                .unwrap();
+        assert!(list.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_missing_returns_404() {
+        let (state, _thumbs) = make_state();
+        let req = Request::builder()
+            .method("DELETE")
+            .uri(format!("{}?id=99999", naiad_api::API_SAVED_SEARCHES))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn reorder_changes_order() {
+        let (state, _thumbs) = make_state();
+        // Create three.
+        let mut ids = Vec::new();
+        for name in ["A", "B", "C"] {
+            let body =
+                serde_json::json!({"name": name, "query": format!("q:{}", name.to_lowercase())})
+                    .to_string();
+            let req = Request::builder()
+                .method("POST")
+                .uri(naiad_api::API_SAVED_SEARCHES)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let resp = app(state.clone()).oneshot(req).await.unwrap();
+            let created: naiad_api::SavedSearchDto =
+                serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            ids.push(created.id);
+        }
+        let (id_a, id_b, id_c) = (ids[0], ids[1], ids[2]);
+
+        // Reorder: C, A, B.
+        let reorder_body = serde_json::json!({"ids": [id_c, id_a, id_b]}).to_string();
+        let req = Request::builder()
+            .method("POST")
+            .uri(naiad_api::API_SAVED_SEARCHES_REORDER)
+            .header("content-type", "application/json")
+            .body(Body::from(reorder_body))
+            .unwrap();
+        let resp = app(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let get_req = Request::builder()
+            .uri(naiad_api::API_SAVED_SEARCHES)
+            .body(Body::empty())
+            .unwrap();
+        let list: Vec<naiad_api::SavedSearchDto> =
+            serde_json::from_slice(&body_bytes(app(state).oneshot(get_req).await.unwrap()).await)
+                .unwrap();
+        assert_eq!(list[0].id, id_c);
+        assert_eq!(list[1].id, id_a);
+        assert_eq!(list[2].id, id_b);
+    }
+
+    #[tokio::test]
+    async fn reorder_with_unknown_id_returns_400() {
+        let (state, _thumbs) = make_state();
+        let body = serde_json::json!({"ids": [99999i64]}).to_string();
+        let req = Request::builder()
+            .method("POST")
+            .uri(naiad_api::API_SAVED_SEARCHES_REORDER)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 }

@@ -501,6 +501,7 @@ pub(crate) fn spawn_bridge_count_refresher(
 /// or warning on failure. Best-effort: a failed recompute leaves the cache
 /// unchanged and the loop retries on the next trigger.
 async fn run_recompute(sidecar_path: &Path) {
+    tracing::info!(target: "stats", "bridge count refresher: recompute starting");
     let path = sidecar_path.to_path_buf();
     let result = tokio::task::spawn_blocking(move || {
         // Open read-write so set_flag can write to sync_state.

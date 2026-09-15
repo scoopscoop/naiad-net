@@ -1,6 +1,7 @@
 <script lang="ts">
   import { fileNotes, setFileNote, deleteFileNote } from '../lib/api';
   import type { FileNoteItem } from '../lib/types';
+  import Spinner from './Spinner.svelte';
 
   interface Props {
     hash: string;
@@ -20,6 +21,12 @@
   /** Key whose save tick is showing. */
   let savedKey = $state<string | null>(null);
   let savedTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** The write in flight for a given note key. Keyed like Inspector's `inflight`
+   *  (Inspector.svelte:60-70) so the guard and the spinner have one source of
+   *  truth, and a second click on a busy row is a no-op rather than a duplicate
+   *  write. */
+  let rowBusy = $state<Record<string, 'saving' | 'deleting'>>({});
 
   /** Add-note form state. */
   let addFocused = $state(false);
@@ -51,7 +58,9 @@
 
   async function saveEdit(note: FileNoteItem) {
     if (editingKey !== note.key) return;
+    if (rowBusy[note.key]) return;
     const body = editingBody;
+    rowBusy[note.key] = 'saving';
     try {
       await setFileNote(hash, note.key, body);
       // Update local state immediately.
@@ -60,15 +69,21 @@
       showSaved(note.key);
     } catch (e) {
       report(e);
+    } finally {
+      delete rowBusy[note.key];
     }
   }
 
   async function deleteNote(key: string) {
+    if (rowBusy[key]) return;
+    rowBusy[key] = 'deleting';
     try {
       await deleteFileNote(hash, key);
       notes = notes.filter((n) => n.key !== key);
     } catch (e) {
       report(e);
+    } finally {
+      delete rowBusy[key];
     }
   }
 
@@ -121,17 +136,24 @@
           {#if note.origin}
             <span class="chip origin">{note.origin}</span>
           {/if}
-          {#if savedKey === note.key}
+          {#if rowBusy[note.key]}
+            <span class="row-busy" role="status">
+              <Spinner size={12} />
+              <span class="sr">{rowBusy[note.key] === 'deleting' ? 'deleting' : 'saving'} note {note.key}</span>
+            </span>
+          {:else if savedKey === note.key}
             <span class="saved-tick" aria-live="polite">saved</span>
           {/if}
           <button
             class="note-action"
             aria-label="Edit note {note.key}"
-            onclick={() => startEdit(note)}
+            aria-disabled={!!rowBusy[note.key]}
+            onclick={() => { if (!rowBusy[note.key]) startEdit(note); }}
           >edit</button>
           <button
             class="note-action danger"
             aria-label="Delete note {note.key}"
+            aria-disabled={!!rowBusy[note.key]}
             onclick={() => deleteNote(note.key)}
           >delete</button>
         </div>
@@ -244,6 +266,19 @@
     font: 500 10px/1 var(--mono);
     color: var(--ok);
   }
+  .row-busy {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
   .note-action {
     flex: none;
     background: transparent;
@@ -267,6 +302,16 @@
   .note-action:focus-visible {
     outline: 1px solid var(--accent);
     outline-offset: 2px;
+  }
+  .note-action[aria-disabled='true'] {
+    opacity: 0.5;
+    cursor: default;
+  }
+  /* Same specificity as .note-action:hover / .note-action.danger:hover above,
+     so this must come after both to win the cascade and keep a busy action
+     from lighting up on hover. */
+  .note-action[aria-disabled='true']:hover {
+    color: var(--text-faint);
   }
   .note-body {
     font: 500 11.5px/1.4 var(--mono);

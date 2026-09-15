@@ -1,0 +1,11 @@
+---
+source: crates/api/tests/wire_snapshots.rs
+expression: "PushConnecting\n{ repo: \"ptr\".into(), files: 3, services: 2, rows_total: 133, skipped: 12, }"
+---
+{
+  "repo": "ptr",
+  "files": 3,
+  "services": 2,
+  "rows_total": 133,
+  "skipped": 12
+}

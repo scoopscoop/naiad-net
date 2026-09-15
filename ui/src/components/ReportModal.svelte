@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { trapFocus } from '../lib/focus-trap';
+  import { modalLayer } from '../lib/modal-stack.svelte';
 
   interface Props {
     repo: string;
@@ -41,6 +42,7 @@
   aria-modal="true"
   tabindex="-1"
   use:trapFocus
+  use:modalLayer={'report'}
   onkeydown={(e) => {
     if (e.key === 'Escape') {
       e.preventDefault();

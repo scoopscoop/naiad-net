@@ -62,7 +62,11 @@ function showProgress(step: number, total: number, label: string, seq: number) {
 }
 
 function showError(message: string, lines: string[]) {
-  const details = lines.join('\n');
+  // The headline stays a plain, fixed summary — `message` is often a raw path
+  // or OS-error string. It is never dropped: it's folded into `details`, which
+  // stays visible in the pane below and goes out with "Copy details".
+  const headline = "Naiad couldn't start. Check the details below, or naiad.log.";
+  const details = [message, ...lines].filter(Boolean).join('\n');
   root.replaceChildren();
   root.insertAdjacentHTML(
     'beforeend',
@@ -76,7 +80,7 @@ function showError(message: string, lines: string[]) {
      </div>`,
   );
   // textContent, not innerHTML: daemon output is untrusted text.
-  root.querySelector('h1')!.textContent = message;
+  root.querySelector('h1')!.textContent = headline;
   root.querySelector('.lines')!.textContent = details || '(no daemon output)';
 
   const copy = root.querySelector<HTMLButtonElement>('#copy')!;
@@ -90,7 +94,7 @@ function showError(message: string, lines: string[]) {
     };
     try {
       void navigator.clipboard
-        .writeText(`${message}\n\n${details}`)
+        .writeText(`${headline}\n\n${details}`)
         .then(() => done('Copied'))
         .catch(() => done('Copy failed'));
     } catch {

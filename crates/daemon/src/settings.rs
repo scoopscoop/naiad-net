@@ -47,6 +47,8 @@ const SCAFFOLD: &str = "\
 # Log filter. A bare level (error | warn | info | debug | trace) OR full
 # per-target directives, e.g. \"info,db=debug,scan=debug\" (targets: db, scan,
 # thumb, watch, sync, plugin). RUST_LOG overrides this. Takes effect on daemon restart.
+# The desktop shell (naiad-desktop) only understands a bare level here; it
+# ignores per-target directive strings.
 # level = \"info\"
 # Auto-open the desktop debug console window at launch (same as passing
 # --console or setting NAIAD_CONSOLE=1). Default: false.

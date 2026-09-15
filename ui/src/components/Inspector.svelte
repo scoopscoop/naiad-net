@@ -1,11 +1,13 @@
 <script lang="ts">
   import type { FileDto, TagDetail } from '../lib/types';
   import { addTags, removeTags, tagsDetailed, report as sendReport } from '../lib/api';
+  import { runSubmitTag } from '../lib/push-runner';
   import { loadThumbHttp } from '../lib/load-thumb';
   import { categories } from '../lib/categories.svelte';
   import { groupByCategory } from '../lib/namespace';
   import { view } from '../lib/settings.svelte';
   import { originKey } from '../lib/origin-visibility';
+  import { tagData } from '../lib/tag-data.svelte';
   import TagGroupList from './TagGroupList.svelte';
   import IdentityCard from './IdentityCard.svelte';
   import Icon from './Icon.svelte';
@@ -13,6 +15,7 @@
   import Spinner from './Spinner.svelte';
   import RejectedSection from './RejectedSection.svelte';
   import ReportModal from './ReportModal.svelte';
+  import PushDialog from './PushDialog.svelte';
   import RejectFlash from './RejectFlash.svelte';
   import { createRejectFlow } from '../lib/reject-flow.svelte';
   import { createPullRemote } from '../lib/pull-remote.svelte';
@@ -33,8 +36,20 @@
     selectedHashes?: string[];
     /** Opens a new gallery tab searching for the given tag (spec §6.2). */
     onsearchtag: (tag: string) => void;
+    /** Attached subscribed repo names, in listRepos() order. Empty = no push
+     *  rows in the tag menu (#292 §8.2). */
+    repos?: string[];
   }
-  let { file, onopen, onerror, hidden = false, narrowWindow = false, selectedHashes = [], onsearchtag }: Props = $props();
+  let {
+    file,
+    onopen,
+    onerror,
+    hidden = false,
+    narrowWindow = false,
+    selectedHashes = [],
+    onsearchtag,
+    repos = [],
+  }: Props = $props();
 
   // effectiveCollapsed: narrow viewport forces the 28px strip regardless of the
   // user's stored preference; the preference is not mutated so it survives a
@@ -92,13 +107,14 @@
   const groups = $derived(groupByCategory(visibleTags, categories.list, (t) => t.tag));
 
   function report(e: unknown) {
-    onerror(e instanceof Error ? e.message : String(e));
+    console.warn('Inspector:', e instanceof Error ? e.message : String(e));
+    onerror("That didn't go through. Check the connection and try again.");
   }
 
   /** A rejected action must never be silent. Mutations are serialised per file;
    *  if one is already in flight, every other mutator is blocked here. */
   function rejectBusy() {
-    report(new Error('Another change is still saving. Try again in a moment.'));
+    onerror('Another change is still saving. Try again in a moment.');
   }
 
   async function load(hash: string, seq: number) {
@@ -134,10 +150,45 @@
   // and hold timers armed against a destroyed component's $state.
   $effect(() => () => loadPending.reset());
 
+  /** #314: a repo purge deletes mappings for the file that is still selected,
+   *  so the effect above never re-runs — the hash did not change. Refresh in
+   *  place instead of going through that effect: `refresh()` bumps requestId
+   *  (stranding any in-flight load) and leaves the current rows on screen until
+   *  the new ones land, where the effect would blank the panel and re-arm its
+   *  100ms debounce for a file the user has been looking at all along. */
+  let lastTagTick = tagData.tick;
+  $effect(() => {
+    const t = tagData.tick;
+    if (t === lastTagTick) return;
+    lastTagTick = t;
+    void refresh();
+  });
+
   async function refresh() {
     if (!file) return;
     requestId += 1;
     await load(file.hash, requestId);
+  }
+
+  /** Tag scoped to the file whose >3-repo push dialog is open, else null. */
+  let pushDialogTag = $state<string | null>(null);
+
+  /** #292 D2a: one tag, one repo, one toast. Goes through `runSubmitTag`, not
+   *  a bare `submitTag`: §8.6 promises a success line and this component has
+   *  no success surface (only `onerror` and the hard-coded "Report sent"), so
+   *  the push-tags activity job carries both outcomes — spec §8.5 amendment,
+   *  2026-09-03. Refresh unconditionally: this component owns the file the
+   *  tag belongs to. */
+  function pushTag(tag: string, repo: string) {
+    if (!file) return;
+    void runSubmitTag({
+      repo,
+      hash: file.hash,
+      tag,
+      onSettled: (ok) => {
+        if (ok) void refresh();
+      },
+    });
   }
 
   async function add() {
@@ -245,9 +296,9 @@
       class="strip"
       onclick={() => (view.inspectorCollapsed = false)}
       disabled={narrowWindow}
-      aria-label={narrowWindow ? 'window too narrow to expand inspector' : 'expand inspector'}
+      aria-label={narrowWindow ? 'Not enough space to open the inspector. Widen the window to use it.' : 'expand inspector'}
       aria-expanded="false"
-      title={narrowWindow ? 'window too narrow to expand inspector' : undefined}
+      title={narrowWindow ? 'Not enough space to open the inspector. Widen the window to use it.' : undefined}
     >
       <Icon name="chevron-left" size={16} />
     </button>
@@ -308,8 +359,11 @@
           {busyTag}
           {mutating}
           fileHash={file?.hash}
+          {repos}
           onremove={remove}
           onreject={reject}
+          onpush={pushTag}
+          onpushdialog={(tag) => (pushDialogTag = tag)}
           {onsearchtag}
         />
 
@@ -361,6 +415,15 @@
       }
     }}
     oncancel={() => { flow.dismissOffer(); }}
+  />
+{/if}
+
+{#if pushDialogTag && file}
+  <PushDialog
+    hashes={[file.hash]}
+    {repos}
+    onclose={() => (pushDialogTag = null)}
+    onsettled={(ok) => { if (ok) void refresh(); }}
   />
 {/if}
 

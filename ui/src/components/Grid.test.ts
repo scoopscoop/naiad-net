@@ -262,6 +262,122 @@ describe('Grid selection', () => {
     expect([...next.selected].sort()).toEqual([files[0].hash, files[1].hash, files[2].hash].sort());
   });
 
+  // --- #306: an open gesture must not lose the selection it is opening ---
+
+  /** The full event sequence a browser fires for a real double-click. A lone
+   *  synthetic `dblclick` skips the click handlers that mutate the selection,
+   *  which is exactly what hid #306. */
+  function realDoubleClick(cell: Element) {
+    for (const detail of [1, 2]) {
+      for (const type of ['mousedown', 'mouseup', 'click']) {
+        cell.dispatchEvent(
+          new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, detail }),
+        );
+      }
+    }
+    cell.dispatchEvent(
+      new MouseEvent('dblclick', { bubbles: true, cancelable: true, button: 0, detail: 2 }),
+    );
+  }
+
+  it('a real double-click restores the multi-selection its first click collapsed', () => {
+    const files = makeFiles(10);
+    const parent = makeScrollParent(700, 400);
+    const onselection = vi.fn();
+    const onopen = vi.fn();
+    const { container } = render(Grid, {
+      props: {
+        files, columns: 3, scrollParent: parent, onselect: vi.fn(), onopen, onselection,
+        selected: new Set([files[0].hash, files[2].hash]), anchor: files[2].hash,
+      },
+    });
+    const cells = container.querySelectorAll('.cell');
+    realDoubleClick(cells[0]);
+
+    // The last selection emitted before the open puts the pair back, so the
+    // caller opens the subset rather than the whole gallery.
+    const last = onselection.mock.calls.at(-1)![0];
+    expect([...last.selected].sort()).toEqual([files[0].hash, files[2].hash].sort());
+    expect(last.anchor).toBe(files[2].hash);
+    expect(onopen).toHaveBeenCalledWith(files[0], 0, false);
+  });
+
+  it('a real double-click on a tile outside the selection restores nothing', () => {
+    const files = makeFiles(10);
+    const parent = makeScrollParent(700, 400);
+    const onselection = vi.fn();
+    const { container } = render(Grid, {
+      props: {
+        files, columns: 3, scrollParent: parent, onselect: vi.fn(), onopen: vi.fn(), onselection,
+        selected: new Set([files[1].hash, files[2].hash]), anchor: files[2].hash,
+      },
+    });
+    const cells = container.querySelectorAll('.cell');
+    realDoubleClick(cells[0]);
+
+    // The click's own collapse stands: opening an unselected tile is not a
+    // subset gesture.
+    const last = onselection.mock.calls.at(-1)![0];
+    expect([...last.selected]).toEqual([files[0].hash]);
+  });
+
+  it('the pre-click snapshot is consumed, so it cannot leak into a later open', () => {
+    const files = makeFiles(10);
+    const parent = makeScrollParent(700, 400);
+    const onselection = vi.fn();
+    const { container } = render(Grid, {
+      props: {
+        files, columns: 3, scrollParent: parent, onselect: vi.fn(), onopen: vi.fn(), onselection,
+        selected: new Set([files[0].hash, files[2].hash]), anchor: files[2].hash,
+      },
+    });
+    const cells = container.querySelectorAll('.cell');
+    realDoubleClick(cells[0]);
+    onselection.mockClear();
+
+    // A second open with no fresh first click behind it restores nothing: the
+    // snapshot belongs to one gesture only.
+    cells[0].dispatchEvent(new MouseEvent('dblclick', { bubbles: true, detail: 2 }));
+    expect(onselection).not.toHaveBeenCalled();
+  });
+
+  it('unmodified Enter on a focused cell opens without touching the selection', () => {
+    const files = makeFiles(10);
+    const parent = makeScrollParent(700, 400);
+    const onselection = vi.fn();
+    const onopen = vi.fn();
+    const { container } = render(Grid, {
+      props: {
+        files, columns: 3, scrollParent: parent, onselect: vi.fn(), onopen, onselection,
+        selected: new Set([files[0].hash, files[2].hash]), anchor: files[2].hash,
+      },
+    });
+    const cells = container.querySelectorAll('.cell');
+    cells[0].dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }));
+
+    expect(onopen).toHaveBeenCalledWith(files[0], 0, false);
+    expect(onselection).not.toHaveBeenCalled();
+  });
+
+  it('Ctrl+Enter on a focused cell still toggles instead of opening', () => {
+    const files = makeFiles(10);
+    const parent = makeScrollParent(700, 400);
+    const onselection = vi.fn();
+    const onopen = vi.fn();
+    const { container } = render(Grid, {
+      props: {
+        files, columns: 3, scrollParent: parent, onselect: vi.fn(), onopen, onselection,
+        selected: new Set([files[2].hash]), anchor: files[2].hash,
+      },
+    });
+    const cells = container.querySelectorAll('.cell');
+    cells[0].dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0, ctrlKey: true }));
+
+    expect(onopen).not.toHaveBeenCalled();
+    const next = onselection.mock.calls[0][0];
+    expect([...next.selected].sort()).toEqual([files[0].hash, files[2].hash].sort());
+  });
+
   it('plain click selects and anchors the tile it focuses (#110)', () => {
     const files = makeFiles(10);
     const parent = makeScrollParent(700, 400);
@@ -1010,5 +1126,268 @@ describe('scroll anchoring on reflow', () => {
     const finalMetrics = computeGrid(800 - 2 * PAD_X, 3, 10);
     const expected = scrollTopForAnchor(origAnchor, finalMetrics, 400, PAD_TOP, files.length);
     expect(parent.scrollTop).toBe(expected);
+  });
+});
+
+// #308: Shift+Arrow moved app focus but committed no selection, so the keyboard
+// could not build a range at all — range selection was mouse-only, against the
+// keyboard-first product requirement. Shift+Arrow is now the keyboard twin of
+// shift-click: same anchor rules, same range, same additive ctrl behavior.
+describe('Grid Shift+Arrow range selection (#308)', () => {
+  function keydown(el: Element, key: string, mods: { shiftKey?: boolean; ctrlKey?: boolean } = {}) {
+    el.dispatchEvent(
+      new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...mods }),
+    );
+  }
+
+  const hashes = (s: ReadonlySet<string>) => [...s].sort();
+
+  it('Shift+ArrowRight twice extends the range to three files from a fixed anchor', async () => {
+    // The reported repro: select file 1, press Shift+Right twice, still 1 selected.
+    const files = makeFiles(10);
+    const parent = makeScrollParent(700, 400);
+    const onselection = vi.fn();
+    const { container, rerender } = render(Grid, {
+      props: {
+        files, columns: 3, scrollParent: parent,
+        focused: files[0].hash, focusedIndex: 0,
+        selected: new Set([files[0].hash]), anchor: files[0].hash,
+        onselection,
+      },
+    });
+    const viewport = container.querySelector('.grid-viewport') as HTMLElement;
+
+    keydown(viewport, 'ArrowRight', { shiftKey: true });
+    let next = onselection.mock.calls.at(-1)![0];
+    expect(hashes(next.selected)).toEqual([files[0].hash, files[1].hash].sort());
+    expect(next.anchor).toBe(files[0].hash); // the anchor does not travel
+
+    // The app commits that selection and the new focus, then the user presses again.
+    await rerender({
+      selected: next.selected, anchor: next.anchor,
+      focused: files[1].hash, focusedIndex: 1,
+    });
+    keydown(viewport, 'ArrowRight', { shiftKey: true });
+    next = onselection.mock.calls.at(-1)![0];
+    expect(hashes(next.selected)).toEqual(
+      [files[0].hash, files[1].hash, files[2].hash].sort(),
+    );
+    expect(next.anchor).toBe(files[0].hash);
+  });
+
+  it('Shift+ArrowLeft back toward the anchor contracts the range', () => {
+    const files = makeFiles(10);
+    const parent = makeScrollParent(700, 400);
+    const onselection = vi.fn();
+    const { container } = render(Grid, {
+      props: {
+        files, columns: 3, scrollParent: parent,
+        focused: files[2].hash, focusedIndex: 2,
+        selected: new Set([files[0].hash, files[1].hash, files[2].hash]),
+        anchor: files[0].hash,
+        onselection,
+      },
+    });
+    const viewport = container.querySelector('.grid-viewport') as HTMLElement;
+    keydown(viewport, 'ArrowLeft', { shiftKey: true });
+    const next = onselection.mock.calls.at(-1)![0];
+    expect(hashes(next.selected)).toEqual([files[0].hash, files[1].hash].sort());
+    expect(next.anchor).toBe(files[0].hash);
+  });
+
+  it('Shift+Arrow across the anchor selects on the far side', () => {
+    const files = makeFiles(10);
+    const parent = makeScrollParent(700, 400);
+    const onselection = vi.fn();
+    const { container } = render(Grid, {
+      props: {
+        files, columns: 3, scrollParent: parent,
+        focused: files[5].hash, focusedIndex: 5,
+        selected: new Set([files[5].hash]), anchor: files[5].hash,
+        onselection,
+      },
+    });
+    const viewport = container.querySelector('.grid-viewport') as HTMLElement;
+    keydown(viewport, 'ArrowLeft', { shiftKey: true });
+    const next = onselection.mock.calls.at(-1)![0];
+    expect(hashes(next.selected)).toEqual([files[4].hash, files[5].hash].sort());
+    expect(next.anchor).toBe(files[5].hash);
+  });
+
+  it('Shift+ArrowDown selects the whole run through the row below', () => {
+    // 3 columns at 700px (see the ArrowDown test above for the derivation).
+    const files = makeFiles(20);
+    const parent = makeScrollParent(700, 400);
+    const onselection = vi.fn();
+    const { container } = render(Grid, {
+      props: {
+        files, columns: 3, scrollParent: parent,
+        focused: files[0].hash, focusedIndex: 0,
+        selected: new Set([files[0].hash]), anchor: files[0].hash,
+        onselection,
+      },
+    });
+    const viewport = container.querySelector('.grid-viewport') as HTMLElement;
+    keydown(viewport, 'ArrowDown', { shiftKey: true });
+    const next = onselection.mock.calls.at(-1)![0];
+    // 0 through 3 inclusive: the intervening tiles come along, as with shift-click.
+    expect(hashes(next.selected)).toEqual(
+      [files[0].hash, files[1].hash, files[2].hash, files[3].hash].sort(),
+    );
+  });
+
+  it('Shift+ArrowUp contracts back up a row', () => {
+    const files = makeFiles(20);
+    const parent = makeScrollParent(700, 400);
+    const onselection = vi.fn();
+    const { container } = render(Grid, {
+      props: {
+        files, columns: 3, scrollParent: parent,
+        focused: files[6].hash, focusedIndex: 6,
+        selected: new Set(files.slice(0, 7).map((f) => f.hash)),
+        anchor: files[0].hash,
+        onselection,
+      },
+    });
+    const viewport = container.querySelector('.grid-viewport') as HTMLElement;
+    keydown(viewport, 'ArrowUp', { shiftKey: true });
+    const next = onselection.mock.calls.at(-1)![0];
+    expect(hashes(next.selected)).toEqual(
+      files.slice(0, 4).map((f) => f.hash).sort(),
+    );
+  });
+
+  it('falls back to the focused tile when a band or select-all left no anchor', () => {
+    const files = makeFiles(10);
+    const parent = makeScrollParent(700, 400);
+    const onselection = vi.fn();
+    const { container } = render(Grid, {
+      props: {
+        files, columns: 3, scrollParent: parent,
+        focused: files[1].hash, focusedIndex: 1,
+        selected: new Set<string>(), anchor: null,
+        onselection,
+      },
+    });
+    const viewport = container.querySelector('.grid-viewport') as HTMLElement;
+    keydown(viewport, 'ArrowRight', { shiftKey: true });
+    const next = onselection.mock.calls.at(-1)![0];
+    expect(hashes(next.selected)).toEqual([files[1].hash, files[2].hash].sort());
+    expect(next.anchor).toBe(files[1].hash);
+  });
+
+  it('Ctrl+Shift+Arrow adds the range to the existing selection', () => {
+    const files = makeFiles(10);
+    const parent = makeScrollParent(700, 400);
+    const onselection = vi.fn();
+    const { container } = render(Grid, {
+      props: {
+        files, columns: 3, scrollParent: parent,
+        focused: files[5].hash, focusedIndex: 5,
+        selected: new Set([files[9].hash, files[5].hash]), anchor: files[5].hash,
+        onselection,
+      },
+    });
+    const viewport = container.querySelector('.grid-viewport') as HTMLElement;
+    keydown(viewport, 'ArrowRight', { shiftKey: true, ctrlKey: true });
+    const next = onselection.mock.calls.at(-1)![0];
+    expect(hashes(next.selected)).toEqual(
+      [files[5].hash, files[6].hash, files[9].hash].sort(),
+    );
+  });
+
+  it('clamped Shift+Arrow at the last item leaves the range as it is', () => {
+    const files = makeFiles(10);
+    const parent = makeScrollParent(700, 400);
+    const onselection = vi.fn();
+    const { container } = render(Grid, {
+      props: {
+        files, columns: 3, scrollParent: parent,
+        focused: files[9].hash, focusedIndex: 9,
+        selected: new Set([files[8].hash, files[9].hash]), anchor: files[8].hash,
+        onselection,
+      },
+    });
+    const viewport = container.querySelector('.grid-viewport') as HTMLElement;
+    keydown(viewport, 'ArrowRight', { shiftKey: true });
+    const next = onselection.mock.calls.at(-1)![0];
+    expect(hashes(next.selected)).toEqual([files[8].hash, files[9].hash].sort());
+    expect(next.anchor).toBe(files[8].hash);
+  });
+
+  it('an unmodified arrow still re-anchors and leaves the selection alone', () => {
+    const files = makeFiles(10);
+    const parent = makeScrollParent(700, 400);
+    const onselection = vi.fn();
+    const selected = new Set([files[0].hash, files[1].hash]);
+    const { container } = render(Grid, {
+      props: {
+        files, columns: 3, scrollParent: parent,
+        focused: files[1].hash, focusedIndex: 1,
+        selected, anchor: files[0].hash,
+        onselection,
+      },
+    });
+    const viewport = container.querySelector('.grid-viewport') as HTMLElement;
+    keydown(viewport, 'ArrowRight');
+    const next = onselection.mock.calls.at(-1)![0];
+    expect(hashes(next.selected)).toEqual([files[0].hash, files[1].hash].sort());
+    expect(next.anchor).toBe(files[2].hash);
+  });
+
+  it('Ctrl+Arrow alone moves focus without touching selection or anchor', () => {
+    const files = makeFiles(10);
+    const parent = makeScrollParent(700, 400);
+    const onselection = vi.fn();
+    const onfocus = vi.fn();
+    const { container } = render(Grid, {
+      props: {
+        files, columns: 3, scrollParent: parent, onfocus,
+        focused: files[1].hash, focusedIndex: 1,
+        selected: new Set([files[1].hash]), anchor: files[1].hash,
+        onselection,
+      },
+    });
+    const viewport = container.querySelector('.grid-viewport') as HTMLElement;
+    keydown(viewport, 'ArrowRight', { ctrlKey: true });
+    expect(onfocus).toHaveBeenCalledWith(files[2], 2);
+    expect(onselection).not.toHaveBeenCalled();
+  });
+
+  it('crossing into an unrendered row keeps the range and scrolls the active end in', () => {
+    // Same derivation as the "parks DOM focus on the viewport" test above: the
+    // ArrowDown target lands outside the initially rendered slice.
+    const PAD_X = 16, GAP = 10, PAD_TOP = 14, MIN_OVERSCAN = 2;
+    const files = makeFiles(1000);
+    const m = computeGrid(700 - 2 * PAD_X, 3, GAP);
+    const overscan = Math.max(MIN_OVERSCAN, Math.ceil(400 / m.rowHeight));
+    const initialSlice = computeWindow(files.length, m.columns, m.rowHeight, 0 - PAD_TOP, 400, overscan);
+    const startIdx = initialSlice.endIndex - 1;
+    const targetIdx = startIdx + m.columns;
+    expect(targetIdx).toBeGreaterThanOrEqual(initialSlice.endIndex); // verify assumption
+
+    const parent = makeScrollParent(700, 400);
+    const onselection = vi.fn();
+    const { container } = render(Grid, {
+      props: {
+        files, columns: 3, scrollParent: parent,
+        focused: files[startIdx].hash, focusedIndex: startIdx,
+        selected: new Set([files[startIdx].hash]), anchor: files[startIdx].hash,
+        onselection,
+      },
+    });
+    const viewport = container.querySelector('.grid-viewport') as HTMLElement;
+    keydown(viewport, 'ArrowDown', { shiftKey: true });
+
+    const next = onselection.mock.calls.at(-1)![0];
+    expect(hashes(next.selected)).toEqual(
+      files.slice(startIdx, targetIdx + 1).map((f) => f.hash).sort(),
+    );
+    // The active end is brought into view even though its cell is not mounted,
+    // and DOM focus parks on the viewport so the next keypress still arrives.
+    expect(parent.scrollTop).toBe(
+      scrollTargetForIndex(targetIdx, m.columns, m.rowHeight, PAD_TOP, 0, 400),
+    );
+    expect(document.activeElement).toBe(viewport);
   });
 });

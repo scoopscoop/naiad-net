@@ -10,10 +10,10 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use naiad_core::{
-    CmpOp, FileContent, FileMetadata, FileRecord, FileState, Hash, Location, MatchMode,
-    ParentEdges, Predicate, Query, RelationGraph, SiblingEdges, SysField, SystemPredicate, Tag,
-    TagPattern, bucket_key, canonicalize, effective_tags, path_from_bytes, path_to_bytes,
-    tag_normalize,
+    CmpOp, DateField, DateValue, FileCategory, FileContent, FileMetadata, FileRecord, FileState,
+    Hash, Location, MatchMode, ParentEdges, Predicate, Query, RelationGraph, SiblingEdges,
+    SysField, SystemPredicate, Tag, TagPattern, bucket_key, canonicalize, effective_tags,
+    path_from_bytes, path_to_bytes, tag_normalize,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use rusqlite_migration::{HookResult, M, Migrations};
@@ -108,8 +108,26 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
         M::up(include_str!("../migrations/0039_tag_sessions.sql")),
         M::up(include_str!("../migrations/0040_known_urls.sql")),
         M::up(include_str!("../migrations/0041_file_notes.sql")),
+        M::up(include_str!("../migrations/0042_saved_searches.sql")),
+        M::up(include_str!("../migrations/0043_push_ledger.sql")),
+        M::up(include_str!(
+            "../migrations/0044_one_present_content_per_path.sql"
+        )),
     ])
 });
+
+/// Emit a `recanonicalize_tags` progress tick every this many scanned rows.
+/// Migration 0031 rewrites every `tags` row on an old database, which can run
+/// for a while on a large tag table; a boundary tick keeps it visible in the
+/// log instead of looking hung between the start and done lines.
+const RECANONICALIZE_PROGRESS_EVERY: u64 = 50_000;
+
+/// True when `done` lands on a progress-log boundary: every `every` rows,
+/// never on `0`. Pure so the boundary cadence is unit-testable. Mirrors
+/// `is_session_write_progress_tick` in `crates/daemon/src/plugins.rs`.
+fn is_migration_progress_tick(done: u64, every: u64) -> bool {
+    every > 0 && done > 0 && done % every == 0
+}
 
 /// Re-canonicalize every `tags` row by round-tripping through [`Tag`]'s
 /// parse → Display cycle. Rows already in canonical form (the overwhelming
@@ -124,6 +142,7 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
 ///
 /// Called as the hook for migration 0031.
 fn recanonicalize_tags(tx: &rusqlite::Transaction) -> HookResult {
+    let started = Instant::now();
     // Collect all tag rows first so we can mutate freely without holding an
     // open statement borrow.
     let rows: Vec<(i64, String, String)> = {
@@ -138,10 +157,25 @@ fn recanonicalize_tags(tx: &rusqlite::Transaction) -> HookResult {
         iter.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let scanned = rows.len();
+    tracing::info!(
+        target: "db",
+        rows = scanned as u64,
+        "migration 0031: tag recanonicalization started"
+    );
 
     let mut any_changed = false;
 
-    for (old_id, namespace, subtag) in rows {
+    for (i, (old_id, namespace, subtag)) in rows.into_iter().enumerate() {
+        let done = (i + 1) as u64;
+        if is_migration_progress_tick(done, RECANONICALIZE_PROGRESS_EVERY) {
+            tracing::info!(
+                target: "db",
+                done,
+                total = scanned as u64,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "migration 0031: tag recanonicalization progress"
+            );
+        }
         // Compute canonical (namespace, subtag) via parse∘Display.
         let stored = Tag {
             namespace: namespace.clone(),
@@ -262,6 +296,7 @@ fn recanonicalize_tags(tx: &rusqlite::Transaction) -> HookResult {
         target: "db",
         rows = scanned as u64,
         any_changed,
+        elapsed_ms = started.elapsed().as_millis() as u64,
         "migration 0031: tag recanonicalization complete",
     );
     Ok(())
@@ -272,7 +307,94 @@ fn recanonicalize_tags(tx: &rusqlite::Transaction) -> HookResult {
 /// ~600MB graph is built once, not once per connection — the dominant cold-start
 /// cost when the library holds >1M tags (#70). Connections opened without a
 /// shared cache each get a fresh, private one.
-pub type SharedRelationCache = Arc<std::sync::Mutex<RelationCacheStore>>;
+pub type SharedRelationCache = Arc<RelationCacheShared>;
+
+/// The shared relation cache: the store of built graphs, plus a small
+/// rebuild-status cell kept **outside** the store mutex. A rebuild holds the
+/// store lock for its whole duration (tens of seconds cold), so anything that
+/// wants to report "a rebuild is in flight" — the daemon's `/api/health` — must
+/// be able to read the status without contending for that lock.
+#[derive(Default)]
+pub struct RelationCacheShared {
+    store: std::sync::Mutex<RelationCacheStore>,
+    rebuild: std::sync::Mutex<RelationRebuildState>,
+}
+
+impl RelationCacheShared {
+    /// Snapshot of the in-flight rebuild, if any. Cheap: a brief lock on the
+    /// status cell, never on the store.
+    #[must_use]
+    pub fn rebuild_status(&self) -> RelationRebuildStatus {
+        let st = self.rebuild.lock().unwrap_or_else(|e| e.into_inner());
+        RelationRebuildStatus {
+            phase: st.phase,
+            elapsed: st.started.map(|t| t.elapsed()),
+        }
+    }
+}
+
+/// Which step of a relation-graph rebuild is in flight. Mirrors the daemon's
+/// startup warmup phases: the same two steps run whenever a search finds the
+/// cached graph stale (every mapping write bumps `relation_graph_version`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RelationRebuildPhase {
+    /// No rebuild running.
+    #[default]
+    Idle,
+    /// Merging sibling/parent edges into the graph.
+    Graph,
+    /// Graph built; building the completion overlay.
+    Completion,
+}
+
+/// Snapshot returned by [`RelationCacheShared::rebuild_status`]. `Default` is
+/// the idle snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RelationRebuildStatus {
+    /// Step in flight; `Idle` when no rebuild is running.
+    pub phase: RelationRebuildPhase,
+    /// Time since the rebuild began; `None` while idle.
+    pub elapsed: Option<std::time::Duration>,
+}
+
+#[derive(Default)]
+struct RelationRebuildState {
+    phase: RelationRebuildPhase,
+    started: Option<Instant>,
+}
+
+/// Drives [`RelationRebuildState`] for the duration of one rebuild. Resets to
+/// idle on drop, so an error mid-build never leaves a phantom "rebuilding"
+/// reported forever.
+struct RelationRebuildGuard<'a> {
+    cache: &'a RelationCacheShared,
+}
+
+impl<'a> RelationRebuildGuard<'a> {
+    fn begin(cache: &'a RelationCacheShared) -> Self {
+        let mut st = cache.rebuild.lock().unwrap_or_else(|e| e.into_inner());
+        // One rebuild at a time: the caller holds the store lock from `begin`
+        // to drop, so a second guard can only mean that invariant broke and
+        // this reset-on-drop would clobber the outer status.
+        debug_assert_eq!(st.phase, RelationRebuildPhase::Idle, "nested rebuild");
+        st.phase = RelationRebuildPhase::Graph;
+        st.started = Some(Instant::now());
+        drop(st);
+        Self { cache }
+    }
+
+    fn completion(&self) {
+        let mut st = self.cache.rebuild.lock().unwrap_or_else(|e| e.into_inner());
+        st.phase = RelationRebuildPhase::Completion;
+    }
+}
+
+impl Drop for RelationRebuildGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.cache.rebuild.lock().unwrap_or_else(|e| e.into_inner());
+        *st = RelationRebuildState::default();
+    }
+}
 
 /// Maximum number of distinct service-set graphs kept in one
 /// [`RelationCacheStore`] before the oldest is evicted. Keeps a `Merged` and a
@@ -755,6 +877,14 @@ impl BlockKind {
     }
 }
 
+/// One saved search from the nav-rail (migration 0042).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedSearch {
+    pub id: i64,
+    pub name: String,
+    pub query: String,
+}
+
 /// One stored block rule. `id` is shown by `block list` and used by
 /// `block remove`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -908,6 +1038,38 @@ pub struct TagDetail {
     /// Generation source (ADR 0026): the tool that produced this tag, from the
     /// pulled mapping's `origin_id → origins.name`. `None` = manual/local. Purely
     /// display metadata — asserted, not proven; never read by trust logic.
+    pub origin: Option<String>,
+    /// Shared-service display names this file's tag has already been pushed to
+    /// (#292), sorted by name. Empty = not pushed. Sourced from
+    /// [`Db::pushed_repos_for_file`] and folded raw→canonical exactly as
+    /// `origin` is, because `mappings` (and therefore the ledger) key on raw
+    /// interned tag ids.
+    pub pushed: Vec<String>,
+}
+
+/// One pushable mapping row: a (file, tag) pair, the local service that wins
+/// the provenance race for it, and whether it is already in the ledger for the
+/// repo the caller asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PushRow {
+    pub file_id: i64,
+    pub tag_id: i64,
+    /// The local service supplying this pair, resolved `priority DESC, id ASC`
+    /// — the SAME order `origin_of_local_mapping` resolves, so this service's
+    /// `origin` is exactly what the submission will carry.
+    pub service_id: i64,
+    /// True when `pushed_mappings` already has an `op='add'` row for
+    /// (repo_service_id, file_id, tag_id).
+    pub pushed: bool,
+}
+
+/// A local (`scope = 'local'`) tag service: where this client's own tags live.
+/// `origin` is the generation source stamped on everything it supplies
+/// (ADR 0026); `None` = manual, the "my tags" case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalService {
+    pub id: i64,
+    pub name: String,
     pub origin: Option<String>,
 }
 
@@ -1095,7 +1257,16 @@ impl Db {
     /// [`Db::open_readonly_with_cache`] connections that should share one graph.
     #[must_use]
     pub fn new_relation_cache() -> SharedRelationCache {
-        Arc::new(std::sync::Mutex::new(RelationCacheStore::default()))
+        Arc::new(RelationCacheShared::default())
+    }
+
+    /// A handle on this connection's relation cache, for observing a rebuild
+    /// in flight (see [`RelationCacheShared::rebuild_status`]) without going
+    /// through the connection — the daemon reads the writer's this way, since
+    /// locking the writer for a health probe would block behind the build.
+    #[must_use]
+    pub fn relation_cache_handle(&self) -> SharedRelationCache {
+        Arc::clone(&self.relation_cache)
     }
 
     /// Run `PRAGMA wal_checkpoint(TRUNCATE)` on this connection (#232).
@@ -1259,6 +1430,22 @@ impl Db {
                 scan_marker
             ],
         )?;
+        // 3. Retire any OTHER content that still claims this path (#301).
+        //
+        // Location uniqueness is `(file_id, path)`, so overwriting an indexed
+        // file inserts the replacement's row and leaves the previous hash's row
+        // present at the same path. `GET /file/<old hash>` then resolves that
+        // path and serves the replacement's bytes under the old record's tags —
+        // a content-identity violation (maxim #14).
+        //
+        // The rows are marked missing, never deleted: the old content and every
+        // tag on it stay in the library, exactly as a re-scan of a vanished file
+        // leaves them (maxim #7). One path, one present content.
+        self.conn.execute(
+            "UPDATE file_locations SET present = 0
+             WHERE path = ?1 AND file_id <> ?2 AND present = 1",
+            params![path_to_bytes(&rec.path), file_id],
+        )?;
         Ok(())
     }
 
@@ -1416,6 +1603,8 @@ impl Db {
     /// # Errors
     /// Returns an error if the update fails.
     pub fn mark_missing_under_before(&self, root: &Path, scan_marker: i64) -> Result<u64> {
+        let started = Instant::now();
+        tracing::debug!(target: "db", root = %root.display(), scan_marker, "mark-missing reconcile started");
         // `?1` is the marker; the subtree predicate binds from `?2`.
         let (subtree, blobs) = subtree_predicate(root, 2);
         let sql = format!(
@@ -1428,6 +1617,13 @@ impl Db {
             params.push(blob);
         }
         let changed = self.conn.execute(&sql, params.as_slice())?;
+        tracing::debug!(
+            target: "db",
+            root = %root.display(),
+            marked_missing = changed,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "mark-missing reconcile finished"
+        );
         Ok(changed as u64)
     }
 
@@ -1477,16 +1673,24 @@ impl Db {
 
     /// SQL shared with the `touch_location_uses_the_path_index` test so the
     /// EXPLAIN QUERY PLAN always reflects the real statement.
+    ///
+    /// `present = 1` in the predicate is load-bearing (#301): without it an
+    /// unchanged rescan re-stamps *every* historical row at the path, flipping
+    /// content that was retired (by a replacement, or by a reconcile) back to
+    /// present. Touch is only ever called for a path whose fingerprint came
+    /// from `present_fingerprints`, so the row it should update is present by
+    /// construction — the guard costs nothing and closes the resurrection.
     const TOUCH_LOCATION_SQL: &str = "UPDATE file_locations
          SET present = 1, last_seen = ?2, created_at = COALESCE(created_at, ?3)
-         WHERE path = ?1 AND last_seen < ?2";
+         WHERE path = ?1 AND last_seen < ?2 AND present = 1";
 
     /// Re-stamp an unchanged location as seen this scan: set `present = 1` and
-    /// `last_seen = marker` for the row at `path`, without rewriting the content
-    /// row (the file's bytes haven't changed). `created_at` is only used to
-    /// backfill old rows where the value is still unknown. The `last_seen <
-    /// marker` guard keeps it idempotent within a scan. Returns whether a row
-    /// was updated.
+    /// `last_seen = marker` for the **currently present** row at `path`, without
+    /// rewriting the content row (the file's bytes haven't changed).
+    /// `created_at` is only used to backfill old rows where the value is still
+    /// unknown. The `last_seen < marker` guard keeps it idempotent within a
+    /// scan; the `present = 1` guard keeps it from resurrecting content that was
+    /// retired at this path (#301). Returns whether a row was updated.
     ///
     /// # Errors
     /// Returns an error if the update fails.
@@ -1501,6 +1705,21 @@ impl Db {
             params![path_to_bytes(path), marker, created_at],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Every file id in the library, ascending, as a `Vec` (the private
+    /// `all_file_ids` returns a set, for search). The whole-library push (#295)
+    /// resolves its file set here rather than having the UI send ~95 k hashes
+    /// over HTTP. Ids only: at 8 bytes each this stays small even for a large
+    /// library, and the caller reads tags a chunk at a time.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn every_file_id(&self) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM files ORDER BY id")?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
     }
 
     /// Register `path` as a watched root. Idempotent (`UNIQUE(path)`).
@@ -2700,6 +2919,329 @@ impl Db {
         Ok(())
     }
 
+    // ── Push ledger (migration 0043, #292) ───────────────────────────────────
+
+    /// Enumerate the pushable rows for `file_ids` against `repo_service_id`.
+    ///
+    /// Each `(file_id, tag_id)` appears **at most once**, attributed to the
+    /// winning local service. Rows are ordered by `(file_id, tag_id)` so the
+    /// preview's counts and the job's work list are the same list.
+    ///
+    /// `file_ids` is inlined via `int_list` (this crate's existing idiom for
+    /// `IN (…)` reads) and must therefore be chunked by the caller at
+    /// `PUSH_FILE_CHUNK`.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn push_rows_for_files(
+        &self,
+        repo_service_id: i64,
+        file_ids: &[i64],
+    ) -> Result<Vec<PushRow>> {
+        if file_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = int_list(file_ids.iter().copied());
+        let sql = format!(
+            "SELECT m.file_id,
+                    m.tag_id,
+                    m.service_id,
+                    (p.tag_id IS NOT NULL) AS pushed
+               FROM mappings m
+               JOIN services s
+                 ON s.id = m.service_id AND s.scope = 'local'
+               LEFT JOIN pushed_mappings p
+                 ON  p.service_id = ?1
+                 AND p.file_id    = m.file_id
+                 AND p.tag_id     = m.tag_id
+                 AND p.op         = 'add'
+              WHERE m.status = 'current'
+                AND m.file_id IN ({ids})
+              ORDER BY m.file_id, m.tag_id, s.priority DESC, s.id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![repo_service_id], |r| {
+                Ok(PushRow {
+                    file_id: r.get(0)?,
+                    tag_id: r.get(1)?,
+                    service_id: r.get(2)?,
+                    pushed: r.get::<_, i64>(3)? != 0,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // §4.3: keep the FIRST row per (file_id, tag_id) — the priority winner —
+        // and discard the rest. The ORDER BY groups duplicates adjacently, so a
+        // single backwards look is enough. This one line is what makes every
+        // count in #292 additive.
+        let mut out: Vec<PushRow> = Vec::with_capacity(rows.len());
+        for row in rows {
+            if out
+                .last()
+                .is_some_and(|p| p.file_id == row.file_id && p.tag_id == row.tag_id)
+            {
+                continue;
+            }
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    /// Record one pushed row. Idempotent: re-recording refreshes `op` and
+    /// `pushed_at`.
+    ///
+    /// # Errors
+    /// Returns an error if the write fails.
+    pub fn record_push(
+        &self,
+        repo_service_id: i64,
+        file_id: i64,
+        tag_id: i64,
+        op: &str,
+        at: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO pushed_mappings (service_id, file_id, tag_id, op, pushed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(service_id, file_id, tag_id)
+               DO UPDATE SET op = excluded.op, pushed_at = excluded.pushed_at",
+            params![repo_service_id, file_id, tag_id, op, at],
+        )?;
+        Ok(())
+    }
+
+    /// Record a batch in one transaction. Returns the number of entries
+    /// submitted — duplicates within the batch collapse onto one row, so this is
+    /// statements run, not distinct rows stored.
+    /// The job calls this every `PUSH_LEDGER_BATCH` successes.
+    ///
+    /// # Errors
+    /// Returns an error if any write fails; the transaction is then rolled back.
+    pub fn record_pushes(
+        &self,
+        repo_service_id: i64,
+        rows: &[(i64, i64)],
+        op: &str,
+        at: i64,
+    ) -> Result<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO pushed_mappings (service_id, file_id, tag_id, op, pushed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(service_id, file_id, tag_id)
+                   DO UPDATE SET op = excluded.op, pushed_at = excluded.pushed_at",
+            )?;
+            for (file_id, tag_id) in rows {
+                stmt.execute(params![repo_service_id, file_id, tag_id, op, at])?;
+            }
+        }
+        tx.commit()?;
+        Ok(rows.len())
+    }
+
+    /// For one file: the shared-service display names this file's tags have
+    /// been pushed to, keyed by RAW `tag_id`, each list sorted by name.
+    /// Drives the tag-list chip. Raw ids, not canonical — the caller folds them
+    /// through the same raw→canon map `display_tags_detailed` already builds
+    /// for `origin`.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn pushed_repos_for_file(&self, file_id: i64) -> Result<HashMap<i64, Vec<String>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.tag_id, s.name
+               FROM pushed_mappings p
+               JOIN services s ON s.id = p.service_id
+              WHERE p.file_id = ?1 AND p.op = 'add'
+              ORDER BY s.name",
+        )?;
+        let rows = stmt.query_map(params![file_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out: HashMap<i64, Vec<String>> = HashMap::new();
+        for row in rows {
+            let (tag_id, name) = row?;
+            out.entry(tag_id).or_default().push(name);
+        }
+        Ok(out)
+    }
+
+    /// Every local tag service with its display name and origin, ordered
+    /// `priority DESC, id ASC` — the same attribution order
+    /// [`Db::push_rows_for_files`] resolves in, so a caller can render the list
+    /// top-down as "who wins what".
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn local_services(&self) -> Result<Vec<LocalService>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, origin
+               FROM services
+              WHERE scope = 'local'
+              ORDER BY priority DESC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(LocalService {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    origin: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Resolve a batch of interned tag ids back to their [`Tag`]s. One query for
+    /// the whole batch — the push job resolves a work list's tag text under a
+    /// single brief lock rather than a query per row.
+    ///
+    /// Ids with no `tags` row are simply absent from the map.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn tags_by_ids(&self, tag_ids: &[i64]) -> Result<HashMap<i64, Tag>> {
+        if tag_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids = int_list(tag_ids.iter().copied());
+        // `namespace`/`subtag` first: `row_to_tag` reads columns 0 and 1.
+        let sql = format!("SELECT namespace, subtag, id FROM tags WHERE id IN ({ids})");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(2)?, row_to_tag(r)?)))?;
+        let mut out = HashMap::with_capacity(tag_ids.len());
+        for row in rows {
+            let (id, tag) = row?;
+            out.insert(id, tag);
+        }
+        Ok(out)
+    }
+
+    // ── Saved-searches CRUD (migration 0042) ─────────────────────────────────
+
+    /// List all saved searches ordered by `sort_pos, id`.
+    ///
+    /// # Errors
+    /// Returns an error if a query fails.
+    pub fn list_saved_searches(&self) -> Result<Vec<SavedSearch>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, query FROM saved_searches ORDER BY sort_pos, id")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SavedSearch {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    query: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Insert a new saved search. `sort_pos` is assigned as `max(sort_pos)+1`
+    /// (or 0 when the table is empty). `name` falls back to `query` when blank;
+    /// both are trimmed. Returns the created row.
+    ///
+    /// # Errors
+    /// Returns an error if any statement fails.
+    pub fn insert_saved_search(&self, name: &str, query: &str) -> Result<SavedSearch> {
+        let query_trimmed = query.trim().to_string();
+        let name_trimmed = {
+            let n = name.trim();
+            if n.is_empty() {
+                query_trimmed.clone()
+            } else {
+                n.to_string()
+            }
+        };
+        let next_pos: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(sort_pos) + 1, 0) FROM saved_searches",
+            [],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO saved_searches (name, query, sort_pos) VALUES (?1, ?2, ?3)",
+            params![name_trimmed, query_trimmed, next_pos],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(SavedSearch {
+            id,
+            name: name_trimmed,
+            query: query_trimmed,
+        })
+    }
+
+    /// Delete a saved search by id. Returns `false` when no such id exists.
+    ///
+    /// # Errors
+    /// Returns an error if a statement fails.
+    pub fn delete_saved_search(&self, id: i64) -> Result<bool> {
+        let n = self
+            .conn
+            .execute("DELETE FROM saved_searches WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    /// Reorder saved searches. `ids` must contain exactly the current set of ids
+    /// (no unknowns, no duplicates). Each id is assigned `sort_pos = index`.
+    /// Ids present in the table but absent from `ids` are appended after the listed
+    /// ones in their existing relative order.
+    ///
+    /// Returns [`Error::Invalid`] if any id in `ids` is unknown or duplicated.
+    ///
+    /// # Errors
+    /// Returns an error if any statement or transaction fails.
+    pub fn reorder_saved_searches(&self, ids: &[i64]) -> Result<()> {
+        // Validate: no duplicates in the input.
+        let mut seen = std::collections::HashSet::new();
+        for &id in ids {
+            if !seen.insert(id) {
+                return Err(Error::Invalid(format!("duplicate id {id} in reorder list")));
+            }
+        }
+
+        // Fetch all current ids to detect unknowns and missing ids.
+        let current: Vec<i64> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM saved_searches ORDER BY sort_pos, id")?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let current_set: std::collections::HashSet<i64> = current.iter().copied().collect();
+
+        // Validate: no unknown ids.
+        for &id in ids {
+            if !current_set.contains(&id) {
+                return Err(Error::Invalid(format!("unknown id {id} in reorder list")));
+            }
+        }
+
+        // Build final ordering: listed ids first, then unlisted in existing order.
+        let mut final_order: Vec<i64> = ids.to_vec();
+        for &existing_id in &current {
+            if !seen.contains(&existing_id) {
+                final_order.push(existing_id);
+            }
+        }
+
+        // Apply in one transaction.
+        let tx = self.conn.unchecked_transaction()?;
+        for (pos, &id) in final_order.iter().enumerate() {
+            tx.execute(
+                "UPDATE saved_searches SET sort_pos = ?1 WHERE id = ?2",
+                params![pos as i64, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Add a block rule, validating and normalizing `target` by `kind`:
     /// a `Tag` is parsed and stored as `ns:subtag`; a `TagPattern` is validated
     /// and stored in canonical form (lowercased, whitespace-collapsed); an
@@ -3849,6 +4391,14 @@ impl Db {
         siblings: &[(Tag, Tag, String)],
         parents: &[(Tag, Tag, String)],
     ) -> Result<RelationMergeStats> {
+        let started = Instant::now();
+        tracing::debug!(
+            target: "db",
+            service_id,
+            siblings = siblings.len(),
+            parents = parents.len(),
+            "merging pulled relations"
+        );
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "DELETE FROM tag_siblings WHERE service_id = ?1",
@@ -3914,6 +4464,14 @@ impl Db {
             params![unix_now(), service_id],
         )?;
         tx.commit()?;
+        tracing::debug!(
+            target: "db",
+            service_id,
+            siblings = stats.siblings,
+            parents = stats.parents,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "merged pulled relations"
+        );
         Ok(stats)
     }
 
@@ -3941,6 +4499,15 @@ impl Db {
         cursor: u64,
         edges: &[DeltaEdgeInput],
     ) -> Result<RelationMergeStats> {
+        let started = Instant::now();
+        tracing::debug!(
+            target: "db",
+            service_id,
+            full_reset,
+            cursor,
+            edges = edges.len(),
+            "merging relation delta"
+        );
         let tx = self.conn.unchecked_transaction()?;
         if full_reset {
             tx.execute(
@@ -4091,7 +4658,7 @@ impl Db {
             )? as u64,
         };
         tx.commit()?;
-        tracing::debug!(target: "db", service_id, full_reset, cursor, siblings = stats.siblings, parents = stats.parents, "merged relation delta");
+        tracing::debug!(target: "db", service_id, full_reset, cursor, siblings = stats.siblings, parents = stats.parents, elapsed_ms = started.elapsed().as_millis() as u64, "merged relation delta");
         Ok(stats)
     }
 
@@ -4473,6 +5040,7 @@ impl Db {
         // misses on every subsequent request until the next write.
         let mut guard = self
             .relation_cache
+            .store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let relation_version = self.relation_graph_version()?;
@@ -4499,11 +5067,34 @@ impl Db {
             // growing the store past its intended contents.
             guard.entries.remove(idx);
         }
+        // Publish the rebuild so `/api/health` can surface it: a stale graph is
+        // rebuilt inline by whichever search found it stale, and cold that is
+        // tens of seconds the UI would otherwise show as a hung search. The
+        // status clock starts here, after the store lock; the done line's
+        // `elapsed_ms` (from `started`) also includes any wait for that lock.
+        let rebuild = RelationRebuildGuard::begin(&self.relation_cache);
+        tracing::info!(
+            target: "db",
+            services = services.len(),
+            relation_version,
+            "relation graph rebuild started",
+        );
         let graph = Arc::new(RelationGraph::new(
             self.merged_sibling_edges(services)?,
             self.merged_parent_edges(services)?,
         ));
+        rebuild.completion();
+        // Progress line between start and done: a cold rebuild runs for
+        // minutes, and the log must show it is alive and where it is.
+        tracing::info!(
+            target: "db",
+            services = services.len(),
+            relation_version,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "relation graph merged; building completion overlay",
+        );
         let completion = Arc::new(self.build_relation_completion(&graph)?);
+        drop(rebuild);
         if guard.entries.len() >= RELATION_CACHE_CAP {
             tracing::debug!(target: "db", cap = RELATION_CACHE_CAP, "relation cache full; evicting oldest entry");
             guard.entries.remove(0);
@@ -4855,6 +5446,13 @@ impl Db {
                 origin_by_raw.entry(*tag_id).or_insert_with(|| name.clone());
             }
         }
+
+        // #292: which repos already carry each RAW tag of this file. One extra
+        // query, served by idx_pushed_mappings_file. Folded raw→canon below,
+        // beside origin — the ledger keys on raw interned ids just as
+        // `mappings` does.
+        let pushed_by_raw = self.pushed_repos_for_file(file_id)?;
+
         let raw: Vec<i64> = raw_presence.keys().copied().collect();
 
         let graph = self.relation_graph(&services)?;
@@ -4866,6 +5464,9 @@ impl Db {
         // canonical effective tag_id -> first non-None origin (raw→canon fold;
         // first raw spelling wins, mirroring services' union-over-siblings logic)
         let mut origin_by_canon: HashMap<i64, String> = HashMap::new();
+        // canonical effective tag_id -> union of pushed repo names (sorted,
+        // deduplicated), mirroring the services union-over-siblings logic.
+        let mut pushed_by_canon: HashMap<i64, BTreeSet<String>> = HashMap::new();
         for (&tag_id, &(l, p)) in &raw_presence {
             let canon = canonicalize(tag_id, graph.siblings());
             let e = eff_presence.entry(canon).or_insert((false, false));
@@ -4873,6 +5474,12 @@ impl Db {
             e.1 |= p;
             if let Some(name) = origin_by_raw.get(&tag_id) {
                 origin_by_canon.entry(canon).or_insert_with(|| name.clone());
+            }
+            if let Some(names) = pushed_by_raw.get(&tag_id) {
+                pushed_by_canon
+                    .entry(canon)
+                    .or_default()
+                    .extend(names.iter().cloned());
             }
         }
         for (tag_id, svc_ids) in &pull_svc_by_tag {
@@ -4920,6 +5527,10 @@ impl Db {
                 services,
                 relations: graph.has_relations(id),
                 origin,
+                pushed: pushed_by_canon
+                    .get(&id)
+                    .map(|s| s.iter().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default(),
             });
         }
         out.sort_unstable_by(|a, b| {
@@ -5159,7 +5770,101 @@ impl Db {
         scope: ReadScope,
         expansion: Expansion,
     ) -> Result<Vec<FileListing>> {
+        self.search_at(query, scope, expansion, unix_now())
+    }
+
+    /// Count-only variant of [`Self::search`] that always equals `search(…).len()`.
+    ///
+    /// For queries without `system:name=` / `name:` predicates this is faster
+    /// than `search()` because it skips path decoding. Queries that contain
+    /// name-glob predicates fall back to `search_at(…).len()` automatically so
+    /// the contract holds unconditionally.
+    ///
+    /// # Errors
+    /// Returns an error if any query fails.
+    pub fn search_count(
+        &self,
+        query: &Query,
+        scope: ReadScope,
+        expansion: Expansion,
+    ) -> Result<u64> {
+        self.search_count_at(query, scope, expansion, unix_now())
+    }
+
+    /// [`Self::search`], with "now" supplied explicitly rather than read from
+    /// the wall clock (#283 decision 9). The parser stays pure — it only ever
+    /// produces a duration — so relative-date predicates are resolved
+    /// against `now` here, at the one place that knows it. Tests call this
+    /// directly to pin `now` for deterministic assertions.
+    ///
+    /// `name:`/`system:name=` predicates (#283 slice 4, decision 15) are never
+    /// evaluated in SQL — `file_locations.path` is a raw-bytes BLOB (ADR 0003)
+    /// — so they are excluded from the id-set intersection/subtraction below
+    /// and instead applied as a Rust-side post-filter over the representative
+    /// location of each already-resolved [`FileListing`] (decision 14).
+    fn search_at(
+        &self,
+        query: &Query,
+        scope: ReadScope,
+        expansion: Expansion,
+        now: i64,
+    ) -> Result<Vec<FileListing>> {
         let started = Instant::now();
+
+        // Name globs are collected up front and applied in Rust after
+        // `listings_for` (decisions 14/15) — they never contribute to the
+        // id-set intersection/subtraction below.
+        let name_globs: Vec<(&str, bool)> = query
+            .predicates
+            .iter()
+            .filter_map(|p| match p {
+                Predicate::System(SystemPredicate::Name { glob }) => Some((glob.as_str(), false)),
+                Predicate::NotSystem(SystemPredicate::Name { glob }) => Some((glob.as_str(), true)),
+                _ => None,
+            })
+            .collect();
+
+        let result = self.build_id_set_at(query, scope, expansion, now)?;
+        let mut results = self.listings_for(&result)?;
+        if !name_globs.is_empty() {
+            // No SQL: file_locations.path is a raw-bytes BLOB (ADR 0003). Match the
+            // same lossy basename the DTO layer shows (server.rs::to_dto), on the
+            // representative location only (decision 14) — dates use any present
+            // location, name does not.
+            results.retain(|f| {
+                let base = f
+                    .path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_lowercase());
+                name_globs.iter().all(|(glob, negated)| {
+                    let matches = base
+                        .as_deref()
+                        .is_some_and(|b| naiad_core::glob_matches(glob, b));
+                    matches != *negated
+                })
+            });
+        }
+        tracing::debug!(
+            target: "search",
+            matched = results.len() as u64,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "search executed",
+        );
+        Ok(results)
+    }
+
+    /// Shared id-set builder used by both [`Self::search_at`] and
+    /// [`Self::search_count_at`]. Produces the raw `HashSet<i64>` before
+    /// path-decoding and name-glob post-filtering. Name-glob predicates are
+    /// silently skipped (they match no id on their own; the caller applies them
+    /// as a post-filter over decoded paths).
+    fn build_id_set_at(
+        &self,
+        query: &Query,
+        scope: ReadScope,
+        expansion: Expansion,
+        now: i64,
+    ) -> Result<HashSet<i64>> {
         let services = self.included_services(scope)?;
         // Raw mode evaluates with empty edges: `match_set` then degenerates to the
         // singleton {id} and wildcard matching keeps non-canonical tags — i.e. a
@@ -5202,11 +5907,18 @@ impl Db {
                     let g = pick(*m, &graph, &empty);
                     self.wild_files_matching(p, &services, g, &blocks, reject_ref)?
                 }
+                // Name globs are applied as a post-filter in the caller, not as an
+                // id-set — skip rather than intersect with the defensive
+                // empty set `system_files_matching` would otherwise return.
+                Predicate::System(SystemPredicate::Name { .. }) => continue,
                 Predicate::System(p) => match p {
                     SystemPredicate::Origin { name } => {
                         self.origin_files_matching(name.as_deref(), &services, &blocks, reject_ref)?
                     }
-                    _ => self.system_files_matching(p)?,
+                    SystemPredicate::Untagged => {
+                        self.untagged_file_ids(&services, &blocks, reject_ref)?
+                    }
+                    _ => self.system_files_matching(p, now)?,
                 },
                 Predicate::Text(q) => self.search_notes(q)?,
                 Predicate::Not(..)
@@ -5241,6 +5953,8 @@ impl Db {
                         result.remove(&id);
                     }
                 }
+                // Handled by the post-filter in the caller, not by removal here.
+                Predicate::NotSystem(SystemPredicate::Name { .. }) => {}
                 Predicate::NotSystem(p) => {
                     let ids = match p {
                         SystemPredicate::Origin { name } => self.origin_files_matching(
@@ -5249,7 +5963,10 @@ impl Db {
                             &blocks,
                             reject_ref,
                         )?,
-                        _ => self.system_files_matching(p)?,
+                        SystemPredicate::Untagged => {
+                            self.untagged_file_ids(&services, &blocks, reject_ref)?
+                        }
+                        _ => self.system_files_matching(p, now)?,
                     };
                     for id in ids {
                         result.remove(&id);
@@ -5264,14 +5981,31 @@ impl Db {
             }
         }
 
-        let results = self.listings_for(&result)?;
-        tracing::debug!(
-            target: "search",
-            matched = results.len() as u64,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "search executed",
-        );
-        Ok(results)
+        Ok(result)
+    }
+
+    /// Count-only companion to [`Self::search_at`]. Builds the same id set via
+    /// [`Self::build_id_set_at`] but skips path decoding, returning only the
+    /// cardinality.  Falls back to `search_at(…).len()` when the query
+    /// contains name-glob predicates so the result always equals `search().len()`.
+    fn search_count_at(
+        &self,
+        query: &Query,
+        scope: ReadScope,
+        expansion: Expansion,
+        now: i64,
+    ) -> Result<u64> {
+        let has_name_glob = query.predicates.iter().any(|p| {
+            matches!(
+                p,
+                Predicate::System(SystemPredicate::Name { .. })
+                    | Predicate::NotSystem(SystemPredicate::Name { .. })
+            )
+        });
+        if has_name_glob {
+            return Ok(self.search_at(query, scope, expansion, now)?.len() as u64);
+        }
+        Ok(self.build_id_set_at(query, scope, expansion, now)?.len() as u64)
     }
 
     /// File ids whose current mappings on any of `services` include any tag in
@@ -5402,6 +6136,45 @@ impl Db {
             }
         }
         Ok(out)
+    }
+
+    /// File ids with no visible `current` tag mapping on `services` (#283 slice
+    /// 1, `system:untagged`). Modelled on [`Self::origin_files_matching`]: one
+    /// linear scan of `mappings` filtered by [`tag_visible`] gives the *tagged*
+    /// set; untagged is everything else. Relation expansion is deliberately
+    /// ignored — an implied parent is not a stored tag (see decision 3 of the
+    /// #283 plan).
+    fn untagged_file_ids(
+        &self,
+        services: &[i64],
+        blocks: &BlockMatcher,
+        reject: Option<&RejectMatcher>,
+    ) -> Result<HashSet<i64>> {
+        // Empty scope: avoid `service_id IN ()` (a syntax error), and with no
+        // services in scope every file is untagged.
+        if services.is_empty() {
+            return self.all_file_ids();
+        }
+        let svc_in = int_list(services.iter().copied());
+        let sql = format!(
+            "SELECT m.file_id, m.tag_id, m.service_id
+               FROM mappings m
+              WHERE m.service_id IN ({svc_in}) AND m.status = 'current'"
+        );
+        let mut tagged = HashSet::new();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let file_id: i64 = r.get(0)?;
+            let tag_id: i64 = r.get(1)?;
+            let service_id: i64 = r.get(2)?;
+            if tag_visible(blocks, reject, service_id, file_id, tag_id) {
+                tagged.insert(file_id);
+            }
+        }
+        let mut untagged = self.all_file_ids()?;
+        untagged.retain(|id| !tagged.contains(id));
+        Ok(untagged)
     }
 
     /// Build a [`BlockMatcher`] from the current block rules. Exact-tag and
@@ -5542,12 +6315,14 @@ impl Db {
         self.file_ids_with_any_tag(&tag_ids, services, blocks, reject)
     }
 
-    /// File ids matching a single system (metadata) predicate, read straight from
-    /// the `files` table. Independent of `service_id` — `files` is the content
-    /// catalogue and does not vary by tag service. NULL columns never satisfy a
-    /// comparison (so a dimensionless file is excluded by `width>0`); negation in
-    /// `search` re-includes them by subtraction.
-    fn system_files_matching(&self, pred: &SystemPredicate) -> Result<HashSet<i64>> {
+    /// File ids matching a single system (metadata) predicate, read from the
+    /// `files` table, or from `file_locations` for the location-backed date
+    /// fields (`created_at`/`modified_at`). Independent of `service_id` —
+    /// neither table varies by tag service. NULL columns never satisfy a
+    /// comparison (so a dimensionless file is excluded by `width>0`); negation
+    /// in `search` re-includes them by subtraction. `now` is consulted only by
+    /// a relative-date value (decision 9).
+    fn system_files_matching(&self, pred: &SystemPredicate, now: i64) -> Result<HashSet<i64>> {
         let rows = match pred {
             SystemPredicate::Compare { field, op, value } => {
                 // `column` and `sql_op` come from enums — fixed string literals,
@@ -5576,9 +6351,85 @@ impl Db {
                 stmt.query_map(params![mime], |r| r.get::<_, i64>(0))?
                     .collect::<rusqlite::Result<HashSet<i64>>>()?
             }
-            // `Origin` is dispatched in `search` before reaching this method;
-            // it should never arrive here. Return an empty set defensively.
+            SystemPredicate::FileTypeCategory { category } => {
+                // Category → SQL mapping (#288).
+                // Scanner ingests only bmp/gif/jpeg/png/tiff/webp; `video/*`
+                // matches nothing until video metadata is supported.
+                // Animated WebP / APNG are not distinguished from their static
+                // counterparts by the scanner, so Animation proxy is gif-only.
+                let ids: HashSet<i64> = match category {
+                    FileCategory::Image => {
+                        // All image/* except image/gif (gif is the Animation proxy).
+                        let mut stmt = self.conn.prepare(
+                            "SELECT id FROM files \
+                             WHERE mime LIKE 'image/%' AND mime <> 'image/gif'",
+                        )?;
+                        stmt.query_map([], |r| r.get::<_, i64>(0))?
+                            .collect::<rusqlite::Result<HashSet<i64>>>()?
+                    }
+                    FileCategory::Animation => {
+                        // Proxy: image/gif only. Animated WebP/APNG not captured.
+                        let mut stmt = self
+                            .conn
+                            .prepare("SELECT id FROM files WHERE mime = 'image/gif'")?;
+                        stmt.query_map([], |r| r.get::<_, i64>(0))?
+                            .collect::<rusqlite::Result<HashSet<i64>>>()?
+                    }
+                    FileCategory::Video => {
+                        // All video/* MIME types. Matches nothing until the scanner
+                        // ingests video files and populates duration_ms.
+                        let mut stmt = self
+                            .conn
+                            .prepare("SELECT id FROM files WHERE mime LIKE 'video/%'")?;
+                        stmt.query_map([], |r| r.get::<_, i64>(0))?
+                            .collect::<rusqlite::Result<HashSet<i64>>>()?
+                    }
+                };
+                ids
+            }
+            SystemPredicate::Date { field, op, value } => {
+                let (lo, hi) = date_window(*op, *value, now);
+                // `col`/the table come from the enum — a fixed string literal,
+                // never user text — so there is no injection surface; only
+                // `lo`/`hi` are bound. Each arm binds its own column, so there
+                // is no fallthrough case to guard defensively.
+                match field {
+                    DateField::ImportedAt => {
+                        let mut stmt = self.conn.prepare(
+                            "SELECT id FROM files WHERE imported_at >= ?1 AND imported_at < ?2",
+                        )?;
+                        stmt.query_map(params![lo, hi], |r| r.get::<_, i64>(0))?
+                            .collect::<rusqlite::Result<HashSet<i64>>>()?
+                    }
+                    DateField::CreatedAt => {
+                        let mut stmt = self.conn.prepare(
+                            "SELECT DISTINCT l.file_id FROM file_locations l
+                              WHERE l.present = 1 AND l.created_at >= ?1 AND l.created_at < ?2",
+                        )?;
+                        stmt.query_map(params![lo, hi], |r| r.get::<_, i64>(0))?
+                            .collect::<rusqlite::Result<HashSet<i64>>>()?
+                    }
+                    DateField::ModifiedAt => {
+                        let mut stmt = self.conn.prepare(
+                            "SELECT DISTINCT l.file_id FROM file_locations l
+                              WHERE l.present = 1 AND l.mtime >= ?1 AND l.mtime < ?2",
+                        )?;
+                        stmt.query_map(params![lo, hi], |r| r.get::<_, i64>(0))?
+                            .collect::<rusqlite::Result<HashSet<i64>>>()?
+                    }
+                }
+            }
+            // `Origin` and `Untagged` are dispatched in `search` before reaching
+            // this method; they should never arrive here. Return an empty set
+            // defensively.
             SystemPredicate::Origin { .. } => HashSet::new(),
+            SystemPredicate::Untagged => HashSet::new(),
+            // `Name` is never resolved via an id-set: it is filtered in Rust,
+            // after `listings_for`, over the representative location (#283
+            // slice 4, decisions 14/15). Skipped in `search_at`'s two id-set
+            // loops, so this arm should never arrive here either; empty set
+            // defensively.
+            SystemPredicate::Name { .. } => HashSet::new(),
         };
         Ok(rows)
     }
@@ -7282,11 +8133,19 @@ impl Db {
     /// # Errors
     /// Returns an error if the delete fails.
     pub fn gc_stale_sessions(&self, older_than_secs: i64) -> Result<u64> {
+        let started = Instant::now();
+        tracing::debug!(target: "db", older_than_secs, "gc stale sessions started");
         let n = self.conn.execute(
             "DELETE FROM tag_sessions
              WHERE status IN ('active', 'stalled') AND updated_at < ?1",
             rusqlite::params![older_than_secs],
         )?;
+        tracing::debug!(
+            target: "db",
+            reaped = n,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "gc stale sessions finished"
+        );
         Ok(n as u64)
     }
 
@@ -7735,6 +8594,36 @@ fn sanitize_fts_query(user_query: &str) -> String {
     parts.join(" ")
 }
 
+/// Convert a date comparison into a half-open `[lo, hi)` window of Unix
+/// seconds, per #283 plan decision 5 (absolute, day granularity) and
+/// decision 6 (relative, age-based, `now`-relative). `i64::MIN`/`i64::MAX`
+/// stand in for an open end.
+fn date_window(op: CmpOp, value: DateValue, now: i64) -> (i64, i64) {
+    match value {
+        DateValue::Absolute(s) => {
+            let e = s + 86_400;
+            match op {
+                CmpOp::Ge => (s, i64::MAX),
+                CmpOp::Lt => (i64::MIN, s),
+                CmpOp::Gt => (e, i64::MAX),
+                CmpOp::Le => (i64::MIN, e),
+                CmpOp::Eq => (s, e),
+            }
+        }
+        DateValue::Relative(delta) => match op {
+            CmpOp::Lt => (now - delta + 1, i64::MAX),
+            CmpOp::Le => (now - delta, i64::MAX),
+            CmpOp::Gt => (i64::MIN, now - delta),
+            CmpOp::Ge => (i64::MIN, now - delta + 1),
+            // `=Δ` is rejected at parse time (decision 6), so this arm is
+            // unreachable through `SystemPredicate::parse`. A direct
+            // constructor (e.g. a future non-parser caller) still needs a
+            // well-defined answer; an empty window is the harmless fallback.
+            CmpOp::Eq => (0, 0),
+        },
+    }
+}
+
 /// Current time as Unix seconds.
 fn unix_now() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -7749,6 +8638,39 @@ mod tests {
     use super::*;
     use naiad_core::{bucket_upper, hash_bytes};
     use std::path::PathBuf;
+
+    // ── recanonicalize_tags progress-tick cadence ──────────────────────────
+
+    #[test]
+    fn recanonicalize_progress_tick_fires_on_every_batch_boundary() {
+        assert!(is_migration_progress_tick(50_000, 50_000));
+        assert!(is_migration_progress_tick(100_000, 50_000));
+        assert!(is_migration_progress_tick(
+            RECANONICALIZE_PROGRESS_EVERY,
+            RECANONICALIZE_PROGRESS_EVERY
+        ));
+    }
+
+    #[test]
+    fn recanonicalize_progress_tick_silent_between_boundaries() {
+        for done in [1, 2, 100, 49_999, 50_001, 99_999] {
+            assert!(
+                !is_migration_progress_tick(done, 50_000),
+                "done={done} should not tick"
+            );
+        }
+    }
+
+    #[test]
+    fn recanonicalize_progress_tick_silent_at_zero_done() {
+        assert!(!is_migration_progress_tick(0, 50_000));
+    }
+
+    #[test]
+    fn recanonicalize_progress_tick_disabled_when_batch_is_zero() {
+        assert!(!is_migration_progress_tick(50_000, 0));
+        assert!(!is_migration_progress_tick(0, 0));
+    }
 
     fn rec(content: &[u8], path: &str) -> FileRecord {
         FileRecord::new(
@@ -7859,6 +8781,233 @@ mod tests {
         assert!(db.remove_root(Path::new("/lib/a")).unwrap());
         assert!(!db.remove_root(Path::new("/lib/a")).unwrap());
         assert_eq!(db.list_roots().unwrap(), vec![PathBuf::from("/lib/b")]);
+    }
+
+    // ── #301: one path may have only one present content ──
+
+    /// Every (hash, present) pair recorded at `path`.
+    fn rows_at(db: &Db, path: &Path) -> Vec<(String, bool)> {
+        let mut stmt = db
+            .conn
+            .prepare(
+                "SELECT f.blake3, l.present FROM file_locations l
+                 JOIN files f ON f.id = l.file_id
+                 WHERE l.path = ?1 ORDER BY l.id",
+            )
+            .unwrap();
+        stmt.query_map(params![path_to_bytes(path)], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    }
+
+    /// The hashes currently *present* at `path`.
+    fn present_hashes_at(db: &Db, path: &Path) -> Vec<String> {
+        rows_at(db, path)
+            .into_iter()
+            .filter(|(_, present)| *present)
+            .map(|(h, _)| h)
+            .collect()
+    }
+
+    /// Overwriting an indexed file retires the old content at that path, so a
+    /// request for the old hash can never resolve to the replacement's bytes.
+    #[test]
+    fn replacing_content_retires_the_previous_hash_at_that_path() {
+        let db = Db::open_in_memory().unwrap();
+        const P: &str = "/lib/a.png";
+        let path = Path::new(P);
+        let old = rec(b"old bytes", P);
+        let new = rec(b"new bytes", P);
+
+        db.insert_file(&old, 10).unwrap();
+        assert_eq!(present_hashes_at(&db, path), vec![old.hash.to_hex()]);
+
+        db.insert_file(&new, 11).unwrap();
+        assert_eq!(
+            present_hashes_at(&db, path),
+            vec![new.hash.to_hex()],
+            "only the replacement may be present at the path"
+        );
+
+        // The old content is preserved, just not present — its tags survive.
+        let all = rows_at(&db, path);
+        assert_eq!(all.len(), 2, "the historical row is kept, not deleted");
+        assert!(
+            all.iter().any(|(h, p)| *h == old.hash.to_hex() && !*p),
+            "the old hash is retired, not removed: {all:?}"
+        );
+    }
+
+    /// The replaced content keeps its tags — the row is retired, so nothing the
+    /// user recorded is destroyed (maxim #7).
+    #[test]
+    fn retiring_a_location_keeps_the_old_content_and_its_tags() {
+        let db = Db::open_in_memory().unwrap();
+        const P: &str = "/lib/a.png";
+        let path = Path::new(P);
+        let old = rec(b"old bytes", P);
+        db.insert_file(&old, 10).unwrap();
+
+        let file_id: i64 = db
+            .conn
+            .query_row(
+                "SELECT id FROM files WHERE blake3 = ?1",
+                params![old.hash.to_hex()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let tag_id = db
+            .intern_tag(&Tag::parse("character:ada").unwrap())
+            .unwrap();
+        db.add_mapping(file_id, tag_id, 1).unwrap();
+
+        db.insert_file(&rec(b"new bytes", P), 11).unwrap();
+
+        assert_eq!(
+            present_hashes_at(&db, path),
+            vec![rec(b"new bytes", P).hash.to_hex()],
+            "only the replacement is present"
+        );
+        let tags = db.tags_of(file_id).unwrap();
+        assert!(
+            tags.iter().any(|t| t.to_string() == "character:ada"),
+            "the replaced content keeps its tags: {tags:?}"
+        );
+    }
+
+    /// An unchanged rescan re-stamps only the current content; it cannot flip a
+    /// retired historical row back to present.
+    #[test]
+    fn unchanged_rescan_does_not_resurrect_a_retired_location() {
+        let db = Db::open_in_memory().unwrap();
+        const P: &str = "/lib/a.png";
+        let path = Path::new(P);
+        let old = rec(b"old bytes", P);
+        let new = rec(b"new bytes", P);
+        db.insert_file(&old, 10).unwrap();
+        db.insert_file(&new, 11).unwrap();
+
+        // The next scan finds (size, mtime) unchanged and only touches.
+        assert!(db.touch_location(path, 12, Some(1)).unwrap());
+
+        assert_eq!(
+            present_hashes_at(&db, path),
+            vec![new.hash.to_hex()],
+            "touch must not resurrect the retired hash"
+        );
+    }
+
+    /// A location that a reconcile marked missing stays missing across an
+    /// unchanged touch — the same resurrection, reached the other way.
+    #[test]
+    fn touch_cannot_unhide_a_location_marked_missing() {
+        let db = Db::open_in_memory().unwrap();
+        const P: &str = "/lib/a.png";
+        let path = Path::new(P);
+        let record = rec(b"bytes", P);
+        db.insert_file(&record, 10).unwrap();
+        db.mark_missing_path(path).unwrap();
+        assert!(present_hashes_at(&db, path).is_empty());
+
+        db.touch_location(path, 11, Some(1)).unwrap();
+        assert!(
+            present_hashes_at(&db, path).is_empty(),
+            "a missing location is restored by a real re-index, never by a touch"
+        );
+    }
+
+    /// Repeated replacements leave exactly one present row each time, and every
+    /// generation is preserved.
+    #[test]
+    fn repeated_replacements_keep_one_present_content() {
+        let db = Db::open_in_memory().unwrap();
+        const P: &str = "/lib/a.png";
+        let path = Path::new(P);
+        for (marker, round) in (10..).zip(0..4) {
+            let rec = rec(format!("generation {round}").as_bytes(), P);
+            db.insert_file(&rec, marker).unwrap();
+            assert_eq!(
+                present_hashes_at(&db, path),
+                vec![rec.hash.to_hex()],
+                "generation {round} must be the only present content"
+            );
+        }
+        assert_eq!(rows_at(&db, path).len(), 4, "every generation is preserved");
+    }
+
+    /// One content item may still live at several paths — the invariant is per
+    /// path, not per file.
+    #[test]
+    fn one_content_may_be_present_at_several_paths() {
+        let db = Db::open_in_memory().unwrap();
+        const A: &str = "/lib/a.png";
+        const B: &str = "/lib/copy/a.png";
+        let (a, b) = (Path::new(A), Path::new(B));
+        db.insert_file(&rec(b"same bytes", A), 10).unwrap();
+        db.insert_file(&rec(b"same bytes", B), 10).unwrap();
+
+        assert_eq!(present_hashes_at(&db, a).len(), 1);
+        assert_eq!(present_hashes_at(&db, b).len(), 1);
+        assert_eq!(
+            present_hashes_at(&db, a),
+            present_hashes_at(&db, b),
+            "the same content is present at both paths"
+        );
+    }
+
+    /// Retiring is scoped to the path being written: an unrelated path keeps
+    /// its present row.
+    #[test]
+    fn retiring_does_not_touch_other_paths() {
+        let db = Db::open_in_memory().unwrap();
+        const A: &str = "/lib/a.png";
+        const B: &str = "/lib/b.png";
+        let b = Path::new(B);
+        db.insert_file(&rec(b"a bytes", A), 10).unwrap();
+        db.insert_file(&rec(b"b bytes", B), 10).unwrap();
+
+        db.insert_file(&rec(b"a replaced", A), 11).unwrap();
+
+        assert_eq!(present_hashes_at(&db, b).len(), 1, "b is unaffected");
+    }
+
+    /// The 0044 migration repairs libraries written before the fix: it keeps
+    /// the most recently seen content at each path present and retires the
+    /// rest, without deleting a single row.
+    #[test]
+    fn migration_retires_pre_existing_duplicate_present_locations() {
+        let db = Db::open_in_memory().unwrap();
+        const P: &str = "/lib/a.png";
+        let path = Path::new(P);
+        let old = rec(b"old bytes", P);
+        let new = rec(b"new bytes", P);
+        db.insert_file(&old, 10).unwrap();
+        db.insert_file(&new, 11).unwrap();
+
+        // Recreate the pre-fix state the migration exists to repair.
+        db.conn
+            .execute(
+                "UPDATE file_locations SET present = 1 WHERE path = ?1",
+                params![path_to_bytes(path)],
+            )
+            .unwrap();
+        assert_eq!(present_hashes_at(&db, path).len(), 2, "pre-fix state");
+
+        db.conn
+            .execute_batch(include_str!(
+                "../migrations/0044_one_present_content_per_path.sql"
+            ))
+            .unwrap();
+
+        assert_eq!(
+            present_hashes_at(&db, path),
+            vec![new.hash.to_hex()],
+            "the most recently seen content stays present"
+        );
+        assert_eq!(rows_at(&db, path).len(), 2, "no row was deleted");
     }
 
     #[test]
@@ -8654,13 +9803,23 @@ mod tests {
                 .unwrap()
         );
 
-        // A previously-missing location comes back present on touch.
+        // A previously-missing location is NOT resurrected by a touch (#301).
+        // Touch is only reached for paths whose fingerprint came from
+        // `present_fingerprints`, which lists present rows only; a missing file
+        // that reappears is re-hashed and restored by `insert_file` instead.
+        // Restoring it here is what let a rescan flip retired content — and
+        // content replaced at that path — back to present.
         db.mark_missing_path(Path::new("/lib/x.png")).unwrap();
         let m3 = db.next_scan_marker().unwrap();
         assert!(
-            db.touch_location(Path::new("/lib/x.png"), m3, Some(41))
-                .unwrap()
+            !db.touch_location(Path::new("/lib/x.png"), m3, Some(41))
+                .unwrap(),
+            "touch must not restore a missing location"
         );
+        assert!(!db.locations_of(&hash_bytes(b"x")).unwrap()[0].present);
+
+        // A real re-index does restore it, which is the supported route back.
+        db.insert_file(&rec(b"x", "/lib/x.png"), m3).unwrap();
         assert!(db.locations_of(&hash_bytes(b"x")).unwrap()[0].present);
     }
 
@@ -9767,6 +10926,30 @@ mod tests {
             .unwrap();
     }
 
+    /// Set `files.imported_at` and the file's location `created_at`/`mtime`
+    /// columns directly (tests only, #283 slice 2). Assumes `file_id` has a
+    /// single location, as `insert_named` produces.
+    fn set_dates(
+        db: &Db,
+        file_id: i64,
+        imported_at: i64,
+        created_at: Option<i64>,
+        mtime: Option<i64>,
+    ) {
+        db.conn
+            .execute(
+                "UPDATE files SET imported_at = ?1 WHERE id = ?2",
+                params![imported_at, file_id],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE file_locations SET created_at = ?1, mtime = ?2 WHERE file_id = ?3",
+                params![created_at, mtime, file_id],
+            )
+            .unwrap();
+    }
+
     #[test]
     fn system_numeric_comparisons() {
         let db = Db::open_in_memory().unwrap();
@@ -9816,6 +10999,118 @@ mod tests {
             .unwrap();
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].path.file_name().unwrap().to_str().unwrap(), "a.png");
+    }
+
+    /// Helper: set of basenames from search results (order-independent).
+    fn basenames(results: &[FileListing]) -> std::collections::BTreeSet<String> {
+        results
+            .iter()
+            .map(|f| f.path.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect()
+    }
+
+    // --- category form of system:type= (#288) --------------------------------
+
+    #[test]
+    fn filetype_category_image_excludes_gif() {
+        let db = Db::open_in_memory().unwrap();
+        let png = insert_named(&db, b"png", "a.png");
+        let gif = insert_named(&db, b"gif", "b.gif");
+        let webp = insert_named(&db, b"webp", "c.webp");
+        let jpeg = insert_named(&db, b"jpeg", "d.jpg");
+        set_meta(&db, png, Some("image/png"), None, None, None);
+        set_meta(&db, gif, Some("image/gif"), None, None, None);
+        set_meta(&db, webp, Some("image/webp"), None, None, None);
+        set_meta(&db, jpeg, Some("image/jpeg"), None, None, None);
+
+        let q = Query {
+            predicates: vec![Predicate::System(
+                SystemPredicate::parse("type=image").unwrap(),
+            )],
+        };
+        let r = db
+            .search(&q, ReadScope::Merged, Expansion::Expanded)
+            .unwrap();
+        let names = basenames(&r);
+        assert!(names.contains("a.png"), "png must be in image");
+        assert!(names.contains("c.webp"), "webp must be in image");
+        assert!(names.contains("d.jpg"), "jpeg must be in image");
+        assert!(
+            !names.contains("b.gif"),
+            "gif must NOT be in image category"
+        );
+    }
+
+    #[test]
+    fn filetype_category_animation_is_gif_only() {
+        let db = Db::open_in_memory().unwrap();
+        let png = insert_named(&db, b"png", "a.png");
+        let gif = insert_named(&db, b"gif", "b.gif");
+        let webp = insert_named(&db, b"webp", "c.webp");
+        set_meta(&db, png, Some("image/png"), None, None, None);
+        set_meta(&db, gif, Some("image/gif"), None, None, None);
+        set_meta(&db, webp, Some("image/webp"), None, None, None);
+
+        let q = Query {
+            predicates: vec![Predicate::System(
+                SystemPredicate::parse("type=animation").unwrap(),
+            )],
+        };
+        let r = db
+            .search(&q, ReadScope::Merged, Expansion::Expanded)
+            .unwrap();
+        let names = basenames(&r);
+        assert_eq!(names.len(), 1, "animation should match only gif");
+        assert!(names.contains("b.gif"), "gif must be in animation");
+    }
+
+    #[test]
+    fn filetype_category_video_is_empty_without_video_files() {
+        let db = Db::open_in_memory().unwrap();
+        let png = insert_named(&db, b"png", "a.png");
+        let gif = insert_named(&db, b"gif", "b.gif");
+        set_meta(&db, png, Some("image/png"), None, None, None);
+        set_meta(&db, gif, Some("image/gif"), None, None, None);
+
+        let q = Query {
+            predicates: vec![Predicate::System(
+                SystemPredicate::parse("type=video").unwrap(),
+            )],
+        };
+        let r = db
+            .search(&q, ReadScope::Merged, Expansion::Expanded)
+            .unwrap();
+        assert!(
+            r.is_empty(),
+            "video category should be empty with no video files"
+        );
+    }
+
+    // --- search_count == search().len() contract (#288 fix 1) ----------------
+
+    /// `search_count` must equal `search().len()` even for `system:name=` glob
+    /// queries (which use a Rust post-filter not captured by build_id_set_at).
+    #[test]
+    fn search_count_equals_search_len_for_name_glob_query() {
+        let db = Db::open_in_memory().unwrap();
+        let png = insert_named(&db, b"a_content", "a.png");
+        let gif = insert_named(&db, b"b_content", "b.gif");
+        set_meta(&db, png, Some("image/png"), None, None, None);
+        set_meta(&db, gif, Some("image/gif"), None, None, None);
+
+        let q = naiad_core::parse_query(&naiad_core::tokenize("system:name=*.png")).unwrap();
+        let count = db
+            .search_count(&q, ReadScope::Merged, Expansion::Expanded)
+            .unwrap();
+        let len = db
+            .search(&q, ReadScope::Merged, Expansion::Expanded)
+            .unwrap()
+            .len() as u64;
+        assert_eq!(
+            count, len,
+            "search_count must equal search().len() for name-glob query"
+        );
+        assert_eq!(count, 1, "only a.png matches *.png");
     }
 
     #[test]
@@ -11477,6 +12772,47 @@ mod tests {
             Arc::ptr_eq(&m1, &m2),
             "merged graph survives a local-only build -> no cross-scope thrash"
         );
+    }
+
+    // ── relation rebuild status (mid-session rebuild visibility) ─────────────
+
+    #[test]
+    fn relation_rebuild_status_is_idle_before_and_after_a_build() {
+        let db = Db::open_in_memory().unwrap();
+        let services = db.included_services(ReadScope::Merged).unwrap();
+        let handle = db.relation_cache_handle();
+        let before = handle.rebuild_status();
+        assert_eq!(before.phase, RelationRebuildPhase::Idle);
+        assert!(before.elapsed.is_none());
+
+        let _g = db.relation_graph(&services).unwrap();
+        let after = handle.rebuild_status();
+        assert_eq!(after.phase, RelationRebuildPhase::Idle);
+        assert!(
+            after.elapsed.is_none(),
+            "a finished build leaves no elapsed"
+        );
+    }
+
+    #[test]
+    fn relation_rebuild_guard_reports_phases_and_resets_on_drop() {
+        let cache = Db::new_relation_cache();
+        assert_eq!(cache.rebuild_status().phase, RelationRebuildPhase::Idle);
+        {
+            let guard = RelationRebuildGuard::begin(&cache);
+            let s = cache.rebuild_status();
+            assert_eq!(s.phase, RelationRebuildPhase::Graph);
+            assert!(s.elapsed.is_some(), "an in-flight rebuild reports elapsed");
+            guard.completion();
+            assert_eq!(
+                cache.rebuild_status().phase,
+                RelationRebuildPhase::Completion
+            );
+            // Dropped mid-build — the error path — must still reset.
+        }
+        let s = cache.rebuild_status();
+        assert_eq!(s.phase, RelationRebuildPhase::Idle);
+        assert!(s.elapsed.is_none());
     }
 
     #[test]
@@ -15422,10 +16758,18 @@ mod tests {
 
     // ── File-notes store tests (#267, M4) ────────────────────────────────────
 
+    /// One note-test file per seed. The path is derived from the seed because a
+    /// path may hold only one *present* content (#301): sharing one hardcoded
+    /// path here used to leave each new file silently retiring the last, which
+    /// is not a state a real filesystem can produce.
     fn note_test_file(db: &Db, seed: &[u8]) -> i64 {
         let (blake, _) = naiad_core::hash_reader_dual(seed).unwrap();
-        let rec =
-            naiad_core::FileRecord::new(blake, std::path::PathBuf::from("note_test.jpg"), 1, None);
+        let rec = naiad_core::FileRecord::new(
+            blake,
+            std::path::PathBuf::from(format!("note_test_{}.jpg", blake.to_hex())),
+            1,
+            None,
+        );
         db.insert_file(&rec, 1).unwrap();
         db.file_id_by_hash(&blake).unwrap().unwrap()
     }
@@ -15917,6 +17261,301 @@ mod tests {
             Some("hydrus".to_string()),
             "hydrus (priority 2000) must win after the flip"
         );
+    }
+
+    // ── #292 push ledger ──────────────────────────────────────────────────
+
+    #[test]
+    fn push_ledger_migration_applies() {
+        let db = Db::open_in_memory().unwrap();
+        let table: i64 = db
+            .raw_conn_for_test()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='pushed_mappings'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(table, 1, "pushed_mappings must exist after migration 0043");
+        let index: i64 = db
+            .raw_conn_for_test()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                  WHERE type='index' AND name='idx_pushed_mappings_file'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1, "the file index must exist");
+    }
+
+    #[test]
+    fn record_push_is_idempotent() {
+        let db = Db::open_in_memory().unwrap();
+        let repo = db
+            .add_shared_service("ptr", "http://127.0.0.1:1", None)
+            .unwrap();
+        let f = insert_named(&db, b"ledger-a", "ledger-a.png");
+        let tag_id = db
+            .intern_tag(&Tag::parse("character:samus").unwrap())
+            .unwrap();
+
+        db.record_push(repo, f, tag_id, "add", 100).unwrap();
+        db.record_push(repo, f, tag_id, "add", 200).unwrap();
+
+        let (n, at): (i64, i64) = db
+            .raw_conn_for_test()
+            .query_row(
+                "SELECT COUNT(*), MAX(pushed_at) FROM pushed_mappings",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "the composite PK collapses the re-record");
+        assert_eq!(at, 200, "pushed_at is refreshed on re-record");
+    }
+
+    #[test]
+    fn record_pushes_writes_a_batch() {
+        let db = Db::open_in_memory().unwrap();
+        let repo = db
+            .add_shared_service("ptr", "http://127.0.0.1:1", None)
+            .unwrap();
+        let f = insert_named(&db, b"ledger-b", "ledger-b.png");
+        let t1 = db
+            .intern_tag(&Tag::parse("character:samus").unwrap())
+            .unwrap();
+        let t2 = db
+            .intern_tag(&Tag::parse("series:metroid").unwrap())
+            .unwrap();
+
+        // A duplicate inside the batch collapses onto the same PK row.
+        let written = db
+            .record_pushes(repo, &[(f, t1), (f, t2), (f, t1)], "add", 42)
+            .unwrap();
+        assert_eq!(
+            written, 3,
+            "record_pushes reports entries submitted, not distinct rows stored"
+        );
+        let n: i64 = db
+            .raw_conn_for_test()
+            .query_row("SELECT COUNT(*) FROM pushed_mappings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2, "the duplicate collapses onto one row");
+    }
+
+    #[test]
+    fn push_rows_attributes_to_the_priority_winner() {
+        let db = Db::open_in_memory().unwrap();
+        let repo = db
+            .add_shared_service("ptr", "http://127.0.0.1:1", None)
+            .unwrap();
+        let my_tags = db.local_service_id().unwrap(); // priority 1000
+        let wd14 = db
+            .add_local_service("Plugin: wd14", Some("wd14-tagger"))
+            .unwrap();
+        db.raw_conn_for_test()
+            .execute("UPDATE services SET priority = 2000 WHERE id = ?1", [wd14])
+            .unwrap();
+
+        let f = insert_named(&db, b"ledger-c", "ledger-c.png");
+        tag_file(&db, f, my_tags, "character:samus");
+        tag_file(&db, f, wd14, "character:samus");
+
+        let rows = db.push_rows_for_files(repo, &[f]).unwrap();
+        assert_eq!(rows.len(), 1, "one pair yields exactly one row");
+        assert_eq!(
+            rows[0].service_id, wd14,
+            "the priority winner is attributed"
+        );
+        assert!(!rows[0].pushed);
+    }
+
+    #[test]
+    fn push_rows_ties_break_on_service_id() {
+        let db = Db::open_in_memory().unwrap();
+        let repo = db
+            .add_shared_service("ptr", "http://127.0.0.1:1", None)
+            .unwrap();
+        let a = db.add_local_service("svc a", Some("a")).unwrap();
+        let b = db.add_local_service("svc b", Some("b")).unwrap();
+        db.raw_conn_for_test()
+            .execute(
+                "UPDATE services SET priority = 5 WHERE id IN (?1, ?2)",
+                [a, b],
+            )
+            .unwrap();
+
+        let f = insert_named(&db, b"ledger-d", "ledger-d.png");
+        tag_file(&db, f, a, "character:samus");
+        tag_file(&db, f, b, "character:samus");
+
+        let rows = db.push_rows_for_files(repo, &[f]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].service_id,
+            a.min(b),
+            "equal priorities break on the lower service id, matching local_service_ids"
+        );
+    }
+
+    #[test]
+    fn push_rows_marks_ledger_rows_pushed() {
+        let db = Db::open_in_memory().unwrap();
+        let ptr = db
+            .add_shared_service("ptr", "http://127.0.0.1:1", None)
+            .unwrap();
+        let vps = db
+            .add_shared_service("vps", "http://127.0.0.1:2", None)
+            .unwrap();
+        let my_tags = db.local_service_id().unwrap();
+        let f = insert_named(&db, b"ledger-e", "ledger-e.png");
+        tag_file(&db, f, my_tags, "character:samus");
+        let tag_id = db
+            .intern_tag(&Tag::parse("character:samus").unwrap())
+            .unwrap();
+
+        db.record_push(ptr, f, tag_id, "add", 1).unwrap();
+
+        assert!(db.push_rows_for_files(ptr, &[f]).unwrap()[0].pushed);
+        assert!(!db.push_rows_for_files(vps, &[f]).unwrap()[0].pushed);
+    }
+
+    #[test]
+    fn push_rows_ignores_shared_services() {
+        let db = Db::open_in_memory().unwrap();
+        let repo = db
+            .add_shared_service("ptr", "http://127.0.0.1:1", None)
+            .unwrap();
+        let f = insert_named(&db, b"ledger-f", "ledger-f.png");
+        // A pulled mapping lives on the shared service row itself.
+        tag_file(&db, f, repo, "character:samus");
+
+        assert!(
+            db.push_rows_for_files(repo, &[f]).unwrap().is_empty(),
+            "a shared-service mapping is never pushable"
+        );
+    }
+
+    #[test]
+    fn push_rows_ignores_non_current_status() {
+        let db = Db::open_in_memory().unwrap();
+        let repo = db
+            .add_shared_service("ptr", "http://127.0.0.1:1", None)
+            .unwrap();
+        let my_tags = db.local_service_id().unwrap();
+        let f = insert_named(&db, b"ledger-g", "ledger-g.png");
+        tag_file(&db, f, my_tags, "character:samus");
+        db.raw_conn_for_test()
+            .execute("UPDATE mappings SET status = 'deleted'", [])
+            .unwrap();
+
+        assert!(
+            db.push_rows_for_files(repo, &[f]).unwrap().is_empty(),
+            "a deleted mapping is never pushable"
+        );
+    }
+
+    #[test]
+    fn pushed_repos_for_file_groups_by_tag() {
+        let db = Db::open_in_memory().unwrap();
+        let ptr = db
+            .add_shared_service("ptr", "http://127.0.0.1:1", None)
+            .unwrap();
+        let vps = db
+            .add_shared_service("aaa-vps", "http://127.0.0.1:2", None)
+            .unwrap();
+        let f = insert_named(&db, b"ledger-h", "ledger-h.png");
+        let tag_id = db
+            .intern_tag(&Tag::parse("character:samus").unwrap())
+            .unwrap();
+
+        db.record_push(ptr, f, tag_id, "add", 1).unwrap();
+        db.record_push(vps, f, tag_id, "add", 1).unwrap();
+        // A 'remove' row must never surface as "upstream".
+        let other = db
+            .intern_tag(&Tag::parse("series:metroid").unwrap())
+            .unwrap();
+        db.record_push(ptr, f, other, "remove", 1).unwrap();
+
+        let map = db.pushed_repos_for_file(f).unwrap();
+        assert_eq!(
+            map.get(&tag_id).cloned().unwrap_or_default(),
+            vec!["aaa-vps".to_string(), "ptr".to_string()],
+            "names come back sorted"
+        );
+        assert!(
+            !map.contains_key(&other),
+            "op='remove' rows are filtered out"
+        );
+    }
+
+    #[test]
+    fn unsubscribing_with_purge_cascades_the_ledger() {
+        let db = Db::open_in_memory().unwrap();
+        let repo = db
+            .add_shared_service("ptr", "http://127.0.0.1:1", None)
+            .unwrap();
+        let f = insert_named(&db, b"ledger-i", "ledger-i.png");
+        let tag_id = db
+            .intern_tag(&Tag::parse("character:samus").unwrap())
+            .unwrap();
+        db.record_push(repo, f, tag_id, "add", 1).unwrap();
+
+        db.raw_conn_for_test()
+            .execute("DELETE FROM services WHERE id = ?1", [repo])
+            .unwrap();
+
+        let n: i64 = db
+            .raw_conn_for_test()
+            .query_row("SELECT COUNT(*) FROM pushed_mappings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            n, 0,
+            "PRAGMA foreign_keys must cascade the ledger rows away"
+        );
+    }
+
+    #[test]
+    fn local_services_lists_name_and_origin_in_attribution_order() {
+        let db = Db::open_in_memory().unwrap();
+        let my_tags = db.local_service_id().unwrap(); // priority 1000, origin NULL
+        let wd14 = db
+            .add_local_service("Plugin: wd14", Some("wd14-tagger"))
+            .unwrap();
+        db.raw_conn_for_test()
+            .execute("UPDATE services SET priority = 2000 WHERE id = ?1", [wd14])
+            .unwrap();
+        db.add_shared_service("ptr", "http://127.0.0.1:1", None)
+            .unwrap();
+
+        let svcs = db.local_services().unwrap();
+        assert_eq!(
+            svcs.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![wd14, my_tags],
+            "priority DESC, id ASC — the same order push_rows_for_files attributes in"
+        );
+        assert_eq!(svcs[0].origin.as_deref(), Some("wd14-tagger"));
+        assert_eq!(svcs[1].origin, None, "my tags is manual");
+        assert!(
+            svcs.iter().all(|s| s.name != "ptr"),
+            "a shared service is never a local service"
+        );
+    }
+
+    #[test]
+    fn tags_by_ids_batches_the_dictionary_read() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db
+            .intern_tag(&Tag::parse("character:samus").unwrap())
+            .unwrap();
+        let b = db.intern_tag(&Tag::parse("metroid").unwrap()).unwrap();
+
+        assert!(db.tags_by_ids(&[]).unwrap().is_empty());
+        let map = db.tags_by_ids(&[a, b]).unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[&a].to_string(), "character:samus");
+        assert_eq!(map[&b].to_string(), "metroid");
     }
 
     // ── pulled-origin threading (#162, Task 14) ──────────────────────────────
@@ -16680,6 +18319,604 @@ mod tests {
             hashes.contains(&hash_bytes(b"scope-test-b")),
             "LocalOnly manual must return local file"
         );
+    }
+
+    // ── system:untagged (#283 slice 1) ───────────────────────────────────────
+
+    /// Build a Query with a single System(Untagged) predicate.
+    fn untagged_query() -> Query {
+        Query {
+            predicates: vec![Predicate::System(SystemPredicate::Untagged)],
+        }
+    }
+
+    /// Build a Query with a single NotSystem(Untagged) predicate.
+    fn not_untagged_query() -> Query {
+        Query {
+            predicates: vec![Predicate::NotSystem(SystemPredicate::Untagged)],
+        }
+    }
+
+    #[test]
+    fn system_untagged_matches_files_with_no_tags() {
+        let db = Db::open_in_memory().unwrap();
+        let local = db.local_service_id().unwrap();
+        let tagged = insert_named(&db, b"tagged-file", "tagged.png");
+        insert_named(&db, b"bare-file", "bare.png");
+        tag_file(&db, tagged, local, "x:tag");
+
+        let res = db
+            .search(&untagged_query(), ReadScope::Merged, Expansion::Expanded)
+            .unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].hash, hash_bytes(b"bare-file"));
+    }
+
+    #[test]
+    fn system_untagged_negated_matches_tagged_files() {
+        let db = Db::open_in_memory().unwrap();
+        let local = db.local_service_id().unwrap();
+        let tagged = insert_named(&db, b"tagged-file2", "tagged2.png");
+        insert_named(&db, b"bare-file2", "bare2.png");
+        tag_file(&db, tagged, local, "x:tag");
+
+        let res = db
+            .search(
+                &not_untagged_query(),
+                ReadScope::Merged,
+                Expansion::Expanded,
+            )
+            .unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].hash, hash_bytes(b"tagged-file2"));
+    }
+
+    #[test]
+    fn system_untagged_composes_with_size() {
+        let db = Db::open_in_memory().unwrap();
+        // rec(content,name).size == content.len().
+        insert_named(&db, b"sm", "small.png"); // 2 bytes, untagged -> excluded by size>10
+        insert_named(&db, b"big-untagged-bytes", "big-untagged.png"); // 18 bytes, untagged -> matches
+        let local = db.local_service_id().unwrap();
+        let big_tagged = insert_named(&db, b"big-tagged-bytes!!!", "big-tagged.png"); // 19 bytes, tagged -> excluded by untagged
+        tag_file(&db, big_tagged, local, "x:tag");
+
+        let q = Query {
+            predicates: vec![
+                Predicate::System(SystemPredicate::Untagged),
+                Predicate::System(SystemPredicate::parse("size>10").unwrap()),
+            ],
+        };
+        let res = db
+            .search(&q, ReadScope::Merged, Expansion::Expanded)
+            .unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].hash, hash_bytes(b"big-untagged-bytes"));
+    }
+
+    #[test]
+    fn system_untagged_respects_local_only_scope() {
+        let db = Db::open_in_memory().unwrap();
+        let svc = db.add_shared_service("repo", "http://repo/", None).unwrap();
+
+        let ha = hash_bytes(b"shared-only-tagged");
+        insert_named(&db, b"shared-only-tagged", "shared.png");
+        db.merge_pulled_mappings_in_domain(
+            svc,
+            "blake3",
+            &[(
+                ha,
+                vec![(
+                    Tag::parse("x:shared").unwrap(),
+                    Some("tagger-x".to_string()),
+                )],
+            )],
+        )
+        .unwrap();
+
+        // LocalOnly: shared-service mapping isn't in scope -> file counts as untagged.
+        let res_local = db
+            .search(&untagged_query(), ReadScope::LocalOnly, Expansion::Expanded)
+            .unwrap();
+        assert!(
+            res_local.iter().any(|l| l.hash == ha),
+            "LocalOnly must treat a file tagged only on a shared service as untagged"
+        );
+
+        // Merged: shared-service mapping is in scope -> file is tagged, excluded.
+        let res_merged = db
+            .search(&untagged_query(), ReadScope::Merged, Expansion::Expanded)
+            .unwrap();
+        assert!(
+            !res_merged.iter().any(|l| l.hash == ha),
+            "Merged must treat the shared-service mapping as a visible tag"
+        );
+    }
+
+    #[test]
+    fn untagged_counts_a_file_whose_only_tag_is_blocked_as_untagged() {
+        let db = Db::open_in_memory().unwrap();
+        let svc = db.add_shared_service("repo", "http://repo/", None).unwrap();
+
+        let ha = hash_bytes(b"blocked-only-tag-file");
+        insert_named(&db, b"blocked-only-tag-file", "blocked.png");
+        db.merge_pulled_mappings_in_domain(
+            svc,
+            "blake3",
+            &[(
+                ha,
+                vec![(
+                    Tag::parse("blocked:tag").unwrap(),
+                    Some("bad-tagger".to_string()),
+                )],
+            )],
+        )
+        .unwrap();
+
+        // Without a block rule: the mapping is visible, so the file is tagged.
+        let before_block = db
+            .search(&untagged_query(), ReadScope::Merged, Expansion::Expanded)
+            .unwrap();
+        assert!(
+            !before_block.iter().any(|l| l.hash == ha),
+            "file has a visible tag before the block rule is added"
+        );
+
+        // Add a block rule on the tag: the mapping is suppressed, so the file
+        // reads as untagged — search and display agree (ADR 0006 §2).
+        db.add_block_rule(BlockKind::Tag, "blocked:tag", None)
+            .unwrap();
+        let after_block = db
+            .search(&untagged_query(), ReadScope::Merged, Expansion::Expanded)
+            .unwrap();
+        assert!(
+            after_block.iter().any(|l| l.hash == ha),
+            "block rule suppresses the only tag, so the file must read as untagged"
+        );
+    }
+
+    // ── absolute date comparators (#283 slice 2) ─────────────────────────────
+    //
+    // Pinned epoch seconds (UTC midnight of the named day), matching the
+    // parser's `days_from_civil`:
+    //   2025-12-31 -> 1_767_139_200
+    //   2026-01-01 -> 1_767_225_600
+    //   2026-01-15 -> 1_768_435_200
+    //   2026-02-01 -> 1_769_904_000
+
+    /// Build a Query with a single System(Date) predicate parsed from `body`.
+    fn date_query(body: &str) -> Query {
+        Query {
+            predicates: vec![Predicate::System(SystemPredicate::parse(body).unwrap())],
+        }
+    }
+
+    #[test]
+    fn date_window_relative_eq_is_empty() {
+        // `=Δ` is rejected at parse time (decision 6) so this arm is
+        // unreachable through `SystemPredicate::parse`; a direct constructor
+        // still needs a well-defined, harmless answer (carried from slice 3
+        // review).
+        assert_eq!(
+            date_window(CmpOp::Eq, DateValue::Relative(86_400), 0),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn absolute_imported_at_window() {
+        let db = Db::open_in_memory().unwrap();
+        let before = insert_named(&db, b"before-window", "before.png");
+        let start = insert_named(&db, b"at-window-start", "start.png");
+        let mid = insert_named(&db, b"inside-window", "mid.png");
+        let end = insert_named(&db, b"at-window-end", "end.png");
+        set_dates(&db, before, 1_767_139_200, None, None); // 2025-12-31
+        set_dates(&db, start, 1_767_225_600, None, None); // 2026-01-01 00:00:00
+        set_dates(&db, mid, 1_768_435_200, None, None); // 2026-01-15
+        set_dates(&db, end, 1_769_904_000, None, None); // 2026-02-01 00:00:00
+
+        let q = Query {
+            predicates: vec![
+                Predicate::System(SystemPredicate::parse("imported_at>=2026-01-01").unwrap()),
+                Predicate::System(SystemPredicate::parse("imported_at<2026-02-01").unwrap()),
+            ],
+        };
+        let hashes = result_hashes(&db, &q);
+        assert_eq!(
+            hashes,
+            [hash_bytes(b"at-window-start"), hash_bytes(b"inside-window")]
+                .into_iter()
+                .map(|h| h.to_string())
+                .collect()
+        );
+    }
+
+    #[test]
+    fn absolute_date_eq_covers_whole_day() {
+        let db = Db::open_in_memory().unwrap();
+        let late = insert_named(&db, b"end-of-day", "late.png");
+        let next = insert_named(&db, b"start-of-next-day", "next.png");
+        set_dates(&db, late, 1_767_311_999, None, None); // 2026-01-01 23:59:59
+        set_dates(&db, next, 1_767_312_000, None, None); // 2026-01-02 00:00:00
+
+        let hashes = result_hashes(&db, &date_query("imported_at=2026-01-01"));
+        assert_eq!(hashes, [hash_bytes(b"end-of-day").to_string()].into());
+    }
+
+    #[test]
+    fn absolute_created_at_and_modified_at_use_location_columns() {
+        let db = Db::open_in_memory().unwrap();
+        let a = insert_named(&db, b"created-jan-modified-feb", "a.png");
+        let b = insert_named(&db, b"created-feb-modified-jan", "b.png");
+        set_dates(&db, a, unix_now(), Some(1_767_225_600), Some(1_769_904_000));
+        set_dates(&db, b, unix_now(), Some(1_769_904_000), Some(1_767_225_600));
+
+        let created_hashes = result_hashes(&db, &date_query("created_at=2026-01-01"));
+        assert_eq!(
+            created_hashes,
+            [hash_bytes(b"created-jan-modified-feb").to_string()].into()
+        );
+
+        let modified_hashes = result_hashes(&db, &date_query("modified_at=2026-01-01"));
+        assert_eq!(
+            modified_hashes,
+            [hash_bytes(b"created-feb-modified-jan").to_string()].into()
+        );
+    }
+
+    #[test]
+    fn null_date_excluded_by_compare_included_by_negation() {
+        let db = Db::open_in_memory().unwrap();
+        let dated = insert_named(&db, b"has-created-at", "dated.png");
+        let bare = insert_named(&db, b"no-created-at", "bare.png");
+        set_dates(&db, dated, unix_now(), Some(1_767_225_600), None);
+        set_dates(&db, bare, unix_now(), None, None);
+
+        let positive = result_hashes(&db, &date_query("created_at>=2020-01-01"));
+        assert_eq!(positive, [hash_bytes(b"has-created-at").to_string()].into());
+
+        let q = Query {
+            predicates: vec![Predicate::NotSystem(
+                SystemPredicate::parse("created_at>=2020-01-01").unwrap(),
+            )],
+        };
+        let negated = result_hashes(&db, &q);
+        assert_eq!(negated, [hash_bytes(b"no-created-at").to_string()].into());
+    }
+
+    #[test]
+    fn absolute_date_composes_with_untagged_and_size() {
+        let db = Db::open_in_memory().unwrap();
+        let local = db.local_service_id().unwrap();
+        // rec(content,name).size == content.len(); 19/20 bytes > 10, 2 bytes !> 10.
+        let matches = insert_named(&db, b"untagged-big-recent", "matches.png"); // 19 bytes
+        let too_old = insert_named(&db, b"untagged-big-old!!!!", "old.png"); // 20 bytes
+        let tagged = insert_named(&db, b"tagged-big-recent!!!", "tagged.png"); // 20 bytes
+        let too_small = insert_named(&db, b"sm", "small.png"); // 2 bytes
+        set_dates(&db, matches, 1_768_435_200, None, None); // 2026-01-15, in window
+        set_dates(&db, too_old, 1_767_139_200, None, None); // 2025-12-31, before window
+        set_dates(&db, tagged, 1_768_435_200, None, None); // in window, but tagged
+        set_dates(&db, too_small, 1_768_435_200, None, None); // in window, but too small
+        tag_file(&db, tagged, local, "x:tag");
+
+        let q = Query {
+            predicates: vec![
+                Predicate::System(SystemPredicate::Untagged),
+                Predicate::System(SystemPredicate::parse("size>10").unwrap()),
+                Predicate::System(SystemPredicate::parse("imported_at>=2026-01-01").unwrap()),
+            ],
+        };
+        let hashes = result_hashes(&db, &q);
+        assert_eq!(
+            hashes,
+            [hash_bytes(b"untagged-big-recent").to_string()].into()
+        );
+    }
+
+    // ── location-backed date semantics (#283 decision 10) ────────────────────
+
+    #[test]
+    fn location_dates_ignore_absent_locations() {
+        let db = Db::open_in_memory().unwrap();
+        let file_id = insert_named(&db, b"absent-location-created", "primary.png");
+        // The primary (representative), present location has no qualifying
+        // created_at.
+        set_dates(&db, file_id, unix_now(), None, None);
+        // A second location does qualify, but it is absent — it must not make
+        // the file match. `listings_for` already JOINs `l.present = 1`, so an
+        // absent-only match would never surface regardless of the date SQL;
+        // this exercises the date SQL's own guard directly, on a file that
+        // also has a present (non-qualifying) location.
+        db.conn
+            .execute(
+                "INSERT INTO file_locations (file_id, path, mtime, created_at, present, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+                params![
+                    file_id,
+                    path_to_bytes(std::path::Path::new("secondary.png")),
+                    None::<i64>,
+                    1_767_225_600i64, // 2026-01-01, qualifies — but present = 0
+                    1i64,
+                ],
+            )
+            .unwrap();
+
+        let hashes = result_hashes(&db, &date_query("created_at>=2020-01-01"));
+        assert!(hashes.is_empty());
+    }
+
+    #[test]
+    fn location_dates_match_any_present_location() {
+        let db = Db::open_in_memory().unwrap();
+        let file_id = insert_named(&db, b"two-locations-one-fresh!", "primary.png");
+        // The primary (representative) location has no qualifying mtime.
+        set_dates(&db, file_id, unix_now(), None, None);
+        // A second, present location does — mirrors the columns `insert_named`
+        // (via `insert_file`) writes for the first location.
+        db.conn
+            .execute(
+                "INSERT INTO file_locations (file_id, path, mtime, created_at, present, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![
+                    file_id,
+                    path_to_bytes(std::path::Path::new("secondary.png")),
+                    1_769_904_000i64, // 2026-02-01
+                    None::<i64>,
+                    1i64,
+                ],
+            )
+            .unwrap();
+
+        let hashes = result_hashes(&db, &date_query("modified_at>=2026-01-01"));
+        assert_eq!(
+            hashes,
+            [hash_bytes(b"two-locations-one-fresh!").to_string()].into()
+        );
+    }
+
+    // ── relative date comparators (#283 slice 3) ─────────────────────────────
+
+    /// The set of result hashes (hex) for a query evaluated via `search_at`
+    /// with a pinned `now`, for order-independent asserts on relative-date
+    /// predicates.
+    fn result_hashes_at(db: &Db, q: &Query, now: i64) -> std::collections::BTreeSet<String> {
+        db.search_at(q, ReadScope::Merged, Expansion::Expanded, now)
+            .unwrap()
+            .iter()
+            .map(|f| f.hash.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn relative_lt_is_within_the_last_window() {
+        let db = Db::open_in_memory().unwrap();
+        let now = 2_000_000_000;
+        let recent = insert_named(&db, b"imported-one-hour-ago", "recent.png");
+        let stale = insert_named(&db, b"imported-a-while-back!", "stale.png");
+        set_dates(&db, recent, now - 3_600, None, None);
+        set_dates(&db, stale, now - 200_000, None, None);
+
+        let hashes = result_hashes_at(&db, &date_query("imported_at<1d"), now);
+        assert_eq!(
+            hashes,
+            [hash_bytes(b"imported-one-hour-ago").to_string()].into()
+        );
+    }
+
+    #[test]
+    fn relative_gt_is_older_than() {
+        let db = Db::open_in_memory().unwrap();
+        let now = 2_000_000_000;
+        let recent = insert_named(&db, b"imported-one-hour-ago", "recent.png");
+        let stale = insert_named(&db, b"imported-a-while-back!", "stale.png");
+        set_dates(&db, recent, now - 3_600, None, None);
+        set_dates(&db, stale, now - 200_000, None, None);
+
+        let hashes = result_hashes_at(&db, &date_query("imported_at>1d"), now);
+        assert_eq!(
+            hashes,
+            [hash_bytes(b"imported-a-while-back!").to_string()].into()
+        );
+    }
+
+    #[test]
+    fn relative_month_is_thirty_days() {
+        let db = Db::open_in_memory().unwrap();
+        let now = 2_000_000_000;
+        let within = insert_named(&db, b"imported-29-days-ago!!!", "within.png");
+        let outside = insert_named(&db, b"imported-31-days-ago!!!", "outside.png");
+        set_dates(&db, within, now - 29 * 86_400, None, None);
+        set_dates(&db, outside, now - 31 * 86_400, None, None);
+
+        let hashes = result_hashes_at(&db, &date_query("imported_at<1m"), now);
+        assert_eq!(
+            hashes,
+            [hash_bytes(b"imported-29-days-ago!!!").to_string()].into()
+        );
+    }
+
+    #[test]
+    fn relative_boundary_is_inclusive_for_le_and_ge() {
+        let db = Db::open_in_memory().unwrap();
+        let now = 2_000_000_000;
+        let boundary = insert_named(&db, b"imported-exactly-one-day", "boundary.png");
+        set_dates(&db, boundary, now - 86_400, None, None);
+        let boundary_hash = hash_bytes(b"imported-exactly-one-day").to_string();
+
+        assert_eq!(
+            result_hashes_at(&db, &date_query("imported_at<=1d"), now),
+            [boundary_hash.clone()].into()
+        );
+        assert_eq!(
+            result_hashes_at(&db, &date_query("imported_at>=1d"), now),
+            [boundary_hash].into()
+        );
+        assert!(result_hashes_at(&db, &date_query("imported_at<1d"), now).is_empty());
+        assert!(result_hashes_at(&db, &date_query("imported_at>1d"), now).is_empty());
+    }
+
+    #[test]
+    fn untagged_and_relative_imported_at_together() {
+        let db = Db::open_in_memory().unwrap();
+        let now = 2_000_000_000;
+        let local = db.local_service_id().unwrap();
+        let matches = insert_named(&db, b"untagged-and-recent!!!!", "matches.png");
+        let tagged = insert_named(&db, b"tagged-but-recent!!!!!!", "tagged.png");
+        let stale = insert_named(&db, b"untagged-but-old!!!!!!!", "stale.png");
+        set_dates(&db, matches, now - 3_600, None, None);
+        set_dates(&db, tagged, now - 3_600, None, None);
+        set_dates(&db, stale, now - 200_000, None, None);
+        tag_file(&db, tagged, local, "x:tag");
+
+        let q = Query {
+            predicates: vec![
+                Predicate::System(SystemPredicate::Untagged),
+                Predicate::System(SystemPredicate::parse("imported_at<1d").unwrap()),
+            ],
+        };
+        let hashes = result_hashes_at(&db, &q, now);
+        assert_eq!(
+            hashes,
+            [hash_bytes(b"untagged-and-recent!!!!").to_string()].into()
+        );
+    }
+
+    // ── name: filename glob (#283 slice 4) ────────────────────────────────────
+
+    /// Build a Query with a single System(Name) predicate, via the real parser
+    /// so tokenizing/parsing is exercised end to end, not just the executor.
+    fn name_query(body: &str) -> Query {
+        naiad_core::parse_query(&naiad_core::tokenize(body)).unwrap()
+    }
+
+    #[test]
+    fn name_glob_matches_basename() {
+        let db = Db::open_in_memory().unwrap();
+        insert_named(&db, b"file-a-contents!!!!", "a.png");
+        insert_named(&db, b"file-b-contents!!!!", "b.png");
+
+        let hashes = result_hashes(&db, &name_query("name:a*"));
+        assert_eq!(
+            hashes,
+            [hash_bytes(b"file-a-contents!!!!").to_string()].into()
+        );
+    }
+
+    #[test]
+    fn name_without_star_is_exact() {
+        let db = Db::open_in_memory().unwrap();
+        insert_named(&db, b"exact-name-file!!!!!!", "a.png");
+
+        let matches = result_hashes(&db, &name_query("name:a.png"));
+        assert_eq!(
+            matches,
+            [hash_bytes(b"exact-name-file!!!!!!").to_string()].into()
+        );
+
+        let no_matches = result_hashes(&db, &name_query("name:a"));
+        assert!(no_matches.is_empty());
+    }
+
+    #[test]
+    fn name_is_case_insensitive() {
+        let db = Db::open_in_memory().unwrap();
+        insert_named(&db, b"uppercase-name-file!!", "IMG_1.PNG");
+
+        let hashes = result_hashes(&db, &name_query("name:img_*"));
+        assert_eq!(
+            hashes,
+            [hash_bytes(b"uppercase-name-file!!").to_string()].into()
+        );
+    }
+
+    #[test]
+    fn negated_name_excludes() {
+        let db = Db::open_in_memory().unwrap();
+        insert_named(&db, b"file-a-contents!!!!", "a.png");
+        insert_named(&db, b"file-b-contents!!!!", "b.png");
+
+        let hashes = result_hashes(&db, &name_query("-name:a*"));
+        assert_eq!(
+            hashes,
+            [hash_bytes(b"file-b-contents!!!!").to_string()].into()
+        );
+    }
+
+    #[test]
+    fn name_composes_with_untagged_and_size() {
+        let db = Db::open_in_memory().unwrap();
+        let local = db.local_service_id().unwrap();
+        // rec(content,name).size == content.len(); the first three are well
+        // past 10 bytes, `tiny.png` is not — it exercises the size conjunct.
+        insert_named(&db, b"matches-all-three-conditions", "keep.png");
+        let tagged = insert_named(&db, b"tagged-but-otherwise-matching", "tagged.png");
+        insert_named(&db, b"right-size-wrong-extension!!!", "keep.jpg");
+        insert_named(&db, b"tiny", "tiny.png"); // untagged, name matches, but only 4 bytes
+        tag_file(&db, tagged, local, "x:tag");
+
+        let hashes = result_hashes(
+            &db,
+            &name_query("name:*.png system:untagged system:size>10"),
+        );
+        assert_eq!(
+            hashes,
+            [hash_bytes(b"matches-all-three-conditions").to_string()].into()
+        );
+        assert!(!hashes.contains(&hash_bytes(b"tiny").to_string()));
+    }
+
+    #[test]
+    fn name_only_query_returns_matches() {
+        // Guards the "positive loop continues ⇒ universe" path: a sole `Name`
+        // predicate must not intersect the id-set with an (incorrect) empty
+        // set from `system_files_matching`.
+        let db = Db::open_in_memory().unwrap();
+        insert_named(&db, b"file-a-contents!!!!", "a.png");
+        insert_named(&db, b"file-b-contents!!!!", "b.png");
+
+        let hashes = result_hashes(&db, &name_query("name:*"));
+        assert_eq!(
+            hashes,
+            [
+                hash_bytes(b"file-a-contents!!!!").to_string(),
+                hash_bytes(b"file-b-contents!!!!").to_string(),
+            ]
+            .into()
+        );
+    }
+
+    #[test]
+    fn name_matches_representative_location_only() {
+        // The primary location is `x.png`; a second, present location `a.png`
+        // is added afterward. `listings_for`'s bare `GROUP BY f.id` (no
+        // aggregate) does not *guarantee* which row of a group SQLite picks —
+        // only that it is some row from the group. On the current engine and
+        // query shape it is observed to return the lowest-rowid row, i.e.
+        // insertion order, so the first-inserted (`x.png`, the primary)
+        // location wins as the representative here. If that pick ever
+        // changes (a SQLite upgrade, a query-shape edit), this test fails
+        // loudly rather than silently passing for the wrong reason.
+        // `name:a.png` must not match even though a present location named
+        // `a.png` exists (decision 14: name matches the representative
+        // location only, unlike the any-present-location rule for dates).
+        let db = Db::open_in_memory().unwrap();
+        let file_id = insert_named(&db, b"multi-location-file!!!!", "x.png");
+        db.conn
+            .execute(
+                "INSERT INTO file_locations (file_id, path, mtime, created_at, present, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![
+                    file_id,
+                    path_to_bytes(std::path::Path::new("a.png")),
+                    None::<i64>,
+                    None::<i64>,
+                    1i64,
+                ],
+            )
+            .unwrap();
+
+        let hashes = result_hashes(&db, &name_query("name:a.png"));
+        assert!(hashes.is_empty());
     }
 
     // ── M5: add_mapping_with_origin ──────────────────────────────────────────
@@ -17560,6 +19797,183 @@ mod tests {
         assert!(
             tags.contains(&"T1"),
             "T1 must be un-vetoed for plug-b after un-veto"
+        );
+    }
+}
+
+#[cfg(test)]
+mod saved_searches_tests {
+    use super::Db;
+
+    #[test]
+    fn list_empty_returns_empty() {
+        let db = Db::open_in_memory().unwrap();
+        let result = db.list_saved_searches().unwrap();
+        assert!(result.is_empty(), "fresh db must have no saved searches");
+    }
+
+    #[test]
+    fn insert_and_list_round_trip() {
+        let db = Db::open_in_memory().unwrap();
+        let s = db
+            .insert_saved_search("My Search", "character:samus")
+            .unwrap();
+        assert_eq!(s.name, "My Search");
+        assert_eq!(s.query, "character:samus");
+        assert!(s.id > 0);
+
+        let list = db.list_saved_searches().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0], s);
+    }
+
+    #[test]
+    fn insert_trims_and_falls_back_name() {
+        let db = Db::open_in_memory().unwrap();
+        // Blank name falls back to query.
+        let s = db.insert_saved_search("   ", "  character:link  ").unwrap();
+        assert_eq!(
+            s.name, "character:link",
+            "name must fall back to trimmed query"
+        );
+        assert_eq!(s.query, "character:link");
+    }
+
+    #[test]
+    fn insert_assigns_ascending_sort_pos() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.insert_saved_search("A", "q:a").unwrap();
+        let b = db.insert_saved_search("B", "q:b").unwrap();
+        let c = db.insert_saved_search("C", "q:c").unwrap();
+        let list = db.list_saved_searches().unwrap();
+        assert_eq!(list[0].id, a.id);
+        assert_eq!(list[1].id, b.id);
+        assert_eq!(list[2].id, c.id);
+    }
+
+    #[test]
+    fn delete_existing_returns_true() {
+        let db = Db::open_in_memory().unwrap();
+        let s = db.insert_saved_search("X", "q:x").unwrap();
+        assert!(db.delete_saved_search(s.id).unwrap());
+        assert!(db.list_saved_searches().unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_missing_returns_false() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(!db.delete_saved_search(99999).unwrap());
+    }
+
+    #[test]
+    fn reorder_changes_list_order() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.insert_saved_search("A", "q:a").unwrap();
+        let b = db.insert_saved_search("B", "q:b").unwrap();
+        let c = db.insert_saved_search("C", "q:c").unwrap();
+        // Reorder: c, a, b
+        db.reorder_saved_searches(&[c.id, a.id, b.id]).unwrap();
+        let list = db.list_saved_searches().unwrap();
+        assert_eq!(list[0].id, c.id);
+        assert_eq!(list[1].id, a.id);
+        assert_eq!(list[2].id, b.id);
+    }
+
+    #[test]
+    fn reorder_appends_missing_ids() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.insert_saved_search("A", "q:a").unwrap();
+        let b = db.insert_saved_search("B", "q:b").unwrap();
+        let c = db.insert_saved_search("C", "q:c").unwrap();
+        // Pass only [b, a]; c is unlisted → appended after in existing order.
+        db.reorder_saved_searches(&[b.id, a.id]).unwrap();
+        let list = db.list_saved_searches().unwrap();
+        assert_eq!(list[0].id, b.id);
+        assert_eq!(list[1].id, a.id);
+        assert_eq!(list[2].id, c.id, "unlisted id must be appended at the end");
+    }
+
+    #[test]
+    fn reorder_rejects_unknown_id() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.insert_saved_search("A", "q:a").unwrap();
+        let err = db.reorder_saved_searches(&[a.id, 99999]).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown id"),
+            "must report unknown id: {err}"
+        );
+    }
+
+    #[test]
+    fn reorder_rejects_duplicate_id() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.insert_saved_search("A", "q:a").unwrap();
+        let err = db.reorder_saved_searches(&[a.id, a.id]).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate id"),
+            "must report duplicate id: {err}"
+        );
+    }
+
+    #[test]
+    fn reorder_empty_list_renumbers_existing_rows() {
+        // Passing an empty slice is valid: existing rows are kept in their
+        // current order and renumbered 0..n with dense sort_pos values.
+        // To prove the test is not a no-op, we first scramble the order to
+        // [b, a], then pass the empty slice and verify the b-first order is
+        // both preserved and renumbered.
+        let db = Db::open_in_memory().unwrap();
+        let a = db.insert_saved_search("A", "q:a").unwrap();
+        let b = db.insert_saved_search("B", "q:b").unwrap();
+        // Scramble: explicitly put b before a.
+        db.reorder_saved_searches(&[b.id, a.id]).unwrap();
+        // Now pass empty — should retain [b, a] order and renumber.
+        db.reorder_saved_searches(&[]).unwrap();
+        let list = db.list_saved_searches().unwrap();
+        assert_eq!(
+            list[0].id, b.id,
+            "b must still be first after empty reorder"
+        );
+        assert_eq!(
+            list[1].id, a.id,
+            "a must still be second after empty reorder"
+        );
+        // Verify dense sort_pos via raw connection — the public list is ordered
+        // by sort_pos, so the ordering above already proves renumbering, but we
+        // check the raw values explicitly to guard against subtle migrations.
+        let conn = db.raw_conn_for_test();
+        let pos_b: i64 = conn
+            .query_row(
+                "SELECT sort_pos FROM saved_searches WHERE id = ?1",
+                [b.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let pos_a: i64 = conn
+            .query_row(
+                "SELECT sort_pos FROM saved_searches WHERE id = ?1",
+                [a.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pos_b, 0, "b sort_pos must be 0");
+        assert_eq!(pos_a, 1, "a sort_pos must be 1");
+    }
+
+    #[test]
+    fn migration_creates_saved_searches_table() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.raw_conn_for_test();
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'saved_searches'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            exists, 1,
+            "saved_searches table must exist (migration 0042)"
         );
     }
 }

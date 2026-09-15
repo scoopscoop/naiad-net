@@ -1,5 +1,6 @@
 <script lang="ts">
   import { pluginConfig, setPluginConfig } from '../lib/api';
+  import { classifyPluginSaveFailure } from '../lib/plugin-save-failure';
   import type { PluginSettingDto, PluginConfigResponse } from '../lib/types';
   import Spinner from './Spinner.svelte';
 
@@ -43,6 +44,15 @@
   // async response for the OLD plugin id can detect it is stale and bail out.
   let epoch = 0;
 
+  // #310: monotonic sequence over config READS (the mount load and every
+  // post-save refresh), so a slow response cannot undo what a newer one already
+  // applied. Two refreshes for different keys can be in flight at once: if the
+  // earlier one lands last, it carries the pre-save `value` of the row the
+  // newer one just confirmed, and that row silently flips back to dirty with
+  // its "saved" marker gone. Reset alongside the epoch.
+  let readSeq = 0;
+  let appliedRead = 0;
+
   $effect(() => {
     // Capture id and generation synchronously so the async callbacks can
     // compare against the current epoch even after awaits.
@@ -55,13 +65,18 @@
     rowSaving = {};
     rowSaved = {};
     savedWhileBroken = false;
+    readSeq = 0;
+    appliedRead = 0;
     void loadConfig(id, gen);
   });
 
   async function loadConfig(id: string, gen: number) {
+    const seq = ++readSeq;
     try {
       const res = await pluginConfig(id);
       if (gen !== epoch) return; // stale — a newer pluginId won the race
+      if (seq <= appliedRead) return; // superseded by a newer read
+      appliedRead = seq;
       config = res;
       const next: Record<string, string> = {};
       for (const s of res.settings) {
@@ -69,20 +84,36 @@
       }
       drafts = next;
     } catch (e) {
-      if (gen === epoch) fetchError = (e as Error).message;
+      console.warn('pluginConfig failed', e);
+      if (gen === epoch) fetchError = "Couldn't load this plugin's settings. Check the daemon is running, then try again.";
     }
   }
 
   // After a successful save: refresh config but only reseed the saved key's
   // draft.  Failures here are non-fatal — keep the rendered rows intact and do
   // NOT set fetchError.  Stale responses (pluginId changed) are silently dropped.
-  async function refreshAfterSave(id: string, gen: number, savedKey: string) {
+  //
+  // `submitted` is the exact draft the POST carried. The inputs stay editable
+  // while a save is in flight, so by the time this lands the user may already
+  // have typed something newer into the same field — reseeding unconditionally
+  // threw that edit away (#310). The reseed is therefore conditional on the
+  // draft still being what was sent.
+  async function refreshAfterSave(id: string, gen: number, savedKey: string, submitted: string) {
+    const seq = ++readSeq;
     try {
       const res = await pluginConfig(id);
       if (gen !== epoch) return; // stale
-      config = res;
+      // Only the freshest read may replace the whole config; an older one holds
+      // pre-save values for every OTHER row.
+      if (seq > appliedRead) {
+        appliedRead = seq;
+        config = res;
+      }
+      // The saved key is exempt from that ordering: this read was issued after
+      // its own POST returned, so its value for `savedKey` is canonical however
+      // late the response arrives.
       const saved = res.settings.find((s) => s.key === savedKey);
-      if (saved) {
+      if (saved && drafts[savedKey] === submitted) {
         drafts[savedKey] = saved.value ?? '';
       }
     } catch {
@@ -115,18 +146,26 @@
     // use the same plugin id and can detect a mid-save pluginId change.
     const id = pluginId;
     const gen = epoch;
+    // #310: the value that is actually being written, captured before any
+    // await. Both the POST body and the post-refresh "has the user moved on?"
+    // comparison read this one snapshot, so they can never disagree.
+    const submitted = drafts[s.key];
     rowErrors[s.key] = '';
     rowSaved[s.key] = false;
     rowSaving[s.key] = true;
     try {
-      await setPluginConfig(id, s.key, drafts[s.key]);
+      await setPluginConfig(id, s.key, submitted);
       if (gen !== epoch) return; // pluginId changed while POST was in flight
-      await refreshAfterSave(id, gen, s.key);
+      await refreshAfterSave(id, gen, s.key, submitted);
       rowSaved[s.key] = true;
       if (isBroken) savedWhileBroken = true;
       onsaved?.();
     } catch (e) {
-      if (gen === epoch) rowErrors[s.key] = (e as Error).message;
+      console.warn(`setPluginConfig failed for ${s.key}`, e);
+      // #312: a dead daemon, a keyring fault and a rejected value are three
+      // different events. The draft is deliberately left untouched so the row
+      // stays dirty and Save stays live for a retry.
+      if (gen === epoch) rowErrors[s.key] = classifyPluginSaveFailure(e, s.secret).message;
     } finally {
       if (gen === epoch) rowSaving[s.key] = false;
     }

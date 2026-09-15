@@ -73,6 +73,7 @@ describe('TitleBar', () => {
       watch: null,
       scan: null,
       warmup: null,
+      relations: null,
     });
     win.minimize.mockReset();
     win.toggleMaximize.mockReset();

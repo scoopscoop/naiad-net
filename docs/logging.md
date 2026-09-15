@@ -26,10 +26,12 @@ existing target, or the set is amended here and in
 | `http` | inbound HTTP request/response spans (both daemon and repo server) |
 | `settings` | settings load / scaffold / migrate / reconcile |
 | `hydrus` | Hydrus import paths: the daemon import driver, plus the `plugin-hydrus` source-read events (per-service relation/mapping boundaries, seed index-order checks) |
-| `bridge` | PTR bridge subsystem: upstream PTR round-trips (session/metadata/update fetch in `ptr_client`), seed + sidecar ingest, both sync paths' per-index apply lines — the follow-loop (`sync.rs`) and the sidecar freshness path (`sidecar_sync.rs`), each `info` on a clean index and `warn` ("possible PTR format drift") on unknown content/def kinds, carrying `siblings`/`parents` counts (now the number of bridged relation rows **applied** to the RepoStore this index, #225, not skipped), `dropped_relations` (relation rows dropped for an unparseable/unknown endpoint) and `dropped_tags` — the seed relations phase's start/end `info` (`streamed`/`applied`/`siblings`/`parents`) — and the single-writer lock (#193) acquire/release (`debug`). Store-level relation writes (`apply_bridge_relations`) log one `debug` under `db` carrying `applied`/`unchanged`/`author`, mirroring `apply_relation` |
+| `bridge` | PTR bridge subsystem: upstream PTR round-trips (session/metadata/update fetch in `ptr_client`), seed + sidecar ingest, both sync paths' per-index apply lines — the follow-loop (`sync.rs`) and the sidecar freshness path (`sidecar_sync.rs`), each `info` on a clean index and `warn` ("possible PTR format drift") on unknown content/def kinds, carrying `siblings`/`parents` counts (now the number of bridged relation rows **applied** to the RepoStore this index, #225, not skipped), `dropped_relations` (relation rows dropped for an unparseable/unknown endpoint) and `dropped_tags` — the seed relations phase's start/end `info` (`streamed`/`applied`/`siblings`/`parents`) — and the single-writer lock (#193) acquire/release (`debug`). Also `crates/server/src/bridge/fuzzysearch_ingest.rs`'s one-shot FuzzySearch-dump ingest into the attribution sidecar (`run_inner`: start/rate+eta progress/done `info` lines). Store-level relation writes (`apply_bridge_relations`) log one `debug` under `db` carrying `applied`/`unchanged`/`author`, mirroring `apply_relation` |
 | `repo` | repo-store caps handler fallbacks (distinct-hash-count / store-generation reads in `http.rs`) |
 | `cli` | CLI→daemon local-API round-trips: the blocking `ureq` client in `crates/cli/src/client.rs` (one `debug` line per request: `method`/`path`/`status`/`elapsed_ms`) |
-| `plugin` | External plugin lifecycle (spawn, handshake, quarantine, idle-shutdown, respawn), per-request errors and timeouts, protocol violations, and child stderr re-emitted line-by-line (tagged with `plugin = %id`). Also the **tagger-session dispatch envelope** for `POST /api/tagger/session/stream`, `.../apply`, and `.../unapply` (the Undo of an apply), across all tagger backends (hydrus, repo, external): a `warn` on each cannot-begin rejection (no hashes, no tagger capability, empty repo set), an `info` `tag session started`/`tag session apply started`/`tag session unapply started` (carrying `plugin`/`files`), and a terminal `info` `tag session finished`/`tag session apply finished`/`tag session unapply finished` (carrying `plugin`/`files`/result counts — `mappings_applied`/`skipped` on apply, `mappings_removed`/`skipped` on unapply — and `elapsed_ms`) — plus `tag session cancelled` when the client disconnects mid-run and `tag session apply failed`/`tag session unapply failed` (`warn`) on a rejected apply/unapply. Distinct from `hydrus`, which covers the compiled-in Hydrus plugin. |
+| `stats` | repo-server stats subsystem: sampler, hourly rollup / prune, count recompute, stats HTTP queries |
+| `mod` | repo-server moderation HTTP surface: report list, moderate, batch delete |
+| `plugin` | External plugin lifecycle (spawn, handshake, quarantine, idle-shutdown, respawn), per-request errors and timeouts, protocol violations, and child stderr re-emitted line-by-line (tagged with `plugin = %id`). Also the **tagger-session dispatch envelope** for `POST /api/tagger/session/stream`, `.../apply`, and `.../unapply` (the Undo of an apply), across all tagger backends (hydrus, repo, external): a `warn` on each cannot-begin rejection (no hashes, no tagger capability, empty repo set), an `info` `tag session started`/`tag session apply started`/`tag session unapply started` (carrying `plugin`/`files`), and a terminal `info` `tag session finished`/`tag session apply finished`/`tag session unapply finished` (carrying `plugin`/`files`/result counts — `mappings_applied`/`skipped` on apply, `mappings_removed`/`skipped` on unapply — and `elapsed_ms`) — plus `tag session cancelled` when the client disconnects mid-run and `tag session apply failed`/`tag session unapply failed` (`warn`) on a rejected apply/unapply. Distinct from `hydrus`, which covers the compiled-in Hydrus plugin. The dispatch envelope itself (the `warn`/`info` lines listed above) is emitted from the HTTP handlers in `crates/daemon/src/server.rs`, not `plugins.rs` — `plugins.rs` holds the per-session `apply_session`/`unapply_session` worker loops and their own per-256-file progress ticks, called by those handlers. |
 
 ## Levels
 
@@ -57,9 +59,54 @@ duration. This keeps default output bounded by the number of *operations*, not
 the number of *items*, and keeps per-item instrumentation free when `trace` is
 disabled.
 
+**Progress ticks are boundaries, not items.** `CLAUDE.md` ("Progress & logging
+for long / bulk work") requires that anything running longer than a beat shows
+periodic progress in `naiad.log` at the default level. A tick emitted on a fixed
+cadence — every N items, where N is large enough that a full run produces tens
+of lines, not thousands — counts as a batch boundary and is `info`. Cadences in
+use: 256 files (tagger apply/unapply), 1 000 files (scan), 4 096 rows
+(`plugin-hydrus` source reads), 50 000 rows (migration 0031, bridge sync apply,
+bridge seed relation flushes are 10 000 rows), 250 000 rows (bridge seed defs),
+100 000 rows (store replay), 1 M rows (PTR streaming reads). A tick carries
+`done` and, when known, `total`; the done line carries `elapsed_ms`. The
+preferred shape is a pure cadence helper next to the loop
+(`is_session_write_progress_tick`, `is_migration_progress_tick`,
+`is_import_progress_tick`) so the boundary is unit-tested and never fires on
+`0`; the bridge and store ticks predate that pattern and use an inline chunk
+check. The 2026-09 audit (`docs/perf/2026-09-progress-audit.md`) lists every
+operation and the lines it now emits: tagger apply/unapply (`plugin`), Hydrus
+library/relations import and `plugin-hydrus` source reads (`hydrus`), watch
+root registration (`watch`), cache warmup (`startup`), whole-repo / per-file
+pull and relation merges (`sync`, `db`), startup catch-up rescan (`scan`),
+post-scan reconcile and session GC (`db`), mid-session relation-graph rebuilds
+(`db`: `relation graph rebuild started` / `relation graph merged; building
+completion overlay` / `relation graph built`, all `info`, carrying `services`
+and `relation_version`, the progress and done lines `elapsed_ms`; the
+same rebuild is reported live in `GET /api/health` under `relations` so the UI
+can show it — every mapping write invalidates the cached graph and the next
+search rebuilds it inline), migration 0031 (`db`), bridge sync /
+seed / sidecar seed (`bridge`), server store bulk writers (`db`), stats jobs
+(`stats`, moderator batch delete under `mod`), and PTR streaming reads
+(`hydrus`).
+
 Fields: durations as `elapsed_ms`; counts as structured fields (`rows`,
 `files`, `mappings`, `edges`, `matched`), never interpolated into the message,
 so a JSON subscriber can consume them.
+
+### Desktop shell (`naiad-desktop`)
+
+The shell uses the `log` facade (not `tracing`), installed via
+`tauri-plugin-log`, registered first among plugins so it is live before the
+rest of `setup` runs. Targets: stderr, plus a rotating `naiad-desktop.log`
+beside `naiad.db` (1 MiB, keep-one; stderr-only if the db path can't be
+resolved). Level ladder (ADR 0023, first-set-wins): `RUST_LOG` (a plain level
+word only, e.g. `debug`) → `naiad.toml` `[log].level` → `info`. A
+`RUST_LOG` filter directive (e.g. `sync=debug`) isn't a single level, so it's
+skipped with one `warn` line and the ladder falls through. The resolved level
+applies only to naiad's own crates (`app_lib`, `naiad_taskbar`); third-party
+crates (tauri, wry, ...) stay at `info` regardless, so `RUST_LOG=off` quiets
+our own logging but does not stop the file from growing. A browser-served UI
+session has no shell log — the daemon's `naiad.log` is the record there.
 
 ## HTTP request tracing
 
@@ -81,7 +128,39 @@ emits one `debug` line per request window during bucketed pulls at level `debug`
 under target `sync`, message `pull window`, with fields `repo`/`domain`/`window`/`done`/`total`/`chunk_bytes`/`cumulative`/`hashes`/`tags`/`request_ms` — one line per window request, satisfying the same per-operation boundedness contract as the `#172` lines above.
 On a window-level retry (#177) one additional `debug` line is emitted per shrink attempt under the same target `sync`, message `pull window retry`, with fields `repo`/`domain`/`done`/`total`/`old_window`/`new_window`/`attempt`/`reason`/`retries` — one line per retry, greppable to observe a cold-region shrink-retry recovery.
 Before the first window of each domain pull (#178) one `debug` line is emitted under target `sync`, message `first-window seed`, with fields `domain`/`advertised`/`requested_bits`/`hint_bits`/`seed_ms` — one line per domain per pull, recording which width-normalised hint (or bootstrap default) was used to size the opening window.
-The apply phase of a pull (#270) is no longer silent: the merge emits one `debug` boundary line per 512 files under target `db`, message `applying pulled mappings`, with fields `service_id`/`domain`/`done`/`total`/`mappings`/`sub` (`interning`|`writing`) and `elapsed_ms` — on both the per-file and full-repo merge paths, so a multi-minute apply shows periodic progress in the log (`db` was chosen over `sync` to match the existing merge-done line's target). A 429 rate-limit wait (#270) emits one `debug` line per wait under target `sync` (`429 rate-limited; waiting before retry`, fields `retry_after_ms`/`attempt`; the `pull window retry` line's `reason` field also gains a `RateLimited` value). The per-file resume path (#270/#274) adds three `sync` lines: an `info` `resuming per-file pull from checkpoint` (repo + per-leg cursors) once per resumed pull, a `debug` `resume token stale; pulling from zero` when a token's key-list fingerprint no longer matches, and a `warn` `per-file pull failed after partial apply` (fields `repo`/`windows_done`/`windows_total`/`applied_files`/`applied_mappings`/`elapsed_ms`) once per repo whose pull failed after applying a partial.
+The apply phase of a pull (#270) is no longer silent: the merge emits one `debug` boundary line per 512 files under target `db`, message `applying pulled mappings`, with fields `service_id`/`domain`/`done`/`total`/`work_done`/`work_total` (#284, bar-only summed per-leg work)/`mappings`/`sub` (`interning`|`writing`) and `elapsed_ms` — on both the per-file and full-repo merge paths, so a multi-minute apply shows periodic progress in the log (`db` was chosen over `sync` to match the existing merge-done line's target). A 429 rate-limit wait (#270) emits one `debug` line per wait under target `sync` (`429 rate-limited; waiting before retry`, fields `retry_after_ms`/`attempt`; the `pull window retry` line's `reason` field also gains a `RateLimited` value). The per-file resume path (#270/#274) adds three `sync` lines: an `info` `resuming per-file pull from checkpoint` (repo + per-leg cursors) once per resumed pull, a `debug` `resume token stale; pulling from zero` when a token's key-list fingerprint no longer matches, and a `warn` `per-file pull failed after partial apply` (fields `repo`/`windows_done`/`windows_total`/`applied_files`/`applied_mappings`/`elapsed_ms`) once per repo whose pull failed after applying a partial.
+The client push job (#292) adds eight lines under target `sync`, all emitted by
+the job's single driver thread — never from inside a worker's per-row loop, so
+the "nothing above `trace` from inside a per-item loop" rule holds by
+construction (a worker that has to wait out a 429 reports it down the same
+channel it reports results on, and the driver logs it). One `info`
+`push started` (fields `repo`/`files`/`services`/`rows`/`skipped`) and one
+`info` `push finished` (`repo`/`pushed`/`failed`/`skipped`/`aborted`/
+`elapsed_ms`) bracket every job; one `debug` `push progress`
+(`repo`/`done`/`total`/`pushed`/`failed`/`elapsed_ms`) fires every 64 rows; a
+rate-limit wait emits one `debug` line **per wait** reusing the pull's exact
+message `429 rate-limited; waiting before retry`, with `repo`/`retry_after_ms`
+(the delay actually slept — the server's own `Retry-After` verbatim, or the
+capped fallback backoff) and `attempt`, so one grep finds both the pull's and
+the push's rate-limit behaviour and both report the same fields; a per-row
+refusal emits `warn` `repo refused a submission`
+(`repo`/`file`/`tag`/`reason`), capped at 20 per job and then replaced by a
+single `warn` `further refusals not logged`; the consecutive-failure breaker
+emits `warn` `push abandoned after consecutive failures`
+(`repo`/`done`/`total`/`failures`) exactly **once** per job, not once per
+remaining drained failure; and a swallowed ledger write emits `warn`
+`submitted, but could not record the push` (`repo`/`error`) on the single-tag
+path or `warn` `could not record pushed rows` (`repo`/`rows`/`error`) on the
+batch path — two texts so one grep tells a one-row miss from a 128-row one,
+and the one place a successful submission's bookkeeping failure is logged
+rather than propagated, because the tags really are upstream.
+Manual tags use `POST /api/tags/add-batch` with `{hashes, tag}` (1–256 hashes
+per request). Each batch validates all files before an atomic local write.
+The `tags` target logs `manual tag batch: start` with the file count and tag,
+then `manual tag batch: done` with the unique file and new-mapping counts,
+or `manual tag batch: failed`. A large selection sends sequential batches;
+these lines show continued progress while the UI reports the overall count.
+
 The CLI's own client (`crates/cli/src/client.rs`) emits one `debug` line per daemon round-trip under target `cli`, off at the default `warn` filter and surfaced with `RUST_LOG=cli=debug`.
 
 ## Startup progress protocol

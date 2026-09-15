@@ -86,6 +86,28 @@ describe('matchHotkey', () => {
     expect(matchHotkey(new KeyboardEvent('keydown', { key: 't', ctrlKey: true }), false)).toEqual({ kind: 'new-gallery' });
   });
 
+  it('ctrl+b toggles the rail even while typing in an editable', () => {
+    expect(matchHotkey(ev('b', { ctrlKey: true }), false)).toEqual({ kind: 'toggle-rail' });
+    expect(matchHotkey(ev('b', { ctrlKey: true }), true)).toEqual({ kind: 'toggle-rail' });
+    expect(matchHotkey(ev('B', { ctrlKey: true }), false)).toEqual({ kind: 'toggle-rail' });
+  });
+
+  it('ctrl+shift+b does not toggle the rail', () => {
+    expect(matchHotkey(ev('b', { ctrlKey: true, shiftKey: true }), false)).toBeNull();
+    expect(matchHotkey(ev('b', { ctrlKey: true, shiftKey: true }), true)).toBeNull();
+  });
+
+  it('ctrl+d toggles save even while typing in an editable', () => {
+    expect(matchHotkey(ev('d', { ctrlKey: true }), false)).toEqual({ kind: 'toggle-save' });
+    expect(matchHotkey(ev('d', { ctrlKey: true }), true)).toEqual({ kind: 'toggle-save' });
+    expect(matchHotkey(ev('D', { ctrlKey: true }), false)).toEqual({ kind: 'toggle-save' });
+  });
+
+  it('ctrl+shift+d does not toggle save', () => {
+    expect(matchHotkey(ev('d', { ctrlKey: true, shiftKey: true }), false)).toBeNull();
+    expect(matchHotkey(ev('d', { ctrlKey: true, shiftKey: true }), true)).toBeNull();
+  });
+
   it('alt/meta disqualify; shift only valid on ctrl+tab; bare keys do not match', () => {
     expect(matchHotkey(ev('w', { ctrlKey: true, altKey: true }), false)).toBeNull();
     expect(matchHotkey(ev('w', { ctrlKey: true, metaKey: true }), false)).toBeNull();

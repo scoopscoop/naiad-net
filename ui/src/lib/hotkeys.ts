@@ -13,7 +13,9 @@ export type HotkeyAction =
   | { kind: 'escape' }
   | { kind: 'select-all' }
   | { kind: 'open-focused' }
-  | { kind: 'quick-look' };
+  | { kind: 'quick-look' }
+  | { kind: 'toggle-rail' }
+  | { kind: 'toggle-save' };
 
 /** `inEditable`: the event target is an input-like element. Plain Esc belongs
  *  to the input there; ctrl-chords still apply.
@@ -43,5 +45,9 @@ export function matchHotkey(e: KeyboardEvent, inEditable: boolean): HotkeyAction
   if (key === 'a') return inEditable ? null : { kind: 'select-all' };
   if (key >= '1' && key <= '8') return { kind: 'activate-index', n: Number(key) - 1 };
   if (key === '9') return { kind: 'activate-last' };
+  // Ctrl+B toggles the nav rail — fires even inside editable targets (like Ctrl+F).
+  if (key === 'b') return { kind: 'toggle-rail' };
+  // Ctrl+D pins/unpins the active query — fires even inside editable targets.
+  if (key === 'd') return { kind: 'toggle-save' };
   return null;
 }

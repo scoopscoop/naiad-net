@@ -192,6 +192,8 @@ fn stage_bands(
     let mut interval_rows: u64 = 0;
     let mut log_inst = Instant::now();
 
+    tracing::info!(target: "bridge", num_bands, "sidecar seed M1: staging start");
+
     // Prepare staging statements once outside the loop.
     let mut ins_bucket = staging
         .prepare("INSERT INTO buckets (hash, ids) VALUES (?1, ?2)")
@@ -312,6 +314,7 @@ fn stage_bands(
 /// successful call deleted it), SQLite creates a fresh empty database and the
 /// SELECT returns zero rows — a safe no-op that leaves `bucket_map` intact.
 fn merge_staging(sidecar: &Sidecar, staging_path: &Path) -> anyhow::Result<()> {
+    let started = std::time::Instant::now();
     // Force on-disk temp files for the ORDER BY hash external merge sort. The
     // bundled SQLite compiles with SQLITE_TEMP_STORE=1 (files by default), but a
     // memory temp_store would spill a multi-tens-of-GB sort into the 15 GB box's
@@ -335,6 +338,8 @@ fn merge_staging(sidecar: &Sidecar, staging_path: &Path) -> anyhow::Result<()> {
     let staging_str = staging_path
         .to_str()
         .context("staging_path is not valid UTF-8")?;
+
+    tracing::info!(target: "bridge", "sidecar seed M2: merge start");
 
     sidecar
         .conn()
@@ -378,7 +383,11 @@ fn merge_staging(sidecar: &Sidecar, staging_path: &Path) -> anyhow::Result<()> {
 
     delete_staging_files(staging_path).context("M2 merge: deleting staging files")?;
 
-    tracing::info!(target: "bridge", "sidecar seed M2: merge complete");
+    tracing::info!(
+        target: "bridge",
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "sidecar seed M2: merge complete"
+    );
     Ok(())
 }
 

@@ -2,6 +2,7 @@
   import { onDestroy } from 'svelte';
   import { fade } from 'svelte/transition';
   import { activity, type JobHandle } from '../lib/activity.svelte';
+  import { createTaskbarSink, sendTaskbarProgress, taskbarProgress } from '../lib/taskbar';
   import {
     health,
     listTagSessions,
@@ -11,16 +12,19 @@
     type CatchupStatus,
     type WarmupStatus,
     type WarmupPhase,
+    type RelationRebuildStatus,
   } from '../lib/api';
   import { catchup } from '../lib/catchup.svelte';
   import { tabs } from '../lib/tabs.svelte';
   import type { TagSessionSummary } from '../lib/types';
+  import { elapsedLabel } from '../lib/elapsed';
   import Icon from './Icon.svelte';
 
-  /** How long a finished error/warning keeps the dot lit. The activity store is
-   *  a pure state container — terminal entries persist there until replaced by
-   *  the next `begin()` of the same kind — so the decay to idle is presentation
-   *  and lives here (#34). */
+  /** How long a finished *warning* keeps the dot lit before decaying to idle.
+   *  Errors do not use this — they stay red until the entry leaves the store
+   *  (dismissed, or replaced by a re-run of the same kind), matching the OS
+   *  taskbar button (#281 §4.2, #291). The activity store is a pure state
+   *  container, so this decay is presentation and lives here (#34). */
   const LINGER_MS = 6000;
   const POLL_MS = 5000;
   /** Cadence while the daemon is still warming its caches. The 5s steady-state
@@ -65,15 +69,19 @@
   let open = $state(false);
   let wrap = $state<HTMLElement | null>(null);
   let trigger = $state<HTMLButtonElement | null>(null);
-  /** Keys (`id:status`) of terminal entries whose linger has run out. Keyed per
-   *  entry, not on the aggregate: an errored entry lives in the store until the
-   *  next `begin()` of its kind, so an aggregate-keyed timer could never re-arm
-   *  and the dot would stay idle for every later activity. */
+  /** Keys (`id:status`) of *warning* entries whose linger has run out. Errors
+   *  never enter this set (see `lingers` below), so they never drop out of
+   *  `visible`. Keyed per entry, not on the aggregate: a warning that later
+   *  reappears under the same id (unlikely, but not ruled out) must still be
+   *  able to re-arm its own timer independent of any other entry. */
   let expired = $state<string[]>([]);
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
 
   const key = (a: { id: number; status: string }) => `${a.id}:${a.status}`;
   const isTerminal = (s: string) => s === 'error' || s === 'warning';
+  /** Which terminal statuses decay to idle after `LINGER_MS`. Errors are
+   *  deliberately excluded — they latch until dismissed or replaced (#291). */
+  const lingers = (s: string) => s === 'warning';
 
   // Background watch-registration surfaced as a normal activity job (issue
   // #110 part 2). Driven by the health poll — per-root, seconds-scale work
@@ -87,13 +95,18 @@
   }
   function watchDetail(w: WatchStatus): string {
     const where = w.current ? ` (${watchBasename(w.current)})` : '';
-    return `root ${w.done}/${w.total}${where}`;
+    return `folder ${w.done}/${w.total}${where}`;
   }
   function applyWatchStatus(w: WatchStatus | null) {
     if (!w || w.total === 0 || watchJobSettled) return;
     if (!watchJob) {
-      // Already finished before the first poll landed — nothing to show.
-      if (w.complete) {
+      // Already finished before the first poll landed. A clean run is nothing to
+      // show; a failed one is the opposite. An unreachable root fails in well
+      // under one poll interval, so the failure case is *more* likely to land
+      // pre-first-poll than to be caught running — returning here swallowed it
+      // permanently, latch and all (#313). Open the job anyway so the block
+      // below can warn on it.
+      if (w.complete && w.failed.length === 0) {
         watchJobSettled = true;
         return;
       }
@@ -107,7 +120,7 @@
       if (w.failed.length > 0) {
         const names = w.failed.map((f) => watchBasename(f.path)).join(', ');
         watchJob.warn(
-          `${w.failed.length} folder${w.failed.length === 1 ? '' : 's'} could not be watched: ${names}`,
+          `${w.failed.length} folder${w.failed.length === 1 ? '' : 's'} could not be watched: ${names}. Check that the folder still exists and is reachable.`,
           { detail: `${w.done}/${w.total} registered` },
         );
       } else {
@@ -135,7 +148,7 @@
     idle: '',
     queued: '',
     graph: 'building tag relations',
-    completion: 'warming tag completion',
+    completion: 'preparing tag suggestions',
     done: '',
   };
 
@@ -171,6 +184,52 @@
     }
   }
 
+  // Mid-session relation-graph rebuild surfaced as an announced activity job
+  // (toast + panel row). Every tag write bumps the relation-graph version, and
+  // the next search rebuilds the merged graph inline — tens of seconds cold on
+  // a 95k-file library — so a search that "hung" for a minute after tagging was
+  // really this. Announced, unlike the warmup: the user is mid-task and waiting
+  // on it right now, not watching a cold start.
+  let relationJob: JobHandle | null = null;
+
+  function relationDetail(r: RelationRebuildStatus): string {
+    const step = WARMUP_DETAIL[r.phase] || WARMUP_DETAIL.graph;
+    return `${step} · ${elapsedLabel(r.elapsed_ms)}`;
+  }
+
+  /** Only announce a rebuild that has already run this long: a poll that lands
+   *  on a sub-second rebuild (small library) would otherwise pop a toast for
+   *  work that is over by the next poll — the same guard the warmup and the
+   *  catch-up scan apply. A job that begins under the threshold is panel-only
+   *  and promoted on a later poll. */
+  const REBUILD_ANNOUNCE_MS = 1500;
+
+  function applyRelationStatus(r: RelationRebuildStatus | null) {
+    if (r?.rebuilding) {
+      const announce = r.elapsed_ms >= REBUILD_ANNOUNCE_MS;
+      if (relationJob) {
+        relationJob.progress({ detail: relationDetail(r), announce });
+        return;
+      }
+      // The startup warmup's own graph build raises the same flag; while its
+      // "Preparing library" row is on screen a second row would be a duplicate.
+      // Keyed on the row, not on `warmup.complete`: a rebuild during a parked
+      // (`queued`) warmup has no row covering it and must still show. A job
+      // already begun is never settled by that row appearing — the build is
+      // still running, and "ready" would be a lie followed by a duplicate.
+      if (warmupJob) return;
+      relationJob = activity.begin({
+        label: 'Rebuilding tag relations',
+        kind: 'relation-rebuild',
+        detail: relationDetail(r),
+        announce,
+      });
+    } else if (relationJob) {
+      relationJob.succeed({ detail: 'ready' });
+      relationJob = null;
+    }
+  }
+
   // Background catch-up rescan surfaced as a normal activity job (issue #119),
   // exactly like watch-registration above. Driven by the same health poll.
   let catchupJob: JobHandle | null = null;
@@ -199,7 +258,7 @@
   function catchupDetail(s: CatchupStatus, deferred: boolean): string {
     // Nothing indexed yet: say why rather than showing a meaningless "0 files".
     if (s.imported === 0 && !s.complete) {
-      return deferred ? 'waiting for cache warmup' : 'starting…';
+      return deferred ? 'waiting for the library to finish loading' : 'starting…';
     }
     const where = s.current ? ` · ${watchBasename(s.current)}` : '';
     const speed = importRate >= 1 ? ` · ${Math.round(importRate).toLocaleString()}/s` : '';
@@ -228,8 +287,11 @@
     if (!s || (!s.running && s.roots_total === 0 && s.imported === 0) || catchupJobSettled) return;
     const deferred = isDeferred(s, w);
     if (!catchupJob) {
-      // Already finished before the first poll landed — nothing to show.
-      if (s.complete) {
+      // Already finished before the first poll landed — quiet for a clean scan,
+      // but a scan that could not index everything still warns. That count is
+      // the user's only notice those files are missing, and it must not be lost
+      // just because a small library beat the first poll (#313).
+      if (s.complete && s.errors === 0) {
         catchupJobSettled = true;
         return;
       }
@@ -248,7 +310,7 @@
       const detail = `${s.imported.toLocaleString()} files`;
       if (s.errors > 0) {
         catchupJob.warn(
-          `${s.errors.toLocaleString()} file${s.errors === 1 ? '' : 's'} could not be indexed`,
+          `${s.errors.toLocaleString()} file${s.errors === 1 ? '' : 's'} could not be indexed. Check naiad.log for details.`,
           { detail, announce: true },
         );
       } else {
@@ -279,7 +341,7 @@
         // 'running' forever, then reset the latches so a fresh run on reconnect
         // is detected and surfaced as a new job.
         if (watchJob) {
-          watchJob.fail('daemon offline');
+          watchJob.fail("lost contact with Naiad's background service. Check it's running.");
           watchJob = null;
         }
         watchJobSettled = false;
@@ -287,12 +349,16 @@
           // Announce, like the scan below: a daemon that dies mid-warmup is the
           // more alarming of the two, and staying silent about it because the
           // panel happens to be shut would be the #130 bug all over again.
-          warmupJob.fail('daemon offline', { announce: true });
+          warmupJob.fail("lost contact with Naiad's background service. Check it's running.", { announce: true });
           warmupJob = null;
         }
         warmupJobSettled = false;
+        if (relationJob) {
+          relationJob.fail("lost contact with Naiad's background service. Check it's running.", { announce: true });
+          relationJob = null;
+        }
         if (catchupJob) {
-          catchupJob.fail('daemon offline', { announce: true });
+          catchupJob.fail("lost contact with Naiad's background service. Check it's running.", { announce: true });
           catchupJob = null;
         }
         catchupJobSettled = false;
@@ -305,6 +371,7 @@
         applyWatchStatus(res.watch);
         // Warmup first: the scan reads it to tell "deferred" from "starting".
         applyWarmupStatus(res.warmup);
+        applyRelationStatus(res.relations);
         applyCatchupStatus(res.scan, res.warmup);
         catchup.set(res.scan);
         // Fetch unfinished durable sessions on every poll (§9.3). Fire-and-forget:
@@ -314,8 +381,12 @@
       if (cancelled) return;
       // Poll fast only while the daemon says it is still warming. A pre-#130
       // daemon sends no warmup block, so it stays on the steady cadence.
+      // Same fast cadence while a relation rebuild is in flight: its detail
+      // carries a live elapsed readout, and the job should settle promptly
+      // once the search it was blocking returns.
       const warming = res.ok && !!res.warmup && !res.warmup.complete;
-      timer = setTimeout(tick, warming ? STARTUP_POLL_MS : POLL_MS);
+      const rebuilding = res.ok && !!res.relations && res.relations.rebuilding;
+      timer = setTimeout(tick, warming || rebuilding ? STARTUP_POLL_MS : POLL_MS);
     };
     tick();
     return () => {
@@ -324,11 +395,12 @@
     };
   });
 
-  // Arm one linger per terminal entry, once. Entries that leave the store (or
+  // Arm one linger per warning entry, once. Entries that leave the store (or
   // transition to another status) drop their timer and their expiry, so the
-  // same id lights the dot again the next time it fails.
+  // same id lights the dot again the next time it warns. Errors are excluded
+  // (`lingers`) — they never get a timer, so they never expire (#291).
   $effect(() => {
-    const live = new Set(activity.activities.filter((a) => isTerminal(a.status)).map(key));
+    const live = new Set(activity.activities.filter((a) => lingers(a.status)).map(key));
 
     for (const [k, t] of timers) {
       if (!live.has(k)) {
@@ -348,6 +420,15 @@
         }, LINGER_MS),
       );
     }
+  });
+
+  // #281: the fourth presentation channel — the OS taskbar button, the only
+  // one that survives minimizing. Pure derivation and rate-limiting live in
+  // lib/taskbar.ts; this is just the reactive hook-up. Outside Tauri
+  // `sendTaskbarProgress` is a no-op, so the browser build is untouched.
+  const taskbarSink = createTaskbarSink(sendTaskbarProgress);
+  $effect(() => {
+    taskbarSink.push(taskbarProgress(activity.activities));
   });
 
   // The entry to announce: the most-recently-started flagged one. A newer
@@ -447,6 +528,7 @@
     timers.clear();
     for (const t of announceTimers.values()) clearTimeout(t);
     announceTimers.clear();
+    taskbarSink.dispose();
   });
 
   // Two channels instead of one aggregate (#133): the dot's color is *health*
@@ -468,14 +550,14 @@
 
   const labels: Record<DotState, string> = {
     offline: 'daemon offline',
-    error: 'daemon ok, an activity failed',
-    warning: 'daemon ok, an activity warned',
+    error: 'background service ok, something failed. Open the panel for details.',
+    warning: 'background service ok, something needs attention. Open the panel for details.',
     idle: 'daemon ok, idle',
   };
 
   const dotLabel = $derived.by(() => {
     if (!ringing) return labels[dotState];
-    return dotState === 'idle' ? 'daemon ok, working' : `${labels[dotState]}, working`;
+    return dotState === 'idle' ? 'daemon ok, working' : `${labels[dotState]} Still working.`;
   });
 
   // Newest first: the store appends, and the thing that just started is the
@@ -486,7 +568,11 @@
   // online; replaced with [] on daemon offline. The activity pip does NOT change
   // color for these (it signals health, not backlog).
   let resumeSessions = $state<TagSessionSummary[]>([]);
-  let resumeWorking = $state(false);
+  /** Id of the session currently being resumed, or null when none is in
+   *  flight. A single global boolean here made every row's button disable
+   *  together but never told the clicked row apart from the rest — the user
+   *  saw no feedback that their click landed (#291). */
+  let resumingId = $state<number | null>(null);
 
   /** Relative time label for the resume list (e.g. "2d ago", "3h ago"). */
   function relTime(unixSec: number): string {
@@ -508,8 +594,9 @@
   }
 
   async function handleResume(s: TagSessionSummary) {
-    if (resumeWorking) return;
-    resumeWorking = true;
+    if (resumingId !== null) return;
+    if (s.status === 'stalled') return;
+    resumingId = s.session_id;
     try {
       const resp = await getTagSession(s.session_id);
       // Build minimal FileDto stubs from the hash list — hash is all the session needs.
@@ -524,7 +611,7 @@
     } catch {
       // Silently ignore — the row stays in the list.
     } finally {
-      resumeWorking = false;
+      resumingId = null;
     }
   }
 
@@ -563,6 +650,9 @@
   onkeydown={(e) => {
     if (e.key === 'Escape' && open) {
       open = false;
+      // Closing unmounts whatever panel button held focus; hand it back to
+      // the dot so keyboard users are not dropped on <body> (quickstart §2).
+      trigger?.focus();
       e.stopPropagation();
     }
   }}
@@ -671,12 +761,16 @@
                 <button
                   class="ghost-btn"
                   type="button"
-                  disabled={resumeWorking || s.status === 'stalled'}
+                  aria-disabled={resumingId !== null || s.status === 'stalled'
+                    ? 'true'
+                    : undefined}
+                  aria-busy={resumingId === s.session_id || undefined}
                   onclick={() => handleResume(s)}
-                >resume</button>
+                >{resumingId === s.session_id ? 'resuming…' : 'resume'}</button>
                 <button
                   class="ghost-btn ghost-discard"
                   type="button"
+                  disabled={resumingId === s.session_id}
                   onclick={() => handleDiscard(s)}
                 >discard</button>
               </div>
@@ -836,7 +930,7 @@
     width: 20px;
     height: 20px;
     border: 0;
-    border-radius: 5px;
+    border-radius: 6px; /* control-sm */
     background: transparent;
     color: var(--text-mute);
     cursor: pointer;
@@ -849,7 +943,7 @@
     position: relative;
     height: 3px;
     margin-top: 6px;
-    border-radius: 2px;
+    border-radius: 4px; /* badge; pill on a 3px bar */
     background: var(--raise);
     overflow: hidden;
   }
@@ -932,7 +1026,7 @@
     position: relative;
     height: 3px;
     margin-top: 6px;
-    border-radius: 2px;
+    border-radius: 4px; /* badge; pill on a 3px bar */
     background: var(--raise);
     overflow: hidden;
   }
@@ -960,19 +1054,22 @@
   }
   .ghost-btn {
     height: 20px;
+    min-width: 84px;
     padding: 0 7px;
     border: 1px solid var(--line-soft);
-    border-radius: 5px;
+    border-radius: 6px; /* control-sm */
     background: transparent;
     color: var(--text-faint);
     font: 500 11px/1 var(--mono);
+    white-space: nowrap;
     cursor: pointer;
   }
-  .ghost-btn:hover:not(:disabled) {
+  .ghost-btn:hover:not(:disabled):not([aria-disabled='true']) {
     border-color: var(--accent-deep);
     color: var(--accent);
   }
-  .ghost-btn:disabled {
+  .ghost-btn:disabled,
+  .ghost-btn[aria-disabled='true'] {
     opacity: 0.4;
     cursor: default;
   }

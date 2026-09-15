@@ -135,6 +135,7 @@ repository instead, use `naiad relation submit`."#)]
   =a         literal — do not expand siblings or parents for this term
   a*         wildcard on the subtag: `sam*`, `*samus`, `sam*us`, `ns:*`
   system:…   filter on intrinsic metadata rather than tags
+  name:…     glob on the filename (not a tag)
 
 Examples:
   naiad search character:samus                     one tag
@@ -150,13 +151,22 @@ Examples:
   naiad search 'system:width>=1920' 'system:height>=1080'
   naiad search 'system:duration>30s'               longer than 30 seconds
   naiad search system:type=image/png               exact filetype
+  naiad search system:type=image                   category: image (not gif)
+  naiad search system:type=animation               category: gif proxy
+  naiad search system:type=video                   category: video (future)
   naiad search 'system:origin=wd14-tagger'         tags made by a given tool
   naiad search system:origin=manual                only hand/unattested tags
+  naiad search system:untagged                     files with no visible tags
+  naiad search 'system:imported_at>=2026-01-01' 'system:imported_at<2026-02-01'
+  naiad search 'system:imported_at<1d'             imported within the last day
+  naiad search 'system:modified_at>1m'             modified more than 30 days ago
+  naiad search 'name:IMG_*'                        filename glob, not a tag
+  naiad search =name:foo                           the literal tag `name:foo`
   naiad search character:samus --local-only        ignore repository tags
   naiad search character:samus --raw               no relation expansion at all
 
 Quote anything containing `*`, `>`, `<` or `"` so the shell does not eat it.
-`system:` and wildcard terms are standalone — they cannot join an `or` group."#)]
+`system:`, `name:`, and wildcard terms are standalone — they cannot join an `or` group."#)]
     Search {
         /// Query tokens, e.g. `character:samus series:metroid -meta:wip`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]

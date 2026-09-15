@@ -226,6 +226,19 @@ mod tests {
         }
         ready.wait(); // all workers parked before the decode starts
 
+        // Release the parked workers on every exit path. The `expect` below
+        // panics if the decode wedges; without this guard that panic would
+        // leave every global rayon worker parked for the rest of the test
+        // binary, wedging any later test that touches the global pool — the
+        // suite would hang instead of reporting the failure.
+        struct ReleaseOnDrop(Arc<Barrier>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.wait();
+            }
+        }
+        let release = ReleaseOnDrop(Arc::clone(&gate));
+
         // A real progressive JPEG (SOF2) — the only coding mode where jpeg-decoder
         // ever offloaded to the global rayon pool. Generated with PIL:
         // Image.new('RGB',(64,40),(200,30,90)).save(p,'JPEG',progressive=True,quality=85)
@@ -243,7 +256,7 @@ mod tests {
             .expect("make_thumbnail wedged behind the saturated global rayon pool");
         assert!(out.is_ok());
 
-        gate.wait(); // release the global pool for the rest of the suite
+        drop(release); // release the global pool for the rest of the suite
         worker.join().unwrap(); // decode already finished; join is cleanup
     }
 }

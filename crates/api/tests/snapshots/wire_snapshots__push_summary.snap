@@ -1,0 +1,19 @@
+---
+source: crates/api/tests/wire_snapshots.rs
+expression: "PushSummary\n{\n    repo: \"ptr\".into(), pushed: 132, failed: 1, skipped: 12, errors:\n    vec![PushRowError\n    {\n        file: \"a\".repeat(64), tag: \"meme:bad\".into(), message:\n        \"repo rejected submission (400): tag too long\".into(),\n    }], errors_truncated: 0, aborted: false,\n}"
+---
+{
+  "repo": "ptr",
+  "pushed": 132,
+  "failed": 1,
+  "skipped": 12,
+  "errors": [
+    {
+      "file": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "tag": "meme:bad",
+      "message": "repo rejected submission (400): tag too long"
+    }
+  ],
+  "errors_truncated": 0,
+  "aborted": false
+}

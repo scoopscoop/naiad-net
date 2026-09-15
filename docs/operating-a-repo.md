@@ -730,13 +730,25 @@ max_query_bits = 256                 # 256 allows exact-hash queries
   clamped into `[8, max_query_bits]` at startup, so it can never exceed the
   ceiling or fall below the hard minimum.
 
-  **Advertised to clients (#179).** Since v0.2.73, `min_query_bits` is included
-  in the `/repo/caps` response when a snapshot backend is configured. Clients
-  whose privacy ceiling (`[privacy].max_query_bits`, or `[[repos]].max_query_bits`
-  per repo) is below the floor will clamp their query width UP to the floor
-  rather than 400ing — the pull succeeds, and the user sees a one-time toast
-  explaining the concession. Cross-reference: `min_query_bits` (enforcement, #175)
-  ↔ `/repo/caps` `min_query_bits` field (advertisement, #179).
+  **Advertised to clients (#179, revised by #300).** Since v0.2.73,
+  `min_query_bits` is included in the `/repo/caps` response when a snapshot
+  backend is configured, so a client learns the floor from the handshake instead
+  of discovering it through a 400. A client whose privacy ceiling
+  (`[privacy].max_query_bits`, or `[[repos]].max_query_bits` per repo) is at or
+  above your floor pulls normally.
+
+  A client whose ceiling is *below* your floor does **not** widen its query to
+  meet you. Until v0.3.130 it did, which meant a repo advertising
+  `min_query_bits = 256` could make a client hand over exact hashes; the client's
+  ceiling is now absolute (ADR 0001 §8) and no advertised value can raise it.
+  Such a client sends no SHA-256 query at all and tells its user which width you
+  require, so they can decide whether to raise their ceiling for you — a pull that
+  needed that leg fails, rather than quietly revealing more than its user allowed.
+  Keep
+  the floor no higher than the scan cost actually demands: a floor above the
+  default client ceiling of 24 makes every default-configured client refuse.
+  Cross-reference: `min_query_bits` (enforcement, #175) ↔ `/repo/caps`
+  `min_query_bits` field (advertisement, #179) ↔ client-side refusal (#300).
 - **Push is unavailable.** A submit aimed at the SHA-256 domain returns an
   explicit "push not available in snapshot mode" error. A static snapshot is by
   definition more than two weeks behind the PTR head, and Hydrus rejects
@@ -800,7 +812,10 @@ mirror, set `[bridge] min_query_bits = 16` (env
 `NAIAD_REPO_BRIDGE_MIN_QUERY_BITS`): sub-floor queries get a fast `400` instead of
 a doomed coarse scan, the floor is advertised in `/repo/caps`, and the advised
 bucket width is lifted to at least the floor so a client that follows the advice
-never sends a below-floor request. Blake3-native repos are unaffected (no floor).
+never sends a below-floor request. A client whose privacy ceiling is below your
+floor sends no sha256 query at all rather than widening past that ceiling (#300, above),
+so keep the floor at or under the default client ceiling of 24.
+Blake3-native repos are unaffected (no floor).
 `max_query_bits` remains a snapshot-mode ceiling and is inert in mirror mode.
 The `serve_hint` a mirror repo advertises is the raw per-bucket latency EWMA with
 no `hint_bits` normalisation (snapshot repos normalise; mirror repos do not),
@@ -1629,6 +1644,6 @@ bucket-width campaign #170 → sync telegraphing
 
 Want the user side of this — pulling, submitting, reporting from a client?
 That's in [quickstart.md](quickstart.md) §5. Want the *why* behind the privacy
-design? See [ADR 0001](adr/0001-query-privacy-k-anonymity-buckets.md). Want the
+design? See ADR 0001. Want the
 report/moderation design in full? See
-[ADR 0015](adr/0015-reports-and-moderation.md).
+ADR 0015.

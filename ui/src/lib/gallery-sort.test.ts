@@ -2,11 +2,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FileDto } from './types';
 import {
   DEFAULT_SORT,
+  SORT_DIM_MIN_FILES,
   SORT_KEY,
   defaultDirection,
   loadSort,
   nextSort,
   saveSort,
+  shouldDimForSort,
   sortFiles,
   sortFilesCached,
 } from './gallery-sort';
@@ -111,6 +113,33 @@ describe('gallery sort', () => {
     ]);
   });
 
+  it('orders names identically to the old per-call localeCompare form (collator caching #perf)', () => {
+    // Mixed fixture: case variants, numeric-aware ("file2" before "file10"),
+    // accented letters, and an exact tie — covers every localeCompare
+    // option in play (sensitivity: 'base', numeric: true).
+    const rawNames = [
+      'file10.png',
+      'file2.png',
+      'Zebra.png',
+      'apple.png',
+      'Apple.png',
+      'café.png',
+      'cafe.png',
+      'resume.png',
+      'résumé.png',
+      'BANANA.png',
+      'banana.png',
+      'file1.png',
+    ];
+    const input = rawNames.map((n, i) => file(n, { path: `/lib/dup-${i}/${n}` }));
+
+    const expected = [...rawNames].sort((a, b) =>
+      a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true }),
+    );
+
+    expect(names(sortFiles(input, { key: 'name', direction: 'asc' }))).toEqual(expected);
+  });
+
   it('sorts size numerically', () => {
     const input = [file('small.png', { size: 1 }), file('big.png', { size: 10 })];
     expect(names(sortFiles(input, { key: 'size', direction: 'desc' }))).toEqual([
@@ -145,6 +174,32 @@ describe('gallery sort', () => {
     const sorted = sortFiles(input, { key: 'name', direction: 'asc' });
     expect(names(sorted)).toEqual(['a.png', 'b.png']);
     expect(names(input)).toEqual(['b.png', 'a.png']);
+  });
+
+  it('returns the same row object references as the input, not clones', () => {
+    const input = [file('b.png'), file('a.png'), file('c.png')];
+    const sorted = sortFiles(input, { key: 'name', direction: 'asc' });
+    expect(sorted).toHaveLength(input.length);
+    for (const row of sorted) {
+      expect(input).toContain(row); // reference identity, not just deep equality
+    }
+    expect(sorted[0]).toBe(input[1]); // a.png
+    expect(sorted[1]).toBe(input[0]); // b.png
+    expect(sorted[2]).toBe(input[2]); // c.png
+  });
+
+  it('keeps input order among rows that tie on every compared field', () => {
+    // Same size on all three — nothing left to break the tie on, so a
+    // stable sort must preserve the original relative order.
+    const input = [
+      file('same.png', { size: 5 }),
+      file('same.png', { size: 5 }),
+      file('same.png', { size: 5 }),
+    ];
+    const sorted = sortFiles(input, { key: 'size', direction: 'asc' });
+    expect(sorted[0]).toBe(input[0]);
+    expect(sorted[1]).toBe(input[1]);
+    expect(sorted[2]).toBe(input[2]);
   });
 });
 
@@ -228,5 +283,16 @@ describe('sortFilesCached', () => {
     sortFilesCached(b, sort);
     // Coming back to `a` with the same sort is still a hit.
     expect(sortFilesCached(a, sort)).toBe(sortedA);
+  });
+});
+
+describe('shouldDimForSort', () => {
+  it('does not dim a gallery that sorts inside a frame', () => {
+    expect(shouldDimForSort(0)).toBe(false);
+    expect(shouldDimForSort(SORT_DIM_MIN_FILES - 1)).toBe(false);
+  });
+  it('dims at and above the threshold', () => {
+    expect(shouldDimForSort(SORT_DIM_MIN_FILES)).toBe(true);
+    expect(shouldDimForSort(100_000)).toBe(true);
   });
 });

@@ -22,6 +22,7 @@
     "allow-daemon-state",
     "allow-load-view-state",
     "allow-save-inspector-collapsed",
-    "allow-save-tile"
+    "allow-save-tile",
+    "allow-set-taskbar-progress"
   ]
 }

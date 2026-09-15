@@ -1,7 +1,10 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { scanStream, listRoots, removeRoot } from '../lib/api';
   import type { ScanSummary, ScanError } from '../lib/types';
   import { activity, type JobHandle } from '../lib/activity.svelte';
+  import { trapFocus, focusOnMount } from '../lib/focus-trap';
+  import { modals, modalLayer } from '../lib/modal-stack.svelte';
   import Spinner from './Spinner.svelte';
 
   interface Props {
@@ -38,7 +41,8 @@
     try {
       roots = await listRoots();
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      console.warn('refreshRoots failed', e);
+      errorMsg = "Couldn't load your watched folders. Try again in a moment.";
     }
   }
 
@@ -50,7 +54,8 @@
     } catch (e) {
       // A denied capability or missing IPC bridge rejects here; surface it
       // instead of failing silently (the path field still works as a fallback).
-      errorMsg = e instanceof Error ? e.message : String(e);
+      console.warn('folder picker failed', e);
+      errorMsg = "Couldn't open the folder picker. Type the path instead.";
     }
   }
 
@@ -94,7 +99,7 @@
       },
       onError: (message) => {
         job?.fail(message);
-        errorMsg = message;
+        errorMsg = "Couldn't scan this folder. Check the daemon is running, then try again.";
       },
     });
   }
@@ -106,7 +111,15 @@
    *  the one awaiting the user's keep/hide decision. */
   let removingRoot = $state<string | null>(null);
 
-  function askRemove(root: string) {
+  /** The remove button that opened the confirmation; focus goes back to it when
+   *  the dialog closes (#307). */
+  let confirmTrigger: HTMLElement | null = null;
+  /** The section root, focused as a fallback when the trigger is gone — after a
+   *  confirmed removal its row no longer exists. Focus must land somewhere
+   *  inside the Settings modal, not on <body>. */
+  let sectionEl = $state<HTMLElement | null>(null);
+
+  function askRemove(root: string, trigger: HTMLElement | null) {
     // The buttons are only `aria-disabled` — so the row the user activated keeps
     // focus while its own removal runs — which means the click still lands. A
     // rejected action must never be silent, so say why no dialog opened.
@@ -114,12 +127,29 @@
       errorMsg = 'Another folder is still being removed. Try again in a moment.';
       return;
     }
+    confirmTrigger = trigger;
     pendingRoot = root;
+  }
+
+  /** Close the confirmation and hand focus back to the control that opened it,
+   *  returning that control so a caller can check on it later. Guarded on
+   *  `document.contains`: a confirmed removal takes the triggering row away. */
+  function releaseConfirm(): HTMLElement | null {
+    pendingRoot = null;
+    const back = confirmTrigger;
+    confirmTrigger = null;
+    if (back && document.contains(back)) back.focus();
+    else sectionEl?.focus();
+    return back;
   }
 
   async function confirmRemove(hide: boolean) {
     const target = pendingRoot;
-    pendingRoot = null;
+    // Focus goes straight back to the remove button, which stays on screen with
+    // a spinner for the length of the request (that is why it is only
+    // `aria-disabled`). Its row disappears once `refreshRoots` lands, so the
+    // fallback below catches focus rather than letting it drop to <body>.
+    const back = releaseConfirm();
     if (!target) return;
     errorMsg = null;
     removingRoot = target;
@@ -129,9 +159,14 @@
       onsaved?.();
       onremoved?.(); // re-fetch the grid so hidden files drop out
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      console.warn('removeRoot failed', e);
+      errorMsg = "Couldn't stop watching this folder. It may already be gone: refresh and try again.";
     } finally {
       removingRoot = null;
+      // After the list re-renders: if the row (and its button) is gone, focus
+      // has nowhere to sit, so park it on the section.
+      await tick();
+      if (back && !document.contains(back)) sectionEl?.focus();
     }
   }
 
@@ -140,7 +175,20 @@
   refreshRoots();
 </script>
 
-<div class="folders">
+<!-- Escape is claimed on `window`, like the Settings panel's, and gated on this
+     confirmation being the innermost layer so the two never both fire: closing
+     the confirmation must leave Settings open (#307). -->
+<svelte:window
+  onkeydown={(e) => {
+    if (pendingRoot === null || e.key !== 'Escape' || !modals.isTop('folder-remove')) return;
+    e.preventDefault();
+    releaseConfirm();
+  }}
+/>
+
+<!-- tabindex="-1" makes this a focus destination without adding a tab stop:
+     `[tabindex="-1"]` is excluded from the focus trap's tabbable set. -->
+<div class="folders" tabindex="-1" bind:this={sectionEl}>
   <div class="pick">
     {#if isTauri}
       <button type="button" onclick={choose}>Choose folder</button>
@@ -193,7 +241,7 @@
               aria-disabled={removingRoot !== null}
               aria-busy={root === removingRoot}
               aria-label={root === removingRoot ? `removing ${root}` : `stop watching ${root}`}
-              onclick={() => askRemove(root)}
+              onclick={(e) => askRemove(root, e.currentTarget)}
             >
               {#if root === removingRoot}<Spinner size={12} />{:else}×{/if}
             </button>
@@ -205,19 +253,30 @@
 
   {#if pendingRoot}
     <div class="confirm-backdrop"></div>
-    <div class="confirm" role="dialog" aria-modal="true" aria-label="stop watching folder">
+    <!-- Nested inside the Settings modal: it registers its own layer so it owns
+         Escape and its own focus trap so Tab cannot reach the folder rows
+         behind it (#307). -->
+    <div
+      class="confirm"
+      role="dialog"
+      aria-modal="true"
+      aria-label="stop watching folder"
+      tabindex="-1"
+      use:trapFocus
+      use:modalLayer={'folder-remove'}
+    >
       <p class="title">Stop watching this folder?</p>
       <p class="path">{pendingRoot}</p>
       <p class="body">This stops live-watching. Your files are <b>NOT deleted</b>.</p>
       <ul class="choices">
-        <li><b>Keep files</b> — they stay in your library and gallery.</li>
+        <li><b>Keep files</b>: they stay in your library.</li>
         <li>
           <b>Hide files</b> — they disappear from the gallery (marked missing). Nothing is deleted;
           a re-scan brings them back.
         </li>
       </ul>
       <div class="actions">
-        <button type="button" onclick={() => (pendingRoot = null)}>Cancel</button>
+        <button type="button" use:focusOnMount onclick={releaseConfirm}>Cancel</button>
         <button type="button" onclick={() => confirmRemove(false)}>Keep files</button>
         <button type="button" class="primary" onclick={() => confirmRemove(true)}>Hide files</button>
       </div>
@@ -419,6 +478,9 @@
     font: 500 11.5px/1.4 var(--mono);
     color: var(--text-mute);
   }
+  /* Consequence copy, not a ghost control: it reads at text-mute like the
+     .body line above it. Faint here was 3.01:1 on the panel at 11px, which
+     made the one explanation of what each button does hard to read (#315). */
   .confirm .choices {
     margin: 0;
     padding-left: 16px;
@@ -426,7 +488,7 @@
     flex-direction: column;
     gap: 4px;
     font: 500 11px/1.4 var(--mono);
-    color: var(--text-faint);
+    color: var(--text-mute);
   }
   .confirm .actions {
     display: flex;

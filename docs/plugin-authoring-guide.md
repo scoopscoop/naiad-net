@@ -3,7 +3,7 @@
 A guide to writing external plugins for Naiad. Covers everything from directory
 layout to the wire protocol to a minimal walkthrough. For the full design
 rationale, see the
-[External Plugin System Design spec](superpowers/specs/2026-08-23-external-plugin-system-design.md).
+External Plugin System Design spec.
 
 ---
 
@@ -175,6 +175,7 @@ description   = "Minimum post score to include tags from."
 | `origin` | yes¹ | Origin string the daemon stamps on tags from this plugin. ≤128 UTF-8 bytes, non-blank, no control chars (ADR 0026). |
 | `origins` | no | Array of origin strings for multi-source plugins (e.g. `["danbooru","gelbooru"]`). Per-tag origin hints from `tags_for` are accepted only if they appear in this set; others fall back to the manifest default. |
 | `needs` | no | Array of extra data tokens the daemon must supply before each `tags_for` call. Currently recognized values are `"md5"` and `"filename"` (see below). Omit or leave empty for standard hash-only lookups. |
+| `generated` | no | Set `true` when this plugin's tags are model/inference output rather than a lookup. Naiad leaves generated services unticked by default when pushing tags to a repo. Absent = `false` = scraped. |
 
 ¹ At least one of `origin` or `origins` is required. A plugin may declare
 `origins` alone (as the bundled booru plugin does); the first entry then acts as
@@ -669,6 +670,20 @@ Every discovered plugin appears in **Settings → Plugins** as a card showing it
 kind and process state. External plugins get a settings form generated from this
 schema (per-field save, server-side validation); secrets are edited in plaintext.
 
+A failed save is reported by what actually failed: a `400` shows the daemon's own
+validation message under the row (write a specific `msg` — the user reads it
+verbatim), a `404` says the plugin is no longer registered, anything else asks
+for a retry, and a request that never reached the daemon reports connectivity.
+For a `secret = true` setting the daemon's body is never relayed to the panel,
+so a rejected key cannot be echoed back on screen.
+
+The field stays editable while its write is in flight, and the user's typing
+always wins: after a successful save the row is re-read from the daemon, but the
+stored value only replaces the field when it still holds exactly what was
+submitted. Keep that in mind when normalising a value on write — a trim or a
+canonical form is reflected back into an untouched field, and silently dropped
+when the user has already moved on.
+
 ### CLI
 
 ```sh
@@ -720,6 +735,14 @@ reaches the database.
 **Multi-source plugins** (e.g. a tagger that queries both danbooru and
 gelbooru) should declare `origins = ["danbooru", "gelbooru"]` in the manifest.
 The daemon creates one dedicated local service per `(plugin_id, origin)` pair.
+
+**Generated vs scraped.** `[plugin].generated` does not change stamping at all —
+it changes what Naiad does with the stamped origin when the user pushes tags to
+a repo (#292): every origin this plugin declares is treated as model output and
+left unticked in the push dialog by default, while a scraped origin (the
+default, and every bundled plugin) is ticked. Both are honest to publish —
+origin is asserted, not proven (ADR 0026) — but only one should leave by
+default.
 
 ---
 
@@ -1036,4 +1059,4 @@ sandboxing and network allowlists are future manifest-declared, host-enforced
 policy — the protocol does not need to change to add them.
 
 For the full security rationale see the
-[design spec §Security](superpowers/specs/2026-08-23-external-plugin-system-design.md#security--trust-model).
+design spec §Security.

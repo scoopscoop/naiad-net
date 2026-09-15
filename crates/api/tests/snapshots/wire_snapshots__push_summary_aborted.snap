@@ -1,0 +1,13 @@
+---
+source: crates/api/tests/wire_snapshots.rs
+expression: "PushSummary\n{\n    repo: \"ptr\".into(), pushed: 128, failed: 10, skipped: 0, errors: vec![],\n    errors_truncated: 0, aborted: true,\n}"
+---
+{
+  "repo": "ptr",
+  "pushed": 128,
+  "failed": 10,
+  "skipped": 0,
+  "errors": [],
+  "errors_truncated": 0,
+  "aborted": true
+}

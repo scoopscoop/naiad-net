@@ -187,6 +187,54 @@ async fn rejects_non_loopback_host_header() {
 }
 
 #[tokio::test]
+async fn manual_tag_batch_is_local_normalized_and_idempotent() {
+    let (state, _f, _t) = state_with_two_files();
+    let (_, body) = get(&state, "/api/search?q=").await;
+    let files: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    let hashes: Vec<&str> = files.iter().map(|f| f["hash"].as_str().unwrap()).collect();
+    let request =
+        json!({ "hashes": [hashes[0], hashes[1], hashes[0]], "tag": "Creator: Nintendo" });
+    let (status, body) = post(&state, "/api/tags/add-batch", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let summary: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        summary,
+        json!({ "files": 2, "added": 2, "tag": "creator:nintendo" })
+    );
+    let (status, body) = post(&state, "/api/tags/add-batch", request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["added"], 0);
+    for hash in hashes {
+        let (_, body) = get(&state, &format!("/api/tags/raw?file={hash}")).await;
+        let rows: Vec<Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["tag"], "creator:nintendo");
+        assert_eq!(rows[0]["service"], "my tags");
+    }
+}
+
+#[tokio::test]
+async fn manual_tag_batch_rejects_invalid_input_before_writing() {
+    let (state, _f, _t) = state_with_two_files();
+    let hash = hash_of_a(&state).await;
+    for request in [
+        json!({ "hashes": [hash], "tag": " " }),
+        json!({ "hashes": [], "tag": "test:bulk" }),
+        json!({ "hashes": [hash, "unknown"], "tag": "test:bulk" }),
+        json!({ "hashes": [hash, "f".repeat(64)], "tag": "test:bulk" }),
+        json!({ "hashes": vec![hash.clone(); 257], "tag": "test:bulk" }),
+    ] {
+        let (status, _) = post(&state, "/api/tags/add-batch", request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (_, body) = get(&state, &format!("/api/tags/raw?file={hash}")).await;
+        assert_eq!(
+            serde_json::from_slice::<Vec<Value>>(&body).unwrap().len(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
 async fn tag_add_list_remove_round_trip() {
     let (state, _f, _t) = state_with_two_files();
     let hash = hash_of_a(&state).await;

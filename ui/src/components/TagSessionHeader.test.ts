@@ -435,3 +435,41 @@ describe('TagSessionHeader reconnect indicator', () => {
     expect(container.querySelector('.count')?.textContent).toContain('40/100');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Apply CTA progress (audit: tagger apply was a static "Applying…" label for
+// its whole duration; the CTA now shows a file count while the write is
+// in flight).
+// ---------------------------------------------------------------------------
+
+describe('TagSessionHeader apply CTA progress', () => {
+  it('shows "Apply N tags" before a write starts', () => {
+    const { getByText } = render(TagSessionHeader, {
+      props: props({ acceptedCount: 42 }),
+    });
+    expect(getByText('Apply 42 tags')).toBeTruthy();
+  });
+
+  it('shows a bare "Applying…" while applyingTotal is not yet known', () => {
+    const { getByText } = render(TagSessionHeader, {
+      props: props({ applying: true, applyingDone: 0, applyingTotal: 0 }),
+    });
+    expect(getByText('Applying…')).toBeTruthy();
+  });
+
+  it('shows "Applying… N/M files" once the write total is known', () => {
+    const { getByText } = render(TagSessionHeader, {
+      props: props({ applying: true, applyingDone: 3, applyingTotal: 10 }),
+    });
+    expect(getByText('Applying… 3/10 files')).toBeTruthy();
+  });
+
+  it('updates the count as more of the write settles', async () => {
+    const { getByText, rerender } = render(TagSessionHeader, {
+      props: props({ applying: true, applyingDone: 0, applyingTotal: 10 }),
+    });
+    expect(getByText('Applying… 0/10 files')).toBeTruthy();
+    await rerender(props({ applying: true, applyingDone: 10, applyingTotal: 10 }));
+    expect(getByText('Applying… 10/10 files')).toBeTruthy();
+  });
+});

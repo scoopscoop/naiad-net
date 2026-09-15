@@ -55,6 +55,12 @@ impl BridgeRelationSink<'_> {
         }
         self.applied += self.repo.apply_bridge_relations(&self.buf)?;
         self.buf.clear();
+        tracing::info!(
+            target: "bridge",
+            streamed = self.streamed,
+            applied = self.applied,
+            "seed: relations chunk flushed"
+        );
         Ok(())
     }
 }
@@ -391,12 +397,14 @@ pub fn run(
     if state.get_flag("seed_phase_defs")?.as_deref() == Some("done") {
         tracing::info!("seed: phase defs already done, skipping");
     } else {
-        tracing::info!(svc, "seed: phase defs starting");
+        tracing::info!(target: "bridge", svc, "seed: phase defs starting");
 
         // Hash map: stream in CHUNK_SIZE batches to avoid loading ~54M rows into RAM.
         let mut hash_buf: Vec<(u64, String)> = Vec::with_capacity(CHUNK_SIZE);
         let mut hash_flush_err: Option<anyhow::Error> = None;
         let mut hash_total: u64 = 0;
+        let mut hash_log_instant = Instant::now();
+        let mut hash_log_at_last: u64 = 0;
 
         let hash_stream = hydrus.stream_ptr_hash_id_map(svc, &mut |id, sha| {
             if hash_flush_err.is_some() {
@@ -409,6 +417,21 @@ pub fn run(
                     hash_flush_err = Some(e);
                     return false;
                 }
+                let elapsed_secs = hash_log_instant.elapsed().as_secs_f64();
+                let rows_since = hash_total - hash_log_at_last;
+                let rows_per_sec = if elapsed_secs > 0.0 {
+                    (rows_since as f64 / elapsed_secs) as u64
+                } else {
+                    0
+                };
+                tracing::info!(
+                    target: "bridge",
+                    hash_total,
+                    rows_per_sec,
+                    "seed: defs hashes chunk imported"
+                );
+                hash_log_instant = Instant::now();
+                hash_log_at_last = hash_total;
             }
             true
         });
@@ -421,16 +444,20 @@ pub fn run(
                 .insert_defs_hashes(&hash_buf)
                 .context("inserting final defs_hashes chunk")?;
         }
-        tracing::info!(hash_total, "seed: defs hashes imported");
+        tracing::info!(target: "bridge", hash_total, "seed: defs hashes imported");
 
         // Tag map: ~53M rows at full PTR scale (measured 52,996,539 on the
         // 2026-07 snapshot; 2-3+ GB collected). Tolerated for the retiring
         // mirror seed; the #207 sidecar seed must stream instead (spec F5).
+        // Not chunked: `repository_tag_id_map` returns the whole map from a
+        // single query, so there is no chunk boundary to tick between the
+        // start line below and `insert_defs_tags` returning.
+        tracing::info!(target: "bridge", "seed: loading tag id map");
         let tags = hydrus.repository_tag_id_map(svc)?;
-        tracing::info!(tag_count = tags.len(), "seed: importing tag id map");
+        tracing::info!(target: "bridge", tag_count = tags.len(), "seed: importing tag id map");
         state.insert_defs_tags(&tags)?;
 
-        tracing::info!("seed: phase defs complete");
+        tracing::info!(target: "bridge", "seed: phase defs complete");
         state.set_flag("seed_phase_defs", "done")?;
     }
 
@@ -456,7 +483,7 @@ pub fn run(
     if state.get_flag("seed_phase_relations")?.as_deref() == Some("done") {
         tracing::info!("seed: phase relations already done, skipping");
     } else {
-        tracing::info!(svc, "seed: phase relations starting");
+        tracing::info!(target: "bridge", svc, "seed: phase relations starting");
         let plugin = HydrusPlugin::new(snapshot_dir.to_path_buf(), vec![svc]);
         let mut sink = BridgeRelationSink {
             repo,
@@ -584,7 +611,11 @@ pub fn seed_relations(
             }
         }
     };
-    tracing::info!(svc, "seed-relations: starting standalone relation backfill");
+    tracing::info!(
+        target: "bridge",
+        svc,
+        "seed-relations: starting standalone relation backfill"
+    );
     let plugin = HydrusPlugin::new(snapshot_dir.to_path_buf(), vec![svc]);
     let mut sink = BridgeRelationSink {
         repo,

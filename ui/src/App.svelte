@@ -1,16 +1,20 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import type { FileDto, ScanSummary } from './lib/types';
-  import { getGallerySort, listRoots, search, setGallerySort } from './lib/api';
+  import { getGallerySort, listRepos, listRoots, search, setGallerySort } from './lib/api';
   import { quoteTagForQuery } from './lib/completion';
+  import { classifySearchFailure, staleResultsLabel } from './lib/search-failure';
   import { runPullTags } from './lib/pull-runner';
   import { pullFailure } from './lib/pull-failure.svelte';
-  import { DEFAULT_SORT, saveSort, sortFilesCached } from './lib/gallery-sort';
+  import { DEFAULT_SORT, saveSort, shouldDimForSort, sortFilesCached, type GallerySort } from './lib/gallery-sort';
+  import { afterPaint } from './lib/after-paint';
   import { matchHotkey, type HotkeyAction } from './lib/hotkeys';
+  import { modals } from './lib/modal-stack.svelte';
   import { focusSearch } from './lib/search-focus';
   import { selectedSubset, type SelectionState } from './lib/selection';
   import { view } from './lib/settings.svelte';
   import { tabs, type GalleryTab } from './lib/tabs.svelte';
+  import { savedSearches } from './lib/saved-searches.svelte';
   import { thumbQueue, THUMB_LANES, THUMB_LANES_COVERED } from './lib/thumb-queue';
   import { createPending, type Pending } from './lib/pending.svelte';
   import { catchup } from './lib/catchup.svelte';
@@ -24,11 +28,18 @@
   import ContextMenu from './components/ContextMenu.svelte';
   import TagRelationsPopover from './components/TagRelationsPopover.svelte';
   import PullFailureModal from './components/PullFailureModal.svelte';
+  import PushDialog from './components/PushDialog.svelte';
   import CloseSessionConfirmModal from './components/CloseSessionConfirmModal.svelte';
   import TagSession from './components/TagSession.svelte';
 
   let error = $state<string | null>(null);
   let quickLook = $state(false);
+  /** Session-only rail visibility toggle; Ctrl+B flips this. Not persisted. */
+  let railHidden = $state(false);
+  /** True only while a re-sort is being painted-then-run. Deliberately NOT
+   *  `tab.loading`: that flag is owned by the search Pending refcount, and a
+   *  sort finishing mid-search would clear the search dim. */
+  let sorting = $state(false);
   let notice = $state<string | null>(null);
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -75,6 +86,16 @@
     return hash ? (sortedFilesIndexMap.get(hash) ?? -1) : -1;
   });
 
+  /** Label for rows left on screen by a failed search, or null when the grid
+   *  really is showing the current query's results (#311). Read off the active
+   *  gallery only: behind a detail or tag-session tab the grid is covered, and
+   *  a strip about it would be chrome for something nobody can see. */
+  const staleResults = $derived.by(() => {
+    const g = tabs.activeGallery;
+    if (!g || g.failure === null || g.files.length === 0) return null;
+    return staleResultsLabel(g.files.length, g.resultsQuery);
+  });
+
   // Per-tab request bookkeeping. A tab may have several searches in flight —
   // a fast one can land before a slow earlier one — so each response checks it
   // is still the latest before writing. Without this the grid can end up
@@ -111,6 +132,8 @@
       const target = tabs.list.find((t) => t.id === tab.id);
       if (target?.kind !== 'gallery') return;
       target.files = res;
+      target.resultsQuery = q;
+      target.failure = null;
       // New results invalidate any selection made over the old ones.
       target.selected = new Set();
       target.anchor = null;
@@ -118,11 +141,45 @@
       if (tabs.activeId === target.id) error = null;
     } catch (e) {
       if (searchSeq.get(tab.id) !== seq) return;
-      if (tabs.activeId === tab.id) error = e instanceof Error ? e.message : String(e);
+      console.warn('search failed', e);
+      // A rejected query and a dropped connection need different remedies, and
+      // the daemon's 400 body says exactly what was wrong with the query (#311).
+      const failure = classifySearchFailure(e);
+      const target = tabs.list.find((t) => t.id === tab.id);
+      // The previous rows stay — dropping them would be worse — but the tab
+      // records that they belong to `resultsQuery`, not to the query that just
+      // failed, so nothing on screen presents them as its results.
+      if (target?.kind === 'gallery') target.failure = failure.message;
+      if (tabs.activeId === tab.id) error = failure.message;
     } finally {
       // Refcounted: end() for a stale request decrements, but the flag only
       // clears once the latest one has landed too.
       pending.end();
+    }
+  }
+
+  /** Apply a new sort with the grid visibly inert first. `sortFilesCached` runs
+   *  synchronously inside the render that `g.sort = s` triggers and takes ~1s at
+   *  100k files, so the dim must be on screen before it starts — nothing paints
+   *  during it (CLAUDE.md: long work must never look idle). */
+  async function applySort(g: GalleryTab, s: GallerySort) {
+    sortChangedThisSession = true;
+    saveSort(s);
+    void setGallerySort(s).catch(() => {
+      // Keep the in-memory/local fallback; the next sort change retries.
+    });
+    if (!shouldDimForSort(g.files.length)) {
+      g.sort = s;
+      return;
+    }
+    sorting = true;
+    try {
+      await tick();
+      await afterPaint();
+      g.sort = s;
+      await tick();
+    } finally {
+      sorting = false;
     }
   }
 
@@ -135,8 +192,9 @@
   async function copyText(text: string) {
     try {
       await navigator.clipboard.writeText(text);
-    } catch {
-      error = 'copy to clipboard failed';
+    } catch (e) {
+      console.warn('clipboard write failed', e);
+      error = "Couldn't copy to clipboard. Try again.";
     }
   }
 
@@ -162,6 +220,20 @@
   // Re-fetch watched roots; failed fetch → treat as none so empty state doesn't wedge (#52).
   function refreshRoots() {
     listRoots().then((r) => { roots = r; }).catch(() => { roots = []; });
+  }
+
+  // #292: the attached subscribed repos, for the push menus and dialog.
+  // Detached rows (#240) have no URL and nothing to push to, so they are
+  // filtered out before any menu is built. Fetched at startup and re-fetched
+  // whenever SettingsPanel reports the attached set changed (#298), so a repo
+  // subscribed or detached mid-session shows up without a restart.
+  let repos = $state<string[]>([]);
+  let pushTargets = $state<string[] | null>(null);
+
+  function refreshRepos() {
+    listRepos()
+      .then((r) => { repos = r.filter((x) => !x.detached).map((x) => x.name); })
+      .catch(() => { repos = []; });
   }
 
   function onimported(summary: ScanSummary) {
@@ -338,6 +410,13 @@
           setNotice('Select or focus files to tag first');
         }
       }
+    } else if (action.kind === 'toggle-rail') {
+      railHidden = !railHidden;
+    } else if (action.kind === 'toggle-save') {
+      const q = tabs.activeGallery?.query ?? '';
+      void savedSearches.toggle(q).catch(() => {
+        error = "Couldn't save search. Try again.";
+      });
     }
   }
 
@@ -345,10 +424,13 @@
   // listener claims only browser-style tab chords and Escape.
   $effect(() => {
     function onKey(e: KeyboardEvent) {
-      // #228: the failure notice is modal; app hotkeys are inert until dismissed.
-      if (pullFailure.current !== null) return;
-      // Close-confirm modal is modal; hotkeys must not fire behind it.
-      if (tabs.pendingClose !== null) return;
+      // #307: any open modal layer owns the keyboard — gallery, tab and search
+      // shortcuts are inert behind it. This one check replaces the per-dialog
+      // guards that used to name `pullFailure` and `tabs.pendingClose` here and
+      // still missed Settings, whose Escape both closed the panel and cleared
+      // the selection behind it. Quick-look deliberately registers no layer:
+      // Escape and Space below are what dismiss it.
+      if (modals.blocked) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       const inEditable = tag === 'INPUT' || tag === 'TEXTAREA';
@@ -439,6 +521,7 @@
   // Initial load: every file into the starting gallery tab.
   refreshGalleries();
   refreshRoots();
+  refreshRepos();
 </script>
 
 <div class="app">
@@ -459,17 +542,19 @@
   </div>
 
   <div class="body">
-    <NavRail
-      activeQuery={tabs.activeGallery?.query ?? tabs.displayGallery?.query ?? ''}
-      onrun={(q) => {
-        const g = tabs.activeGallery ?? tabs.displayGallery;
-        if (g) {
-          tabs.activate(g.id);
-          runSearch(g, q);
-        }
-      }}
-      onerror={(m) => (error = m)}
-    />
+    {#if !railHidden}
+      <NavRail
+        activeQuery={tabs.activeGallery?.query ?? tabs.displayGallery?.query ?? ''}
+        onrun={(q) => {
+          const g = tabs.activeGallery ?? tabs.displayGallery;
+          if (g) {
+            tabs.activate(g.id);
+            runSearch(g, q);
+          }
+        }}
+        onerror={(m) => (error = m)}
+      />
+    {/if}
     <div class="center">
       <SearchBar
         count={sortedFiles.length}
@@ -487,21 +572,26 @@
         onzoom={(n) => (view.zoomLevel = n)}
         onsort={(s) => {
           const g = tabs.activeGallery;
-          if (g) {
-            sortChangedThisSession = true;
-            g.sort = s;
-            saveSort(s);
-            void setGallerySort(s).catch(() => {
-              // Keep the in-memory/local fallback value; the next successful
-              // sort change will retry DB persistence.
-            });
-          }
+          if (g) void applySort(g, s);
         }}
         onsearchtag={searchWithTag}
         {onimported}
         {onremoved}
         {onrescope}
+        onreposchanged={refreshRepos}
+        onerror={(m) => (error = m)}
       />
+      <!-- #311: a failed search keeps the previous rows on screen; this strip
+           names the query they belong to, so they are never read as the failed
+           query's results. It sits above the scroller rather than inside it —
+           the grid virtualizes from the scroll container's top and would
+           mis-window every tile if anything preceded it in the scroll flow. -->
+      {#if staleResults}
+        <div class="stale" role="status">
+          <span class="stale-dot" aria-hidden="true"></span>
+          {staleResults}
+        </div>
+      {/if}
       <div class="center-body">
         <!-- The grid stays mounted while a detail tab is open, hidden but with its
              layout and scroll intact, so closing the detail reveals existing DOM
@@ -512,7 +602,8 @@
         <div
           class="content"
           class:covered={tabs.activeDetail !== null || tabs.activeTagSession !== null}
-          class:loading={tabs.displayGallery?.loading ?? false}
+          class:loading={(tabs.displayGallery?.loading ?? false) || sorting}
+          class:sorting={sorting}
           data-scroll
           bind:this={contentEl}
         >
@@ -520,9 +611,19 @@
             {@const g = tabs.displayGallery}
             {#if !g.loading && sortedFiles.length === 0}
               <!-- Empty-state panel — only when gallery exists, not loading, and truly empty.
-                   The !loading guard prevents "no results" from flashing mid-fetch (#52). -->
-              {@const query = (g.query ?? '').trim()}
-              {#if query}
+                   The !loading guard prevents "no results" from flashing mid-fetch (#52).
+                   The query named here is the one the rows came from (#311): after a
+                   failed search `g.query` is the query that never ran, and claiming
+                   "no matches" for it would report a syntax error as an empty library. -->
+              {@const query = (g.resultsQuery ?? '').trim()}
+              {#if g.failure !== null}
+                <div class="empty-state">
+                  <p class="es-primary">search failed</p>
+                  <!-- The reason is the payload of this panel, so it takes the
+                       dim rung, not the faint one reserved for placeholders. -->
+                  <p class="es-reason">{g.failure}</p>
+                </div>
+              {:else if query}
                 <div class="empty-state">
                   <p class="es-primary">no matches for "{query}"</p>
                 </div>
@@ -562,6 +663,8 @@
                   if (fs.length > 0) tabs.openTagSession(fs);
                 }}
                 onpulltags={pullTagsForHashes}
+                {repos}
+                onpushtags={(hashes) => (pushTargets = hashes)}
                 oncopyhashes={(hashes) => copyText(hashes.join('\n'))}
                 oncopypaths={(paths) => copyText(paths.join('\n'))}
                 onselectall={() => { g.selected = new Set(sortedFiles.map((f) => f.hash)); g.anchor = null; }}
@@ -583,6 +686,7 @@
                 onerror={(m) => (error = m)}
                 position={{ index: tab.index, total: tab.files.length }}
                 onsearchtag={searchWithTag}
+                {repos}
               />
             </div>
           {/key}
@@ -609,6 +713,7 @@
       {narrowWindow}
       selectedHashes={[...(tabs.displayGallery?.selected ?? new Set())]}
       onsearchtag={searchWithTag}
+      {repos}
     />
   </div>
   <ContextMenu />
@@ -625,6 +730,26 @@
       onretry={pullFailure.retry
         ? () => { const r = pullFailure.retry; pullFailure.dismiss(); r?.(); }
         : undefined}
+    />
+  {/if}
+  {#if pushTargets}
+    <!-- `targets` is a plain local snapshot, not the reactive `pushTargets`
+         binding: PushDialog's confirm() calls `onclose` (nulling
+         `pushTargets`) BEFORE the push settles, so `onsettled` below — which
+         fires only once the stream completes — would otherwise always see
+         `pushTargets` as already null. Closing over this local instead keeps
+         the original hash list alive for the freshness check. -->
+    {@const targets = pushTargets}
+    <PushDialog
+      hashes={targets}
+      {repos}
+      onclose={() => (pushTargets = null)}
+      onsettled={(ok) => {
+        // §8.5: a selection push refreshes only when the file on screen is in
+        // the selection — the same freshness guard pull-remote uses.
+        const open = tabs.activeDetail?.file.hash;
+        if (ok && open && targets.includes(open)) refreshGalleries();
+      }}
     />
   {/if}
   {#if tabs.pendingClose !== null}
@@ -678,6 +803,11 @@
   .content.loading {
     opacity: 0.55;
     transition: opacity 120ms linear;
+  }
+  /* A synchronous re-sort blocks the main thread for up to a second, so the
+     120ms fade cannot run — snap straight to the dim for that case. */
+  .content.sorting {
+    transition: none;
   }
   .detail-pane {
     position: absolute;
@@ -750,5 +880,36 @@
     margin: 0;
     font: 500 11px/1.3 var(--mono);
     color: var(--text-faint);
+  }
+  .es-reason {
+    margin: 0;
+    max-width: 46ch;
+    font: 500 11px/1.4 var(--mono);
+    color: var(--text-dim);
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
+  /* #311 stale-results strip: butter, the "attention, not failure" voice — the
+     rows below are real results, they just answer the previous question. In
+     flow (not a toast) because it describes what is on screen for as long as it
+     is on screen, and it must not float over the grid it is annotating. */
+  .stale {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 14px;
+    background: color-mix(in srgb, var(--warn) 9%, var(--ink-800));
+    border-bottom: 1px solid color-mix(in srgb, var(--warn) 26%, var(--line));
+    color: var(--text-dim);
+    font: 500 11px/1.3 var(--mono);
+    overflow-wrap: anywhere;
+  }
+  .stale-dot {
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn);
   }
 </style>

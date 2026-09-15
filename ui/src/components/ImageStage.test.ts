@@ -196,6 +196,127 @@ describe('ImageStage load feedback', () => {
   });
 });
 
+describe('ImageStage elapsed-time cue', () => {
+  /** Stub fetch to never resolve — a stalled read, exactly the case the cue
+   *  exists for. */
+  function stubStalledFetch() {
+    vi.stubGlobal('fetch', vi.fn().mockReturnValue(new Promise<Response>(() => {})));
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function renderStage() {
+    return render(ImageStage, {
+      file, hasPrev: false, hasNext: false, onprev: noop, onnext: noop,
+    });
+  }
+
+  it('shows the spinner without the elapsed readout at 3s', async () => {
+    vi.useFakeTimers();
+    stubStalledFetch();
+
+    const { unmount } = renderStage();
+
+    // Past createPending's 150 ms delay, so the spinner is up, but under the
+    // 5 s elapsed-cue threshold.
+    await vi.advanceTimersByTimeAsync(3000);
+    flushSync();
+
+    expect(screen.getByRole('status')).toBeInTheDocument();
+    expect(screen.queryByText(/loading ·/)).toBeNull();
+
+    unmount();
+  });
+
+  it('shows "loading · 5s" once busy for 5s, ticking once a second', async () => {
+    vi.useFakeTimers();
+    stubStalledFetch();
+
+    const { unmount } = renderStage();
+
+    // The elapsed-cue clock starts once `loadPending.busy` flips true, which
+    // itself lags behind mount by createPending's 150 ms delay — so "5 s of
+    // busy" lands slightly past the 5000 ms mark of wall-clock test time.
+    // 5300 ms comfortably clears the 150 ms delay plus the once-a-second
+    // ticks (…, 4150, 5150) without reaching the next one (6150).
+    await vi.advanceTimersByTimeAsync(5300);
+    flushSync();
+
+    expect(screen.getByText('loading · 5s')).toBeInTheDocument();
+
+    // Keeps ticking once a second while still busy.
+    await vi.advanceTimersByTimeAsync(3000);
+    flushSync();
+    expect(screen.getByText('loading · 8s')).toBeInTheDocument();
+
+    unmount();
+  });
+
+  it('leaks no interval after unmount', async () => {
+    vi.useFakeTimers();
+    stubStalledFetch();
+
+    const { unmount } = renderStage();
+
+    await vi.advanceTimersByTimeAsync(5300);
+    flushSync();
+    expect(screen.getByText('loading · 5s')).toBeInTheDocument();
+
+    unmount();
+
+    // Every timer this component owns — the elapsed-cue interval included —
+    // must be torn down on unmount; none should still be armed.
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('resets the elapsed clock on an in-place file swap, even when busy never toggles false', async () => {
+    vi.useFakeTimers();
+    stubStalledFetch();
+
+    const { rerender, unmount } = renderStage();
+
+    // Swap to a new file at t=300ms: past createPending's 150 ms show-delay
+    // (the spinner is up) but still well inside its 300 ms hold window, so
+    // the superseded cycle's onLoadEnd + the new cycle's onLoadStart land
+    // back-to-back without `loadPending.busy` ever dipping to false. This is
+    // exactly the case an effect keyed on `busy` alone can't catch — only
+    // reading `file.hash` forces it to restart the clock at the swap.
+    await vi.advanceTimersByTimeAsync(300);
+    flushSync();
+    expect(screen.getByRole('status')).toBeInTheDocument();
+    expect(screen.queryByText(/loading ·/)).toBeNull();
+
+    await rerender({
+      file: { ...file, hash: 'xyz', name: 'b.png' },
+      hasPrev: false, hasNext: false, onprev: noop, onnext: noop,
+    });
+    flushSync();
+
+    // Busy stayed continuously true straight through the swap — no flicker.
+    expect(screen.getByRole('status')).toBeInTheDocument();
+
+    // t≈5.2s: 5s past file A's original busy-start (t=150ms) — where an
+    // effect keyed only on `busy` would wrongly show the cue, since its
+    // interval never restarted — but under 5s of file B's OWN load (which
+    // only began at the t=300ms swap). The cue must stay hidden here.
+    await vi.advanceTimersByTimeAsync(4900); // total ~5200ms
+    flushSync();
+    expect(screen.queryByText(/loading ·/)).toBeNull();
+
+    // t≈5.4s: now genuinely 5s past file B's own swap-in (300 + 5000). The
+    // cue appears, counting file B's time, not file A's.
+    await vi.advanceTimersByTimeAsync(200); // total ~5400ms
+    flushSync();
+    expect(screen.getByText('loading · 5s')).toBeInTheDocument();
+
+    unmount();
+  });
+});
+
 describe('ImageStage rect caching (F5)', () => {
   // Svelte 5 $state wraps the bound element in a Proxy, so spying on the raw
   // DOM instance's getBoundingClientRect doesn't intercept calls made through

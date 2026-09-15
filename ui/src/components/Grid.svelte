@@ -39,6 +39,11 @@
     onquicklook?: (file: FileDto, index: number) => void;
     /** Pull remote tags for a set of hashes (menu "Pull tags"). */
     onpulltags?: (hashes: string[]) => void;
+    /** Attached subscribed repo names. At zero the tile menu's push row is
+     *  omitted entirely (#292 §8.2). */
+    repos?: string[];
+    /** Open the selection push dialog for these hashes. Hosted by App. */
+    onpushtags?: (hashes: string[]) => void;
     /** Copy hashes to the clipboard (menu "Copy hash(es)"). */
     oncopyhashes?: (hashes: string[]) => void;
     /** Copy filesystem paths to the clipboard (menu "Copy path(s)"). */
@@ -69,6 +74,8 @@
     onselection = () => {},
     onquicklook = () => {},
     onpulltags = () => {},
+    repos = [],
+    onpushtags = () => {},
     oncopyhashes = () => {},
     oncopypaths = () => {},
     ontagfiles = () => {},
@@ -217,11 +224,21 @@
     const file = files[next];
     if (!file) return;
 
+    // Shift+Arrow is the keyboard twin of shift-click (#308): the same anchor
+    // rules, the same range, and ctrl the same additive modifier — routed
+    // through applyClick so the two input paths cannot drift apart. The anchor
+    // stays put, so holding shift extends and contracts from one fixed end.
+    // Band select and select-all leave no anchor; fall back to the focused
+    // tile, exactly as cellClick does.
+    const rangeBase = { selected, anchor: anchor ?? focused };
+
     onfocus(file, next);
-    // Unmodified arrow keys re-anchor at the arrived-at item so a subsequent
-    // shift-click ranges from there, not from the last mouse click (#110).
-    // Selection itself is unchanged; only the anchor moves.
-    if (!e.shiftKey && !e.ctrlKey) {
+    if (e.shiftKey) {
+      onselection(applyClick(rangeBase, next, files, { ctrl: e.ctrlKey, shift: true }));
+    } else if (!e.ctrlKey) {
+      // Unmodified arrow keys re-anchor at the arrived-at item so a subsequent
+      // shift-click ranges from there, not from the last mouse click (#110).
+      // Selection itself is unchanged; only the anchor moves.
       onselection({ selected, anchor: file.hash });
     }
 
@@ -346,22 +363,41 @@
     wasCovered = covered;
   });
 
+  /** The selection as it stood just before the click that may turn out to be
+   *  the first half of a double-click (#306). A browser fires
+   *  click(detail 1) → click(detail 2) → dblclick, so by the time `cellDouble`
+   *  runs, the plain click has already collapsed the selection the user meant
+   *  to open. Every first click overwrites it and `cellDouble` consumes it, so
+   *  it can never outlive the gesture it belongs to. */
+  let preClickSelection: SelectionState | null = null;
+
   // Every real click mutates the selection, file-manager style (#110): a plain
   // click collapses to the tile and anchors there, so the next shift-click
   // ranges from what the user last clicked. Opening is reserved for
   // double-click, middle-click, and keyboard activation (Explorer parity) —
   // a plain click only focuses, regardless of inspector state.
   function cellClick(e: MouseEvent, file: FileDto, index: number) {
+    // Enter/Space on the cell button arrives as a click with detail 0.
+    // Unmodified, that is an *open*: it must not rewrite the selection it is
+    // about to open (#306), and Explorer agrees — Enter over a multi-selection
+    // opens it. Ctrl/Shift+Enter stay selection gestures, the keyboard
+    // counterparts of ctrl- and shift-click, and fall through below.
+    if (e.detail === 0 && !e.ctrlKey && !e.shiftKey) {
+      open(file, index);
+      return;
+    }
     // Band select and select-all leave no anchor; fall back to the focused tile
     // so a shift-click after arrow-key navigation ranges from there.
     const base = { selected, anchor: anchor ?? focused };
+    // Only a first pointer click can be the opening half of a double-click.
+    if (e.detail === 1) preClickSelection = base;
     onselection(applyClick(base, index, files, { ctrl: e.ctrlKey, shift: e.shiftKey }));
     if (e.ctrlKey || e.shiftKey) return;
-    if (e.detail === 0) open(file, index); // Enter/Space on the cell button
-    else focus(file, index);
+    focus(file, index);
   }
 
-  // Middle-click opens in the background, browser-style (#63).
+  // Middle-click opens in the background, browser-style (#63). No `click` event
+  // fires for button 1, so the selection is still whatever the user built.
   function cellAux(e: MouseEvent, file: FileDto, index: number) {
     if (e.button === 1) {
       e.preventDefault();
@@ -370,6 +406,13 @@
   }
 
   function cellDouble(file: FileDto, index: number) {
+    // Put back the multi-selection the opening click collapsed, so the detail
+    // tab walks the subset the user was looking at (#306) and the selection is
+    // still there when they come back. Only a multi-selection containing this
+    // tile is worth restoring; anything else is what the click already left.
+    const pre = preClickSelection;
+    preClickSelection = null;
+    if (pre && pre.selected.size > 1 && pre.selected.has(file.hash)) onselection(pre);
     open(file, index);
   }
 
@@ -399,14 +442,19 @@
     }
     const hashes = targets.map((f) => f.hash);
     const paths = targets.map((f) => f.path);
-    const menuItems = buildTileMenu(targets, {
-      onOpen: () => open(file, index),
-      onQuickLook: () => { focus(file, index); onquicklook(file, index); },
-      onPullTags: () => onpulltags(hashes),
-      onTagFiles: () => ontagfiles(hashes),
-      onCopyHashes: () => oncopyhashes(hashes),
-      onCopyPaths: () => oncopypaths(paths),
-    });
+    const menuItems = buildTileMenu(
+      targets,
+      {
+        onOpen: () => open(file, index),
+        onQuickLook: () => { focus(file, index); onquicklook(file, index); },
+        onPullTags: () => onpulltags(hashes),
+        onPushTags: () => onpushtags(hashes),
+        onTagFiles: () => ontagfiles(hashes),
+        onCopyHashes: () => oncopyhashes(hashes),
+        onCopyPaths: () => oncopypaths(paths),
+      },
+      repos.length,
+    );
     contextMenu.openAt(pos, menuItems, invoker);
   }
 

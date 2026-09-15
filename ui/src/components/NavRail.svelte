@@ -1,7 +1,13 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import type { NamespaceSuggestion } from '../lib/types';
-  import { listNamespaces, getAppVersion } from '../lib/api';
-  import { loadSaved, saveSaved, type SavedSearch } from '../lib/rail-saved';
+  import { listNamespaces, getAppVersion, getRailView, setRailView } from '../lib/api';
+  import { clampRailWidth, defaultCollapsed, RAIL_DEFAULT_WIDTH, type RailCollapsed } from '../lib/rail-view';
+  import { createPending } from '../lib/pending.svelte';
+  import { tagData } from '../lib/tag-data.svelte';
+  import SavedSection from './rail/SavedSection.svelte';
+  import BrowseSection from './rail/BrowseSection.svelte';
+  import NamespacesSection from './rail/NamespacesSection.svelte';
 
   interface Props {
     activeQuery: string;
@@ -10,89 +16,172 @@
   }
   let { activeQuery, onrun, onerror }: Props = $props();
 
-  let saved = $state<SavedSearch[]>(loadSaved());
   let namespaces = $state<NamespaceSuggestion[]>([]);
+  const nsPending = createPending();
   let appVersion = $state<string | null>(null);
+  let railWidth = $state<number>(RAIL_DEFAULT_WIDTH);
+  let collapsed = $state<RailCollapsed>(defaultCollapsed());
 
-  const CAT_VARS = ['--cat-rose', '--cat-sage', '--cat-peri', '--cat-butter', '--cat-lilac', '--cat-sky'];
-  function dot(i: number): string {
-    return `var(${CAT_VARS[i % CAT_VARS.length]})`;
-  }
+  // Set once the user performs any interaction (drag or toggle).
+  // Once set, the mount GET result is ignored to prevent clobbering user changes
+  // that arrived before a slow first-load response resolved.
+  let interacted = false;
+
+  // Load persisted rail view from daemon on mount.
+  $effect(() => {
+    getRailView()
+      .then((v) => {
+        if (interacted) return;
+        railWidth = clampRailWidth(v.width);
+        collapsed = v.collapsed;
+      })
+      .catch(() => {
+        // Non-fatal: keep defaults.
+      });
+  });
 
   $effect(() => {
+    // #314: read the tick so a repo purge re-runs this. Namespaces are derived
+    // from the tags that exist, so purging a repo that supplied a whole
+    // namespace has to drop its row — nothing else re-fetches this list.
+    void tagData.tick;
+    // untrack: start() reads `shown` ($state); without this the effect would
+    // pick up a dependency on it and the 150ms delay-timer flip would re-run
+    // the effect, firing a second identical fetch.
+    untrack(() => nsPending.start());
     listNamespaces()
       .then((ns) => (namespaces = ns))
-      .catch((e) => onerror(e instanceof Error ? e.message : String(e)));
+      .catch((e) => {
+        console.warn('listNamespaces failed', e);
+        onerror("Couldn't load namespaces. Try again.");
+      })
+      .finally(() => nsPending.end());
   });
+  $effect(() => () => nsPending.reset());
 
   $effect(() => {
     getAppVersion().then((v) => { appVersion = v; }).catch(() => {});
   });
 
-  const canPin = $derived(
-    activeQuery.trim() !== '' && !saved.some((s) => s.query === activeQuery.trim()),
-  );
+  // Drag-resize state.
+  let dragging = $state(false);
+  let dragPointerId: number | null = null;
+  let dragStartX = 0;
+  let dragStartWidth = 0;
 
-  function pinCurrent() {
-    const q = activeQuery.trim();
-    if (!q || saved.some((s) => s.query === q)) return;
-    saved = [...saved, { name: q, query: q }];
-    saveSaved(saved);
+  /** Shared cleanup called by pointerup, pointercancel, and destroy-time teardown. */
+  function endDrag(persist: boolean) {
+    if (!dragging) return;
+    dragging = false;
+    dragPointerId = null;
+    document.documentElement.style.userSelect = '';
+    document.documentElement.style.cursor = '';
+    if (persist) setRailView({ width: railWidth, collapsed }).catch(() => {});
   }
 
-  function unpin(query: string) {
-    saved = saved.filter((s) => s.query !== query);
-    saveSaved(saved);
+  // If the component is destroyed while a drag is in progress (e.g. Ctrl+B fires mid-drag
+  // and the {#if !railHidden} block unmounts NavRail before pointerup reaches the handler),
+  // clean up the global style overrides so the app doesn't stay text-unselectable.
+  $effect(() => {
+    return () => endDrag(false);
+  });
+
+  function onPointerDown(e: PointerEvent) {
+    if (e.button !== 0) return; // left button only
+    if (dragging) return; // ignore a second touch pointer landing mid-drag
+    dragging = true;
+    interacted = true;
+    dragPointerId = e.pointerId;
+    dragStartX = e.clientX;
+    dragStartWidth = railWidth;
+    // Prevent text selection during drag.
+    document.documentElement.style.userSelect = 'none';
+    document.documentElement.style.cursor = 'col-resize';
+    // Capture so pointerup/pointercancel keep reaching the handle even when the
+    // button is released outside the webview. Guarded: jsdom lacks
+    // setPointerCapture, and a browser throws InvalidPointerId if the pointer is
+    // no longer active; without capture the drag still ends on the next
+    // pointerup/pointercancel delivered to the handle.
+    try {
+      (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+    } catch {
+      // non-fatal
+    }
+    e.preventDefault();
+  }
+
+  function onPointerMove(e: PointerEvent) {
+    if (!dragging || e.pointerId !== dragPointerId) return;
+    railWidth = clampRailWidth(dragStartWidth + (e.clientX - dragStartX));
+  }
+
+  function onPointerUp(e: PointerEvent) {
+    if (!dragging || e.pointerId !== dragPointerId) return;
+    // Persist on drag end (write once per drag gesture).
+    endDrag(true);
+  }
+
+  function toggleSection(section: keyof RailCollapsed) {
+    interacted = true;
+    collapsed = { ...collapsed, [section]: !collapsed[section] };
+    setRailView({ width: railWidth, collapsed }).catch(() => {});
   }
 </script>
 
-<nav class="rail" aria-label="navigation rail">
-  <div class="section between">
-    <h3 class="section-label">SAVED</h3>
-    {#if canPin}
-      <button class="pin" onclick={pinCurrent} aria-label="pin current search">+ pin</button>
+<nav class="rail" aria-label="navigation rail" style="width: {railWidth}px">
+  <div class="rail-content">
+    <SavedSection
+      {activeQuery}
+      {onrun}
+      {onerror}
+      collapsed={collapsed.saved}
+      ontoggle={() => toggleSection('saved')}
+    />
+
+    <BrowseSection
+      {activeQuery}
+      {onrun}
+      {onerror}
+      collapsed={collapsed.browse}
+      ontoggle={() => toggleSection('browse')}
+    />
+
+    <NamespacesSection
+      {activeQuery}
+      {onrun}
+      {namespaces}
+      collapsed={collapsed.namespaces}
+      ontoggle={() => toggleSection('namespaces')}
+      loading={nsPending.busy}
+    />
+
+    {#if appVersion}
+      <div class="version-stamp" aria-label="app version">{appVersion}</div>
     {/if}
   </div>
-  <button class="row" class:active={activeQuery === ''} onclick={() => onrun('')}>
-    <span class="dot" style="background: var(--text-faint)"></span>
-    <span class="label">all media</span>
-  </button>
-  {#each saved as s, i (s.query)}
-    <div class="row-wrap">
-      <button class="row" class:active={activeQuery === s.query} onclick={() => onrun(s.query)}>
-        <span class="dot" style="background: {dot(i)}"></span>
-        <span class="label" title={s.query}>{s.name}</span>
-      </button>
-      <button class="rm" onclick={() => unpin(s.query)} aria-label={`unpin ${s.name}`}>x</button>
-    </div>
-  {/each}
 
-  <h3 class="section">NAMESPACES</h3>
-  {#each namespaces as ns, i (ns.namespace)}
-    <button
-      class="row"
-      class:active={activeQuery === `${ns.namespace}:*`}
-      onclick={() => onrun(`${ns.namespace}:*`)}
-    >
-      <span class="dot" style="background: {dot(i)}"></span>
-      <span class="label">{ns.namespace}</span>
-      <span class="count">{ns.tag_count.toLocaleString('en-US')}</span>
-    </button>
-  {/each}
-
-  {#if appVersion}
-    <div class="version-stamp" aria-label="app version">{appVersion}</div>
-  {/if}
+  <!-- Drag handle on the right edge; pointer capture keeps tracking outside the webview. -->
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <div
+    class="resize-handle"
+    class:dragging
+    role="none"
+    onpointerdown={onPointerDown}
+    onpointermove={onPointerMove}
+    onpointerup={onPointerUp}
+    onpointercancel={onPointerUp}
+  ></div>
 </nav>
 
 <style>
   .rail {
-    width: 180px;
     flex: none;
-    overflow-y: auto;
+    display: flex;
+    position: relative;
     background: var(--ink-800);
     border-right: 1px solid var(--line);
-    padding: 10px 8px;
+    min-width: 140px;
+    max-width: 400px;
   }
   /* Below 450px the rail hides entirely; the gallery fills the full width.
      Auto-restores when the window widens — no toggle button needed.
@@ -102,111 +191,26 @@
       display: none;
     }
   }
-  .section {
-    font: 600 10px/1 var(--mono);
-    letter-spacing: 0.1em;
-    color: var(--text-faint);
-    margin: 14px 6px 8px;
-  }
-  /* h3 used as section label inside .section.between — reset browser heading defaults */
-  .section-label {
-    margin: 0;
-    font: inherit;
-    letter-spacing: inherit;
-    color: inherit;
-  }
-  /* h3.section used standalone — the font: shorthand resets ALL UA h3 defaults
-     (size, family, line-height, weight); margin is already set by .section above */
-  h3.section {
-    font: 600 10px/1 var(--mono);
-  }
-  .section.between {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-  }
-  .pin {
-    border: 0;
-    background: transparent;
-    color: var(--text-faint);
-    font: 500 10px/1 var(--mono);
-    cursor: pointer;
-    letter-spacing: 0;
-  }
-  .pin:hover {
-    color: var(--accent);
-  }
-  .pin:focus-visible,
-  .rm:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
-  .row-wrap {
-    display: flex;
-    align-items: center;
-  }
-  .row-wrap .row {
+  .rail-content {
     flex: 1;
     min-width: 0;
+    overflow-y: auto;
+    padding: 10px 8px;
   }
-  .row {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    width: 100%;
-    height: 26px;
-    padding: 0 6px;
-    border: 0;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--text-dim);
-    font: 500 12px/1 var(--mono);
-    cursor: pointer;
-    text-align: left;
-  }
-  .row:hover {
-    background: var(--raise);
-    color: var(--text);
-  }
-  .row.active {
-    background: var(--raise);
-    color: var(--accent);
-  }
-  .dot {
+  .resize-handle {
+    position: absolute;
+    right: -3px;
+    top: 0;
+    bottom: 0;
     width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    flex: none;
+    cursor: col-resize;
+    /* Local stacking only — sits above rail content but below any overlay. */
+    z-index: 1;
   }
-  .label {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .count {
-    flex: none;
-    color: var(--text-faint);
-    font-size: 10.5px;
-  }
-  .rm {
-    border: 0;
-    background: transparent;
-    color: var(--text-faint);
-    cursor: pointer;
-    padding: 0 4px;
-    visibility: hidden;
-    font-size: 10px;
-  }
-  .row-wrap:hover .rm {
-    visibility: visible;
-  }
-  .rm:focus-visible {
-    visibility: visible;
-  }
-  .rm:hover {
-    color: var(--accent);
+  .resize-handle:hover,
+  .resize-handle.dragging {
+    background: var(--accent);
+    opacity: 0.35;
   }
   .version-stamp {
     margin-top: 12px;

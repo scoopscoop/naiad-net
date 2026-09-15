@@ -1,0 +1,20 @@
+---
+source: crates/api/tests/wire_snapshots.rs
+expression: "PushPreviewDto\n{\n    repo: \"ptr\".into(), files: 3, skipped_files: 0, services:\n    vec![PushServiceDto\n    {\n        id: 4, name: \"Plugin: booru (danbooru)\".into(), origin:\n        Some(\"danbooru\".into()), kind: \"scraped\".into(), mappings: 118,\n        pushed: 0, selected: true,\n    }],\n}"
+---
+{
+  "repo": "ptr",
+  "files": 3,
+  "skipped_files": 0,
+  "services": [
+    {
+      "id": 4,
+      "name": "Plugin: booru (danbooru)",
+      "origin": "danbooru",
+      "kind": "scraped",
+      "mappings": 118,
+      "pushed": 0,
+      "selected": true
+    }
+  ]
+}

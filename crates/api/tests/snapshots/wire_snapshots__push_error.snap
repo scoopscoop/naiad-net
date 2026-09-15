@@ -1,0 +1,7 @@
+---
+source: crates/api/tests/wire_snapshots.rs
+expression: "PushError\n{\n    message:\n    \"Couldn't reach ptr. Check its address in Settings, then try again.\".into(),\n}"
+---
+{
+  "message": "Couldn't reach ptr. Check its address in Settings, then try again."
+}

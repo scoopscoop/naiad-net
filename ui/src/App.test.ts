@@ -50,8 +50,33 @@ const pressTarget = (target: Element, key: string, mods: Partial<KeyboardEventIn
   return event;
 };
 
+/** Shortcut for tests where the open gesture itself is not what is under
+ *  test: a bare `dblclick`, skipping the clicks that precede it in a browser.
+ *  Anything that cares about the selection must use `realDoubleClick`. */
 const openTile = (cell: Element) =>
   fireEvent(cell, new MouseEvent('dblclick', { bubbles: true }));
+
+/** The full event sequence a browser fires for a real double-click: two
+ *  down/up/click rounds (the second with `detail: 2`) and then `dblclick`.
+ *  A lone synthetic `dblclick` skips the click handlers that mutate the
+ *  selection, which is exactly what hid #306. */
+const realDoubleClick = (cell: Element, mods: Partial<MouseEventInit> = {}) => {
+  for (const detail of [1, 2]) {
+    for (const type of ['mousedown', 'mouseup', 'click']) {
+      cell.dispatchEvent(
+        new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, detail, ...mods }),
+      );
+    }
+  }
+  cell.dispatchEvent(
+    new MouseEvent('dblclick', { bubbles: true, cancelable: true, button: 0, detail: 2, ...mods }),
+  );
+};
+
+const clickTile = (cell: Element, mods: Partial<MouseEventInit> = {}) =>
+  cell.dispatchEvent(
+    new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, detail: 1, ...mods }),
+  );
 
 vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({ minimize: vi.fn(), toggleMaximize: vi.fn(), close: vi.fn() }),
@@ -72,6 +97,8 @@ vi.mock('./lib/api', async (importOriginal) => {
     fileNotes: vi.fn(),
     // Mocked so NavRail's mount call doesn't produce a spurious error toast in tests.
     listNamespaces: vi.fn(),
+    // Mocked so BrowseSection's mount call doesn't produce a spurious error toast in tests.
+    getFacetCounts: vi.fn(),
   };
 });
 
@@ -87,6 +114,8 @@ function resetTabs() {
   if (gallery?.kind === 'gallery') {
     gallery.query = '';
     gallery.files = [];
+    gallery.resultsQuery = '';
+    gallery.failure = null;
     gallery.sort = { ...DEFAULT_SORT };
     gallery.scrollTop = 0;
     gallery.loading = false;
@@ -142,6 +171,7 @@ describe('App import wiring', () => {
     vi.mocked(api.fileUrls).mockResolvedValue([]);
     vi.mocked(api.fileNotes).mockResolvedValue([]);
     vi.mocked(api.listNamespaces).mockResolvedValue([]);
+    vi.mocked(api.getFacetCounts).mockResolvedValue({ type: { image: 0, animation: 0, video: 0 }, imported: { last_7_days: 0, last_30_days: 0, this_year: 0 }, created: { last_7_days: 0, last_30_days: 0, this_year: 0 }, modified: { last_7_days: 0, last_30_days: 0, this_year: 0 } });
     // The tabs store is an app-wide singleton; reset to one empty gallery tab.
     resetTabs();
     catchup.set(null);
@@ -153,6 +183,7 @@ describe('App import wiring', () => {
     const { stub } = makeMatchMediaStub(false);
     vi.stubGlobal('matchMedia', stub);
   });
+
 
   it('renders the settings gear in the bar', async () => {
     vi.mocked(api.search).mockResolvedValue([]);
@@ -217,6 +248,55 @@ describe('App import wiring', () => {
       key: 'name',
       direction: 'asc',
     });
+  });
+
+  it('dims the grid before a large re-sort runs (#UI-visibility item 1)', async () => {
+    localStorage.clear();
+    // Collect rAF callbacks instead of running them, so the handler stays
+    // suspended between "dim painted" and "sort applied".
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (fn: FrameRequestCallback) => {
+      frames.push(fn);
+      return frames.length;
+    });
+    const many = Array.from({ length: 2000 }, (_, i) =>
+      file(`h${i}`, `f${String(i).padStart(5, '0')}.png`, i),
+    );
+    vi.mocked(api.search).mockResolvedValue(many);
+    const { container } = render(App);
+    await screen.findByLabelText('settings');
+    await waitFor(() => expect(tabs.activeGallery?.files.length).toBe(2000));
+
+    await fireEvent.click(screen.getByRole('button', { name: /sort:/i }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: /name/i }));
+    await tick();
+
+    const content = container.querySelector('.content')!;
+    // The dim is committed and the sort has NOT run yet — the whole point.
+    expect(content.classList.contains('loading')).toBe(true);
+    expect(tabs.activeGallery?.sort.key).toBe('imported_at');
+
+    // Let the two frames through; the sort now runs.
+    while (frames.length > 0) frames.splice(0).forEach((fn) => fn(0));
+    await tick();
+    await tick();
+
+    expect(tabs.activeGallery?.sort.key).toBe('name');
+    await waitFor(() => expect(content.classList.contains('loading')).toBe(false));
+  });
+
+  it('a small gallery re-sorts with no dim', async () => {
+    localStorage.clear();
+    vi.mocked(api.search).mockResolvedValue([file('a', 'a.png'), file('b', 'b.png')]);
+    const { container } = render(App);
+    await screen.findByLabelText('settings');
+    await waitFor(() => expect(tabs.activeGallery?.files.length).toBe(2));
+
+    await fireEvent.click(screen.getByRole('button', { name: /sort:/i }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: /name/i }));
+
+    expect(tabs.activeGallery?.sort.key).toBe('name');
+    expect(container.querySelector('.content')!.classList.contains('loading')).toBe(false);
   });
 
   it('re-runs the search when local-only is toggled', async () => {
@@ -331,6 +411,46 @@ describe('App import wiring', () => {
     expect(tabs.activeGallery).not.toBeNull(); // esc cleared the selection, not the tab
   });
 
+  it('Escape over Settings closes only the panel and keeps the selection (#307)', async () => {
+    vi.mocked(api.search).mockResolvedValue([file('a', 'a.png'), file('b', 'b.png')]);
+    render(App);
+    await screen.findByTitle('a.png');
+    const g = tabs.activeGallery;
+    if (!g) throw new Error('no active gallery');
+
+    press('a', { ctrlKey: true });
+    expect([...g.selected].sort()).toEqual(['a', 'b']);
+
+    await fireEvent.click(screen.getByLabelText('settings'));
+    expect(screen.getByRole('dialog', { name: 'settings' })).toBeInTheDocument();
+
+    press('Escape');
+    await tick();
+
+    expect(screen.queryByRole('dialog', { name: 'settings' })).toBeNull();
+    // The global Escape handler used to fire as well and empty the gallery.
+    expect([...g.selected].sort()).toEqual(['a', 'b']);
+  });
+
+  it('gallery hotkeys are inert while Settings is open (#307)', async () => {
+    vi.mocked(api.search).mockResolvedValue([file('a', 'a.png'), file('b', 'b.png')]);
+    render(App);
+    await screen.findByTitle('a.png');
+    const g = tabs.activeGallery;
+    if (!g) throw new Error('no active gallery');
+    const tabCount = tabs.list.length;
+
+    await fireEvent.click(screen.getByLabelText('settings'));
+
+    press('a', { ctrlKey: true }); // select-all
+    press('t'); // tag the selection
+    press('n', { ctrlKey: true }); // new gallery tab
+
+    expect(g.selected.size).toBe(0);
+    expect(tabs.activeTagSession).toBeNull();
+    expect(tabs.list).toHaveLength(tabCount);
+  });
+
   it('navigates to the next file with ArrowRight from a detail tab', async () => {
     vi.mocked(api.search).mockResolvedValue([file('a', 'a.png'), file('b', 'b.png')]);
     render(App);
@@ -423,6 +543,35 @@ describe('App import wiring', () => {
     expect(tabs.activeTagSession?.files.map((f) => f.hash)).toEqual(['a']);
   });
 
+  it('Shift+Arrow builds the range the tagging shortcut then acts on (#308)', async () => {
+    vi.mocked(api.search).mockResolvedValue([
+      file('a', 'a.png'), file('b', 'b.png'), file('c', 'c.png'),
+    ]);
+    const { container } = render(App);
+    await screen.findByTitle('a.png');
+    const g = tabs.activeGallery;
+    if (!g) throw new Error('no active gallery');
+
+    // Plain click on the first tile: selects it and drops the anchor there.
+    const cell = container.querySelectorAll('.cell')[0];
+    await fireEvent(cell, new MouseEvent('click', { bubbles: true, detail: 1 }));
+    expect([...g.selected]).toEqual(['a']);
+
+    // Two Shift+Rights must leave three files selected, not one (#308).
+    const viewport = container.querySelector('.grid-viewport')!;
+    pressTarget(viewport, 'ArrowRight', { shiftKey: true });
+    await tick();
+    expect([...g.selected].sort()).toEqual(['a', 'b']);
+
+    pressTarget(viewport, 'ArrowRight', { shiftKey: true });
+    await tick();
+    expect([...g.selected].sort()).toEqual(['a', 'b', 'c']);
+
+    // The tagging shortcut reads that same live selection.
+    press('t');
+    expect(tabs.activeTagSession?.files.map((f) => f.hash)).toEqual(['a', 'b', 'c']);
+  });
+
   it('t with nothing selected or focused shows a notice instead of silently no-opping', async () => {
     vi.mocked(api.search).mockResolvedValue([file('a', 'a.png')]);
     render(App);
@@ -459,11 +608,158 @@ describe('App import wiring', () => {
     if (!g) throw new Error('no active gallery');
     g.selected = new Set(['a', 'c']); // skip b
 
-    await openTile(cellA);
+    realDoubleClick(cellA);
     await screen.findByRole('heading', { name: 'a.png' });
     await fireEvent.keyDown(document.body, { key: 'ArrowRight' });
     // Next in the SELECTED subset is c.png, not b.png.
     expect(await screen.findByRole('heading', { name: 'c.png' })).toBeInTheDocument();
+  });
+
+  // --- #306: an open gesture must not lose the selection it is opening ---
+
+  it('a real double-click on a selected tile walks the selected subset', async () => {
+    vi.mocked(api.search).mockResolvedValue([
+      file('a', 'a.png', 3),
+      file('b', 'b.png', 2),
+      file('c', 'c.png', 1),
+    ]);
+    render(App);
+    const cellA = await screen.findByTitle('a.png');
+    const cellC = screen.getByTitle('c.png');
+    const g = tabs.activeGallery;
+    if (!g) throw new Error('no active gallery');
+
+    // Build the selection the way a user does: click a, ctrl-click c.
+    clickTile(cellA);
+    clickTile(cellC, { ctrlKey: true });
+    await tick();
+    expect([...g.selected].sort()).toEqual(['a', 'c']);
+
+    realDoubleClick(cellA);
+    await tick();
+
+    // The first click of the double-click collapses the selection to `a`
+    // before dblclick can read it, so detail used to open all 3 files.
+    expect(tabs.activeDetail?.files.map((f) => f.hash)).toEqual(['a', 'c']);
+    expect(tabs.activeDetail?.index).toBe(0);
+    // And the selection the user built survives the open.
+    expect([...g.selected].sort()).toEqual(['a', 'c']);
+  });
+
+  it('a real double-click on a single-selected tile still opens the whole gallery', async () => {
+    vi.mocked(api.search).mockResolvedValue([
+      file('a', 'a.png', 3),
+      file('b', 'b.png', 2),
+      file('c', 'c.png', 1),
+    ]);
+    render(App);
+    const cellA = await screen.findByTitle('a.png');
+
+    realDoubleClick(cellA);
+    await tick();
+
+    // A size-1 selection is just "the current file": browsing stays global.
+    expect(tabs.activeDetail?.files).toHaveLength(3);
+    expect(tabs.activeDetail?.index).toBe(0);
+  });
+
+  it('a real double-click on an unselected tile drops the stale selection', async () => {
+    vi.mocked(api.search).mockResolvedValue([
+      file('a', 'a.png', 3),
+      file('b', 'b.png', 2),
+      file('c', 'c.png', 1),
+    ]);
+    render(App);
+    const cellA = await screen.findByTitle('a.png');
+    const cellC = screen.getByTitle('c.png');
+    const g = tabs.activeGallery;
+    if (!g) throw new Error('no active gallery');
+
+    clickTile(cellA);
+    clickTile(cellC, { ctrlKey: true });
+    await tick();
+
+    realDoubleClick(screen.getByTitle('b.png'));
+    await tick();
+
+    expect(tabs.activeDetail?.files).toHaveLength(3);
+    expect([...g.selected]).toEqual(['b']);
+  });
+
+  it('Enter on a focused cell opens the selected subset, not the whole gallery', async () => {
+    vi.mocked(api.search).mockResolvedValue([
+      file('a', 'a.png', 3),
+      file('b', 'b.png', 2),
+      file('c', 'c.png', 1),
+    ]);
+    render(App);
+    const cellA = await screen.findByTitle('a.png');
+    const cellC = screen.getByTitle('c.png');
+    const g = tabs.activeGallery;
+    if (!g) throw new Error('no active gallery');
+
+    clickTile(cellA);
+    clickTile(cellC, { ctrlKey: true });
+    await tick();
+
+    // Native button activation: Enter on the focused cell fires a click with
+    // detail 0. That must open, not re-select.
+    (cellA as HTMLElement).focus();
+    cellA.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 0 }));
+    await tick();
+
+    expect(tabs.activeDetail?.files.map((f) => f.hash)).toEqual(['a', 'c']);
+    expect([...g.selected].sort()).toEqual(['a', 'c']);
+  });
+
+  it('middle-click background open keeps the selected subset', async () => {
+    vi.mocked(api.search).mockResolvedValue([
+      file('a', 'a.png', 3),
+      file('b', 'b.png', 2),
+      file('c', 'c.png', 1),
+    ]);
+    render(App);
+    const cellA = await screen.findByTitle('a.png');
+    const cellC = screen.getByTitle('c.png');
+    const g = tabs.activeGallery;
+    if (!g) throw new Error('no active gallery');
+
+    clickTile(cellA);
+    clickTile(cellC, { ctrlKey: true });
+    await tick();
+
+    cellA.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, button: 1 }));
+    await tick();
+
+    const detail = tabs.list.find((t) => t.kind === 'detail');
+    expect(detail?.kind === 'detail' && detail.files.map((f) => f.hash)).toEqual(['a', 'c']);
+    expect([...g.selected].sort()).toEqual(['a', 'c']);
+  });
+
+  it('the inspector Open button opens the selected subset', async () => {
+    vi.mocked(api.search).mockResolvedValue([
+      file('a', 'a.png', 3),
+      file('b', 'b.png', 2),
+      file('c', 'c.png', 1),
+    ]);
+    render(App);
+    const cellA = await screen.findByTitle('a.png');
+    const cellC = screen.getByTitle('c.png');
+    const g = tabs.activeGallery;
+    if (!g) throw new Error('no active gallery');
+
+    clickTile(cellA);
+    clickTile(cellC, { ctrlKey: true });
+    // Focus must be back on a for the inspector to be showing it.
+    clickTile(cellA, { ctrlKey: true });
+    clickTile(cellA, { ctrlKey: true });
+    await tick();
+    expect([...g.selected].sort()).toEqual(['a', 'c']);
+
+    await fireEvent.click(screen.getByLabelText('open a.png'));
+    await tick();
+
+    expect(tabs.activeDetail?.files.map((f) => f.hash)).toEqual(['a', 'c']);
   });
 
   it('clears the selection and opens the full list when clicking an unselected tile', async () => {
@@ -630,14 +926,21 @@ describe('App import wiring', () => {
 
   it('shows the selection count in the bar', async () => {
     vi.mocked(api.search).mockResolvedValue([file('a', 'a.png'), file('b', 'b.png')]);
-    render(App);
+    const { container } = render(App);
     await screen.findByTitle('a.png');
     const g = tabs.activeGallery;
     if (!g) throw new Error('no active gallery');
     expect(screen.getByText(/files/)).toBeInTheDocument();
 
     g.selected = new Set(['a']);
-    expect(await screen.findByText(/selected/)).toBeInTheDocument();
+    // The stubbed 700px client box puts the toolbar in its compact layout
+    // (#305), where the selection reads as a bare ratio and the long wording
+    // moves to the title.
+    // Scoped to the toolbar: `.count` is also used by tag-suggestion rows and
+    // the origin menu.
+    const readout = () => container.querySelector('header .count');
+    await vi.waitFor(() => expect(readout()).toHaveTextContent('1/2'));
+    expect(readout()).toHaveAttribute('title', '1 of 2 selected');
   });
 
   // Narrow-window auto-collapse (audit F9): below 700px the inspector must show
@@ -654,7 +957,9 @@ describe('App import wiring', () => {
 
     // Narrow window: strip is visible even though user preference is expanded
     await vi.waitFor(() =>
-      expect(screen.getByLabelText('window too narrow to expand inspector')).toBeInTheDocument(),
+      expect(
+        screen.getByLabelText('Not enough space to open the inspector. Widen the window to use it.'),
+      ).toBeInTheDocument(),
     );
     expect(screen.queryByLabelText('collapse inspector')).toBeNull();
     // Preference not mutated
@@ -968,6 +1273,7 @@ describe('search loading state', () => {
     vi.mocked(api.getGallerySort).mockResolvedValue({ ...DEFAULT_SORT });
     vi.mocked(api.setGallerySort).mockResolvedValue(undefined);
     vi.mocked(api.listNamespaces).mockResolvedValue([]);
+    vi.mocked(api.getFacetCounts).mockResolvedValue({ type: { image: 0, animation: 0, video: 0 }, imported: { last_7_days: 0, last_30_days: 0, this_year: 0 }, created: { last_7_days: 0, last_30_days: 0, this_year: 0 }, modified: { last_7_days: 0, last_30_days: 0, this_year: 0 } });
     // Pre-consume the initial refreshGalleries() call so the test's
     // mockImplementationOnce slots apply to the form submits only.
     vi.mocked(api.search).mockImplementationOnce(() => Promise.resolve([]));
@@ -1039,5 +1345,195 @@ describe('search loading state', () => {
     await tick();
 
     expect(screen.queryByText(/boom/)).toBeNull();
+  });
+});
+
+// #311: an invalid query and a dropped connection are different failures, and
+// results left on screen after either must not read as the failed query's.
+describe('search failure feedback', () => {
+  beforeEach(() => {
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, value: 700 });
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, value: 400 });
+    vi.mocked(api.search).mockReset();
+    vi.mocked(api.scanStream).mockReset();
+    vi.mocked(api.listRoots).mockReset();
+    vi.mocked(api.getGallerySort).mockReset();
+    vi.mocked(api.setGallerySort).mockReset();
+    vi.mocked(api.listRoots).mockResolvedValue([]);
+    vi.mocked(api.getGallerySort).mockResolvedValue({ ...DEFAULT_SORT });
+    vi.mocked(api.setGallerySort).mockResolvedValue(undefined);
+    vi.mocked(api.listNamespaces).mockResolvedValue([]);
+    vi.mocked(api.getFacetCounts).mockResolvedValue({ type: { image: 0, animation: 0, video: 0 }, imported: { last_7_days: 0, last_30_days: 0, this_year: 0 }, created: { last_7_days: 0, last_30_days: 0, this_year: 0 }, modified: { last_7_days: 0, last_30_days: 0, this_year: 0 } });
+    resetTabs();
+    view.inspectorCollapsed = false;
+    const { stub } = makeMatchMediaStub(false);
+    vi.stubGlobal('matchMedia', stub);
+  });
+
+  /** Submit a query through the real search input. */
+  async function submitSearch(q: string) {
+    const input = screen.getByLabelText('search');
+    await fireEvent.input(input, { target: { value: q } });
+    await fireEvent.submit(input.closest('form')!);
+  }
+
+  /** The error toast, once it appears. */
+  function errorToast(container: HTMLElement): Promise<Element> {
+    return vi.waitFor(() => {
+      const el = container.querySelector('.toasts .toast.error');
+      expect(el).not.toBeNull();
+      return el!;
+    });
+  }
+
+  /** Everything the toast strip is currently saying. Other un-mocked mount
+   *  calls (saved searches) can raise toasts of their own in jsdom, so search
+   *  assertions look for the search failure specifically, not for silence. */
+  const toastText = (container: HTMLElement) =>
+    container.querySelector('.toasts')?.textContent ?? '';
+
+  it('shows the daemon reason for a malformed query and does not ask for a retry', async () => {
+    vi.mocked(api.search)
+      .mockImplementationOnce(() => Promise.resolve([file('a', 'a.png')])) // initial load
+      .mockImplementationOnce(() => Promise.resolve([file('a', 'a.png')])) // "cat"
+      .mockImplementationOnce(() =>
+        Promise.reject(new api.ApiError(400, 'unsupported system predicate: bogus')),
+      );
+
+    const { container } = render(App);
+    await screen.findByTitle('a.png');
+    await submitSearch('cat');
+    await vi.waitFor(() => expect(tabs.activeGallery?.resultsQuery).toBe('cat'));
+
+    await submitSearch('system:bogus');
+
+    const toast = await errorToast(container);
+    expect(toast).toHaveTextContent('unsupported system predicate: bogus');
+    expect(toast.textContent).not.toMatch(/try again/i);
+  });
+
+  it('labels retained results as the previous search and keeps them visible', async () => {
+    vi.mocked(api.search)
+      .mockImplementationOnce(() => Promise.resolve([file('a', 'a.png')]))
+      .mockImplementationOnce(() => Promise.resolve([file('a', 'a.png'), file('b', 'b.png')]))
+      .mockImplementationOnce(() =>
+        Promise.reject(new api.ApiError(400, 'unsupported system predicate: bogus')),
+      );
+
+    const { container } = render(App);
+    await screen.findByTitle('a.png');
+    await submitSearch('cat');
+    await vi.waitFor(() => expect(tabs.activeGallery?.files.length).toBe(2));
+
+    await submitSearch('system:bogus');
+
+    const strip = await vi.waitFor(() => {
+      const el = container.querySelector('.stale');
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    // The rows stay — but named as the previous query's, with its own count.
+    expect(strip).toHaveTextContent('showing 2 results from the previous search "cat"');
+    expect(screen.getByTitle('a.png')).toBeInTheDocument();
+    expect(screen.getByTitle('b.png')).toBeInTheDocument();
+    // The search box still holds the failed query, so the two never merge.
+    expect(tabs.activeGallery?.query).toBe('system:bogus');
+    expect(tabs.activeGallery?.resultsQuery).toBe('cat');
+  });
+
+  it('reports a network failure as transient, without a query reason', async () => {
+    vi.mocked(api.search)
+      .mockImplementationOnce(() => Promise.resolve([file('a', 'a.png')]))
+      .mockImplementationOnce(() => Promise.reject(new TypeError('Failed to fetch')));
+
+    const { container } = render(App);
+    await screen.findByTitle('a.png');
+    await submitSearch('cat');
+
+    const toast = await errorToast(container);
+    expect(toast).toHaveTextContent("Search didn't complete. Try again.");
+    expect(toast.textContent).not.toMatch(/invalid search/i);
+    // Retained rows are still flagged as the previous query's — here, the
+    // initial listing of the whole library.
+    expect(container.querySelector('.stale')).toHaveTextContent('previous search (all files)');
+  });
+
+  it('explains an empty gallery left by a failed search instead of claiming no matches', async () => {
+    vi.mocked(api.search)
+      .mockImplementationOnce(() => Promise.resolve([])) // initial load: empty library
+      .mockImplementationOnce(() =>
+        Promise.reject(new api.ApiError(400, 'unsupported wildcard pattern: ch*r')),
+      );
+
+    const { container } = render(App);
+    await screen.findByLabelText('settings');
+    await submitSearch('ch*r:bad');
+
+    await vi.waitFor(() => expect(screen.getByText('search failed')).toBeInTheDocument());
+    // The reason is in the panel itself, not only in the (dismissible) toast.
+    expect(container.querySelector('.es-reason')).toHaveTextContent(
+      'unsupported wildcard pattern: ch*r',
+    );
+    expect(screen.queryByText(/no matches for/)).toBeNull();
+    // Nothing was retained, so there is no previous result set to label.
+    expect(container.querySelector('.stale')).toBeNull();
+  });
+
+  it('clears the failure and the strip once a valid query succeeds', async () => {
+    vi.mocked(api.search)
+      .mockImplementationOnce(() => Promise.resolve([file('a', 'a.png')]))
+      .mockImplementationOnce(() =>
+        Promise.reject(new api.ApiError(400, 'unsupported system predicate: bogus')),
+      )
+      .mockImplementationOnce(() => Promise.resolve([file('c', 'c.png')]));
+
+    const { container } = render(App);
+    await screen.findByTitle('a.png');
+    await submitSearch('system:bogus');
+    await vi.waitFor(() => expect(container.querySelector('.stale')).not.toBeNull());
+
+    await submitSearch('dog');
+
+    await screen.findByTitle('c.png');
+    expect(container.querySelector('.stale')).toBeNull();
+    expect(toastText(container)).not.toContain('unsupported system predicate');
+    expect(tabs.activeGallery?.failure).toBeNull();
+    expect(tabs.activeGallery?.resultsQuery).toBe('dog');
+  });
+
+  it('keeps a background tab failure off the active tab', async () => {
+    let rejectSecond!: (e: unknown) => void;
+    vi.mocked(api.search)
+      .mockImplementationOnce(() => Promise.resolve([file('a', 'a.png')])) // tab A
+      .mockImplementationOnce(() => new Promise<FileDto[]>((_, rej) => (rejectSecond = rej))); // tab B
+
+    const { container } = render(App);
+    await screen.findByTitle('a.png');
+    const firstId = tabs.activeId;
+
+    press('n', { ctrlKey: true }); // opens tab B and searches in it
+    await tick();
+    const secondId = tabs.activeId;
+    expect(secondId).not.toBe(firstId);
+
+    // Back to A, then B's in-flight search fails: nothing about it may appear here.
+    tabs.activate(firstId);
+    await tick();
+    rejectSecond(new api.ApiError(400, 'unsupported system predicate: bogus'));
+    await vi.waitFor(() => {
+      const b = tabs.list.find((t) => t.id === secondId);
+      expect(b?.kind === 'gallery' && b.failure).toContain('unsupported system predicate: bogus');
+    });
+
+    expect(toastText(container)).not.toContain('unsupported system predicate');
+    expect(container.querySelector('.stale')).toBeNull();
+    expect(screen.getByTitle('a.png')).toBeInTheDocument();
+    const a = tabs.list.find((t) => t.id === firstId);
+    expect(a?.kind === 'gallery' && a.failure).toBeNull();
+
+    // The failure travels with its own tab.
+    tabs.activate(secondId);
+    await tick();
+    expect(screen.getByText('search failed')).toBeInTheDocument();
   });
 });

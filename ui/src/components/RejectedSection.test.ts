@@ -1,5 +1,6 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte';
+import { flushSync } from 'svelte';
 import * as api from '../lib/api';
 import RejectedSection from './RejectedSection.svelte';
 
@@ -23,6 +24,9 @@ describe('RejectedSection', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(api.listRejections).mockResolvedValue([]);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('collapsed by default, lists rejections with restore only (no status badges)', async () => {
@@ -69,5 +73,27 @@ describe('RejectedSection', () => {
 
     await rerender({ hash: 'abc', refreshTick: 1, onrestore: vi.fn() });
     await vi.waitFor(() => expect(api.listRejections).toHaveBeenCalledTimes(2));
+  });
+
+  it('shows a loading line while the first fetch outlives the grace period', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.listRejections).mockImplementation(() => new Promise(() => {}));
+    render(RejectedSection, { hash: 'abc', onrestore: vi.fn() });
+    await vi.advanceTimersByTimeAsync(200);
+    flushSync();
+    expect(screen.getByText('loading rejected tags')).toBeInTheDocument();
+    // Regression: pending.start() reads `shown`, so the load $effect must not
+    // pick up a dependency on it — else the 150ms delay-timer flip re-runs the
+    // effect and issues a second identical fetch.
+    expect(api.listRejections).toHaveBeenCalledTimes(1);
+  });
+
+  it('a warm empty response never paints the loading line', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.listRejections).mockResolvedValue([]);
+    render(RejectedSection, { hash: 'abc', onrestore: vi.fn() });
+    await vi.advanceTimersByTimeAsync(200);
+    flushSync();
+    expect(screen.queryByText('loading rejected tags')).toBeNull();
   });
 });

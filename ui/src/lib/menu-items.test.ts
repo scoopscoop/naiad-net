@@ -18,9 +18,27 @@ const item = (m: MenuList, id: string) => m.find((e): e is MenuItem => e !== 'se
 
 describe('buildTileMenu', () => {
   const actions = {
-    onOpen: vi.fn(), onQuickLook: vi.fn(), onPullTags: vi.fn(),
+    onOpen: vi.fn(), onQuickLook: vi.fn(), onPullTags: vi.fn(), onPushTags: vi.fn(),
     onCopyHashes: vi.fn(), onCopyPaths: vi.fn(), onTagFiles: vi.fn(),
   };
+
+  it('buildTileMenu omits push-tags with no repos and places it after pull-tags', () => {
+    const acts = { ...actions, onPushTags: vi.fn() };
+    expect(ids(buildTileMenu([file('a')], acts))).not.toContain('push-tags');
+    const m = buildTileMenu([file('a')], acts, 2);
+    expect(ids(m)).toEqual([
+      'open', 'quick-look', 'pull-tags', 'push-tags', 'tag-files',
+      'separator', 'copy-hash', 'copy-path',
+    ]);
+    expect(item(m, 'push-tags').label).toBe('Push tags…');
+    expect(item(buildTileMenu([file('a'), file('b')], acts, 1), 'push-tags').label)
+      .toBe('Push tags… (2)');
+  });
+
+  it('buildTileMenu still works with repoCount omitted', () => {
+    const acts = { ...actions, onPushTags: vi.fn() };
+    expect(() => buildTileMenu([file('a')], acts)).not.toThrow();
+  });
 
   it('singular labels for one target, no reject item', () => {
     const m = buildTileMenu([file('a')], actions);
@@ -110,6 +128,78 @@ describe('buildTagMenu file-scoped', () => {
     expect(fileIds.indexOf('tag-relations')).toBeLessThan(fileIds.indexOf('separator'));
     const catalog = buildTagMenu('character:samus', 'local', 'catalog', false, relActions);
     expect(ids(catalog)).not.toContain('tag-relations');
+  });
+
+  const tagActions = () => ({
+    onSearch: vi.fn(), onCopy: vi.fn(), onHide: vi.fn(), onRemove: vi.fn(),
+    onRelations: vi.fn(), onPush: vi.fn(), onPushDialog: vi.fn(),
+  });
+
+  it('no push rows when no repos are subscribed', () => {
+    const m = buildTagMenu('character:samus', 'local', 'file', false, tagActions(), []);
+    expect(ids(m).some((i) => i.startsWith('tag-push'))).toBe(false);
+  });
+
+  it('no push rows for a pulled or both tag — it is already upstream', () => {
+    for (const presence of ['pulled', 'both'] as const) {
+      const m = buildTagMenu('character:samus', presence, 'file', false, tagActions(), ['ptr']);
+      expect(ids(m).some((i) => i.startsWith('tag-push'))).toBe(false);
+    }
+  });
+
+  it('one row per repo, in order, at 1-3 repos', () => {
+    const a = tagActions();
+    const m = buildTagMenu('character:samus', 'local', 'file', false, a, ['ptr', 'vps']);
+    expect(ids(m)).toEqual([
+      'tag-search', 'tag-copy', 'tag-relations',
+      'tag-push-ptr', 'tag-push-vps',
+      'separator', 'tag-remove',
+    ]);
+    expect(item(m, 'tag-push-ptr').label).toBe('Push to ptr ↑');
+    item(m, 'tag-push-vps').onselect();
+    expect(a.onPush).toHaveBeenCalledWith('vps');
+  });
+
+  it('a single dialog row past the repo limit', () => {
+    const a = tagActions();
+    const m = buildTagMenu('character:samus', 'local', 'file', false, a, [
+      'r1', 'r2', 'r3', 'r4',
+    ]);
+    expect(ids(m).filter((i) => i.startsWith('tag-push'))).toEqual(['tag-push']);
+    expect(item(m, 'tag-push').label).toBe('Push tags… ↑');
+    item(m, 'tag-push').onselect();
+    expect(a.onPushDialog).toHaveBeenCalled();
+  });
+
+  it('a repo already pushed to renders as an explained dead row', () => {
+    const m = buildTagMenu(
+      'character:samus', 'local', 'file', false, tagActions(), ['ptr', 'vps'], ['ptr'],
+    );
+    expect(item(m, 'tag-push-ptr').disabled).toBe(true);
+    expect(item(m, 'tag-push-ptr').hint).toBe('pushed');
+    expect(item(m, 'tag-push-vps').disabled).toBe(false);
+  });
+
+  it('mutating gates the push rows like hide and remove', () => {
+    const m = buildTagMenu('character:samus', 'local', 'file', true, tagActions(), ['ptr']);
+    expect(item(m, 'tag-push-ptr').disabled).toBe(true);
+    expect(item(m, 'tag-remove').disabled).toBe(true);
+  });
+
+  it('push rows sit after relations and before the destructive block', () => {
+    const m = buildTagMenu('character:samus', 'local', 'file', false, tagActions(), ['ptr']);
+    const order = ids(m);
+    expect(order.indexOf('tag-push-ptr')).toBeGreaterThan(order.indexOf('tag-relations'));
+    expect(order.indexOf('tag-push-ptr')).toBeLessThan(order.indexOf('separator'));
+    expect(order[order.length - 1]).toBe('tag-remove');
+  });
+
+  it('buildTagMenu still works with the new parameters omitted', () => {
+    expect(() =>
+      buildTagMenu('character:samus', 'local', 'file', false, {
+        onSearch: vi.fn(), onCopy: vi.fn(),
+      }),
+    ).not.toThrow();
   });
 });
 

@@ -1,6 +1,7 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import type { FileDto } from '../lib/types';
-  import type { Row } from '../lib/tag-session.svelte';
+  import { displayCause, type Row } from '../lib/tag-session.svelte';
   import { categories } from '../lib/categories.svelte';
   import { categoryOf, OTHER_COLOR } from '../lib/namespace';
   import { createPending } from '../lib/pending.svelte';
@@ -83,7 +84,10 @@
   const isPendingStatus = $derived(row.status === 'pending');
   $effect(() => {
     if (isPendingStatus) {
-      rowPending.start();
+      // untrack: start() reads `shown` ($state); without this the effect
+      // would pick up a dependency on it and the 150ms delay-timer flip
+      // would re-run the effect, firing a second identical start (#291).
+      untrack(() => rowPending.start());
       return () => rowPending.end();
     }
   });
@@ -112,7 +116,7 @@
         <span class="status" role="status" aria-label="looking up tags"><Spinner size={12} /></span>
       {/if}
     {:else if row.status === 'error'}
-      <span class="err" role="status">{row.error}</span>
+      <span class="err" role="status">{displayCause(row.error)}</span>
     {:else if row.status === 'no-results'}
       <span class="muted">no tags</span>
     {:else if row.status === 'done'}

@@ -1,9 +1,12 @@
 ---
 source: crates/api/tests/wire_snapshots.rs
-expression: "ImportProgress { files: 10, total: 100, mappings: 55 }"
+expression: "ImportProgress\n{\n    phase: \"library\".into(), files: 10, total: 100, mappings: 55, siblings: 0,\n    parents: 0,\n}"
 ---
 {
+  "phase": "library",
   "files": 10,
   "total": 100,
-  "mappings": 55
+  "mappings": 55,
+  "siblings": 0,
+  "parents": 0
 }

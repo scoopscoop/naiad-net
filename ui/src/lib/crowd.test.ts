@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  bitsForCrowd, crowdForBits, crowdStops, effectiveBits, softCapBits,
+  bitsForCrowd, crowdForBits, crowdStops, effectiveBits, pullBlockedByFloor, softCapBits,
   bytesPerLookup, CROWD_FLOOR, SERVER_FLOOR_BITS, MAX_BITS,
 } from './crowd';
 
@@ -29,10 +29,18 @@ describe('crowd/bits conversion', () => {
     expect(effectiveBits(24, 18)).toBe(18);
     expect(effectiveBits(null, 20)).toBe(20);
   });
-  it('effectiveBits respects the server floor', () => {
-    expect(effectiveBits(24, 10, 16)).toBe(16);   // ceiling below floor => clamped up
-    expect(effectiveBits(null, 10, 16)).toBe(16);
-    expect(effectiveBits(24, 20, 16)).toBe(20);   // ceiling above floor => unchanged
+  it('effectiveBits: the ceiling always wins, even against a finer floor (#300)', () => {
+    // The issue reproduction: a repo advertising the full 256-bit SHA-256
+    // hash and a 256-bit floor must still never get more than the ceiling.
+    expect(effectiveBits(256, 24)).toBe(24);
+    expect(effectiveBits(24, 10)).toBe(10);       // ceiling finer than advertised => unchanged min
+    expect(effectiveBits(null, 20)).toBe(20);
+  });
+  it('pullBlockedByFloor: true only when the floor exceeds the permitted width', () => {
+    expect(pullBlockedByFloor(256, 24, 256)).toBe(true);   // floor demands more than the ceiling allows
+    expect(pullBlockedByFloor(24, 20, 16)).toBe(false);    // floor at or below the permitted width
+    expect(pullBlockedByFloor(24, 20, 20)).toBe(false);    // floor exactly at the permitted width
+    expect(pullBlockedByFloor(24, 20, null)).toBe(false);  // no floor advertised
   });
   it('bytesPerLookup scales with crowd', () => {
     const N = 1_000_000_000;

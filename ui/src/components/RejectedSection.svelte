@@ -1,6 +1,9 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { listRejections } from '../lib/api';
   import type { Rejection } from '../lib/types';
+  import { createPending } from '../lib/pending.svelte';
+  import Spinner from './Spinner.svelte';
 
   interface Props {
     hash: string;
@@ -13,18 +16,28 @@
   let open = $state(false);
   let rejections = $state<Rejection[]>([]);
   let loadVersion = 0;
+  const loadPending = createPending();
 
   $effect(() => {
     // Track both hash and refreshTick to re-fetch on either change.
     const h = hash;
     void refreshTick;
     const v = ++loadVersion;
-    void listRejections(h).then((rej) => {
-      if (v === loadVersion) {
-        rejections = rej;
-      }
-    });
+    // untrack: start() reads `shown` ($state); without this the effect would
+    // pick up a dependency on it and the 150ms delay-timer flip would re-run
+    // the effect, firing a second identical fetch.
+    untrack(() => loadPending.start());
+    void listRejections(h)
+      .then((rej) => {
+        if (v === loadVersion) {
+          rejections = rej;
+        }
+      })
+      .finally(() => loadPending.end());
   });
+
+  // Timers armed against destroyed $state if a load is in flight at unmount.
+  $effect(() => () => loadPending.reset());
 </script>
 
 {#if rejections.length > 0}
@@ -55,11 +68,30 @@
       </ul>
     {/if}
   </div>
+{:else if loadPending.busy}
+  <div class="rejected-section loading-line" role="status">
+    <Spinner size={12} />
+    <span class="head-label">REJECTED</span>
+    <span class="sr">loading rejected tags</span>
+  </div>
 {/if}
 
 <style>
   .rejected-section {
     margin-top: 10px;
+  }
+  .loading-line {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
   .head {
     display: flex;

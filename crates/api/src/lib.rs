@@ -65,6 +65,23 @@ pub struct TagsReq {
     pub tags: Vec<String>,
 }
 
+/// One manual tag for a bounded set of files. The entire batch is atomic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagBatchReq {
+    pub hashes: Vec<String>,
+    pub tag: String,
+}
+
+/// Counts unique files and newly inserted local mappings; `tag` is normalized.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagBatchSummary {
+    pub files: u64,
+    pub added: u64,
+    pub tag: String,
+}
+
+pub const TAG_BATCH_MAX_FILES: usize = 256;
+
 /// A sibling alias `bad -> ideal`. Used both as a list item (`GET /api/siblings`)
 /// and as the `POST /api/siblings/add` body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,7 +180,7 @@ pub struct RepoPullReq {
 pub struct RepoPullSummary {
     pub matched_files: u64,
     pub mappings: u64,
-    /// Advisory notice from the daemon, e.g. a floor clamp-up warning (#179).
+    /// Advisory notice from the daemon, e.g. a refused floor leg (#179, #300).
     /// `Some` at most once per repo+domain per daemon session; `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
@@ -259,7 +276,7 @@ pub struct FilePullRepoResult {
     pub missing_sha256: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Advisory notice from the daemon, e.g. a floor clamp-up warning (#179).
+    /// Advisory notice from the daemon, e.g. a refused floor leg (#179, #300).
     /// `Some` at most once per repo+domain per daemon session; `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
@@ -299,7 +316,7 @@ pub struct PullRepoOutcome {
     pub missing_sha256: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Advisory notice from the daemon, e.g. a floor clamp-up warning (#179).
+    /// Advisory notice from the daemon, e.g. a refused floor leg (#179, #300).
     /// `Some` at most once per repo+domain per daemon session; `None` otherwise.
     /// Mirrors [`FilePullRepoResult::notice`] for the streamed pull path (#192).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -395,11 +412,141 @@ pub struct PullStage {
     /// daemons/UIs interoperable.
     #[serde(default)]
     pub retries: u64,
+    /// Bar-only apply-work progress (#284): summed per-leg apply work
+    /// (`blake3_n + sha256_n`), distinct from the `hashes`/`tags` label
+    /// figures and from the `"applying"` phase's distinct-file
+    /// `chunk`/`chunk_total` (#279). `0` for every non-`"applying"` phase.
+    /// Additive per Maxim 16: an old daemon omits these and
+    /// `#[serde(default)]` yields `0`/`0`, so a new UI falls back to its
+    /// existing `chunk`/`chunk_total` fraction; an old UI ignores them
+    /// outright.
+    #[serde(default)]
+    pub work_done: u64,
+    /// See `work_done`. Constant across both apply legs for a given repo.
+    #[serde(default)]
+    pub work_total: u64,
 }
 
 /// SSE `error` event: stream-fatal only (no repos, bad request).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullError {
+    pub message: String,
+}
+
+/// Request body for `POST /api/repos/push/preview` and
+/// `POST /api/repos/push/stream`. One repo per request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushReq {
+    /// Repo display name, as listed by `GET /api/repos`.
+    pub repo: String,
+    /// BLAKE3 content hashes (hex) of the selected files.
+    pub hashes: Vec<String>,
+    /// Local service ids to push from. **Preview ignores this field** (it
+    /// reports every local service present, plus which ones it would tick).
+    /// The stream requires it non-empty.
+    #[serde(default)]
+    pub services: Vec<i64>,
+    /// Push every file in the library rather than `hashes` (#295). The daemon
+    /// resolves the file set itself, so the client sends no hashes at all —
+    /// a whole-library request would otherwise be megabytes of JSON. When set,
+    /// `hashes` is ignored and may be empty.
+    #[serde(default)]
+    pub whole_library: bool,
+}
+
+/// One local service present in the selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushServiceDto {
+    pub id: i64,
+    /// Display name, e.g. "my tags" or "Plugin: booru (danbooru)".
+    pub name: String,
+    /// `services.origin` (ADR 0026). Absent = manual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// "manual" | "scraped" | "generated". Stringly-typed on the wire,
+    /// matching `PullStage.phase`'s precedent.
+    pub kind: String,
+    /// (file, tag) pairs attributed to this service in the selection.
+    pub mappings: u64,
+    /// Of those, pairs already in the ledger for this repo.
+    pub pushed: u64,
+    /// Whether the dialog should tick this row: the remembered choice for this
+    /// repo, or `kind != "generated"` when there is no remembered choice.
+    pub selected: bool,
+}
+
+/// Response body for `POST /api/repos/push/preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushPreviewDto {
+    pub repo: String,
+    /// Requested hashes resolved to a file in the library.
+    pub files: u64,
+    /// Requested hashes that resolved to nothing (deleted, never imported).
+    /// Never pushed, never counted.
+    pub skipped_files: u64,
+    /// Every local service supplying at least one pair in the selection,
+    /// ordered `priority DESC, id ASC` — the attribution order, so the list
+    /// reads top-down as "who wins what".
+    pub services: Vec<PushServiceDto>,
+}
+
+/// SSE `connecting` — emitted once, after the repo, the account and the caps
+/// handshake are all resolved and the work list is built. Its arrival is the
+/// signal that nothing can fail-fast any more.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushConnecting {
+    pub repo: String,
+    pub files: u64,
+    pub services: u64,
+    /// Rows that will actually be sent (already-pushed rows excluded).
+    pub rows_total: u64,
+    /// Rows skipped because the ledger already has them.
+    pub skipped: u64,
+}
+
+/// SSE `progress` — every `PUSH_PROGRESS_STRIDE` rows and once at the end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushProgress {
+    pub repo: String,
+    pub done: u64,
+    pub total: u64,
+    pub pushed: u64,
+    pub failed: u64,
+}
+
+/// One row the repo would not take. `file` is the BLAKE3 hex; `tag` is the
+/// canonical tag text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushRowError {
+    pub file: String,
+    pub tag: String,
+    pub message: String,
+}
+
+/// SSE `summary` — terminal on success or partial failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushSummary {
+    pub repo: String,
+    pub pushed: u64,
+    pub failed: u64,
+    pub skipped: u64,
+    /// At most `PUSH_ERROR_SAMPLE` entries.
+    pub errors: Vec<PushRowError>,
+    /// Failures beyond the sample cap.
+    #[serde(default)]
+    pub errors_truncated: u64,
+    /// True when the consecutive-failure breaker stopped the job early.
+    #[serde(default)]
+    pub aborted: bool,
+}
+
+/// SSE `error` — terminal, cannot-begin only.
+///
+/// Deliberately a separate type from [`PullError`] despite the identical
+/// shape: a handler named `repos_push_stream_handler` emitting a `PullError`
+/// is the kind of thing that survives into a grep three months later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushError {
     pub message: String,
 }
 
@@ -545,14 +692,22 @@ pub struct SourceImportReq {
     pub library_only: bool,
 }
 
-/// A progress tick streamed during a library import over
-/// `GET /api/source/import/stream`. `files`/`total` count files processed;
-/// `mappings` is the running total of tags applied so far.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A progress tick streamed during a Hydrus import over
+/// `GET /api/source/import/stream`. `phase` names the stage: `"library"` for
+/// a library-scoped import (the only phase it has); `"backfill"`,
+/// `"mappings"`, `"resolve"`, `"done"` for a full import.
+/// `files`/`total` count files processed during the `"library"` phase (0 for
+/// full-import phases, which are not file-counted). `mappings`/`siblings`/
+/// `parents` are running totals applied so far (`siblings`/`parents` are
+/// always 0 during `"library"`, which does no relation work).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportProgress {
+    pub phase: String,
     pub files: u64,
     pub total: u64,
     pub mappings: u64,
+    pub siblings: u64,
+    pub parents: u64,
 }
 
 /// Result of a bulk import: `POST /api/source/import` response.
@@ -795,6 +950,31 @@ pub struct GallerySortDto {
     pub direction: String,
 }
 
+/// Per-section collapse state for the nav rail, persisted as internal UI state.
+/// All sections default to open (`false`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RailCollapsedDto {
+    pub saved: bool,
+    pub browse: bool,
+    pub namespaces: bool,
+}
+
+/// Nav rail width and collapse state persisted as internal UI state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RailViewDto {
+    pub width: u32,
+    pub collapsed: RailCollapsedDto,
+}
+
+impl Default for RailViewDto {
+    fn default() -> Self {
+        Self {
+            width: 180,
+            collapsed: RailCollapsedDto::default(),
+        }
+    }
+}
+
 // Route paths — the single source of truth for daemon router and clients.
 pub const THUMB_STREAM: &str = "/thumb-stream";
 pub const API_SCAN: &str = "/api/scan";
@@ -806,6 +986,7 @@ pub const API_TAGS_RAW: &str = "/api/tags/raw";
 pub const API_TAGS_DETAILED: &str = "/api/tags/detailed";
 pub const API_TAGS_RELATIONS: &str = "/api/tags/relations";
 pub const API_TAGS_ADD: &str = "/api/tags/add";
+pub const API_TAGS_ADD_BATCH: &str = "/api/tags/add-batch";
 pub const API_TAGS_REMOVE: &str = "/api/tags/remove";
 pub const API_TAGS_COMPLETE: &str = "/api/tags/complete";
 pub const API_NAMESPACES: &str = "/api/namespaces";
@@ -828,6 +1009,12 @@ pub const API_REPOS: &str = "/api/repos";
 pub const API_REPOS_REATTACH: &str = "/api/repos/reattach";
 pub const API_REPOS_PULL: &str = "/api/repos/pull";
 pub const API_REPOS_SUBMIT: &str = "/api/repos/submit";
+/// `POST /api/repos/push/preview` — enumerate the local services present in a
+/// selection, with per-service counts, kind and default tick state (#292).
+pub const API_REPOS_PUSH_PREVIEW: &str = "/api/repos/push/preview";
+/// `POST /api/repos/push/stream` — SSE: sign and submit every not-yet-pushed
+/// (file, tag) pair in the selection to one repo (#292).
+pub const API_REPOS_PUSH_STREAM: &str = "/api/repos/push/stream";
 pub const API_RELATIONS_SUBMIT: &str = "/api/relations/submit";
 pub const API_RELATIONS_PULL: &str = "/api/relations/pull";
 pub const API_RELATIONS: &str = "/api/relations";
@@ -848,6 +1035,37 @@ pub const API_REJECT: &str = "/api/reject";
 pub const API_REJECTIONS: &str = "/api/rejections";
 pub const API_HEALTH: &str = "/api/health";
 pub const API_VIEW_SORT: &str = "/api/view/sort";
+
+pub const API_VIEW_RAIL: &str = "/api/view/rail";
+/// `GET /api/saved-searches` — list nav-rail saved searches.
+/// `POST /api/saved-searches` — create a new saved search.
+/// `DELETE /api/saved-searches?id=<n>` — delete by id.
+pub const API_SAVED_SEARCHES: &str = "/api/saved-searches";
+/// `POST /api/saved-searches/reorder` — reorder saved searches.
+pub const API_SAVED_SEARCHES_REORDER: &str = "/api/saved-searches/reorder";
+
+/// One saved search as returned by the API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSearchDto {
+    pub id: i64,
+    pub name: String,
+    pub query: String,
+}
+
+/// Request body for `POST /api/saved-searches`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSearchCreateDto {
+    pub name: String,
+    pub query: String,
+}
+
+/// Request body for `POST /api/saved-searches/reorder`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSearchReorderDto {
+    pub ids: Vec<i64>,
+}
+
+pub const API_FACETS_COUNTS: &str = "/api/facets/counts";
 
 /// Request body for `POST /api/repos/priority`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -986,6 +1204,45 @@ pub const API_TAGGER_SESSION_ID: &str = "/api/tagger/session/{id}";
 pub const API_TAGGER_SESSION_CURATION: &str = "/api/tagger/session/{id}/curation";
 pub const API_HYDRUS_RELATIONS: &str = "/api/hydrus/relations";
 pub const API_HYDRUS_RELATIONS_STREAM: &str = "/api/hydrus/relations/stream";
+
+// ── Facet counts (#288) ─────────────────────────────────────────────────────
+
+/// File-type breakdown returned by `GET /api/facets/counts`.
+///
+/// Counts have the exact semantics of the corresponding predicate strings, so
+/// the UI count and the query result are never out of step.
+///
+/// `image`     ↔ `system:type=image`
+/// `animation` ↔ `system:type=animation`
+/// `video`     ↔ `system:type=video`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FacetTypeCountsDto {
+    pub image: u64,
+    pub animation: u64,
+    pub video: u64,
+}
+
+/// Date-bucket counts for one date field (imported_at / created_at / modified_at).
+///
+/// `last_7_days`  ↔ `system:<field><1w`
+/// `last_30_days` ↔ `system:<field><1m`
+/// `this_year`    ↔ `system:<field>>=<YYYY>-01-01` (current calendar year)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FacetDateCountsDto {
+    pub last_7_days: u64,
+    pub last_30_days: u64,
+    pub this_year: u64,
+}
+
+/// Response body for `GET /api/facets/counts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FacetCountsDto {
+    #[serde(rename = "type")]
+    pub kind: FacetTypeCountsDto,
+    pub imported: FacetDateCountsDto,
+    pub created: FacetDateCountsDto,
+    pub modified: FacetDateCountsDto,
+}
 
 // ── Known URLs and File Notes DTOs (spec 2026-08-28-known-urls-and-file-notes, M6) ──
 
@@ -1183,6 +1440,10 @@ pub struct TagDetailDto {
     /// Display/filter metadata only — asserted, not proven.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// Shared-service display names this file's tag has already been pushed to
+    /// (#292). Empty = not pushed. Additive; old clients ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pushed: Vec<String>,
 }
 
 /// One literal stored mapping row for a file (the `/api/tags/raw` view): the
@@ -1409,6 +1670,82 @@ mod tests {
         };
         let back: SubmitReq = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(r, back);
+    }
+
+    #[test]
+    fn push_dtos_round_trip() {
+        let req = PushReq {
+            repo: "ptr".into(),
+            hashes: vec!["9".repeat(64)],
+            services: vec![4, 1],
+            whole_library: false,
+        };
+        let back: PushReq = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        assert_eq!(req, back);
+        // The preview omits `services`; it must still deserialise.
+        let req: PushReq = serde_json::from_str(r#"{"repo":"ptr","hashes":["aa"]}"#).unwrap();
+        assert!(
+            req.services.is_empty(),
+            "absent services deserialises as empty"
+        );
+        // #295: an old client sends no `whole_library`, which must mean "the
+        // selection", not "the whole library".
+        assert!(
+            !req.whole_library,
+            "absent whole_library deserialises as false"
+        );
+        let whole: PushReq =
+            serde_json::from_str(r#"{"repo":"ptr","hashes":[],"whole_library":true}"#).unwrap();
+        assert!(whole.whole_library);
+        assert!(
+            whole.hashes.is_empty(),
+            "a whole-library push sends no hashes"
+        );
+    }
+
+    #[test]
+    fn push_service_dto_manual_omits_origin() {
+        let manual = PushServiceDto {
+            id: 1,
+            name: "my tags".into(),
+            origin: None,
+            kind: "manual".into(),
+            mappings: 27,
+            pushed: 12,
+            selected: true,
+        };
+        let json = serde_json::to_string(&manual).unwrap();
+        assert!(!json.contains("\"origin\""), "manual omits origin: {json}");
+        let back: PushServiceDto = serde_json::from_str(&json).unwrap();
+        assert_eq!(manual, back);
+        assert!(back.origin.is_none());
+    }
+
+    #[test]
+    fn push_summary_defaults_the_additive_fields() {
+        let s: PushSummary =
+            serde_json::from_str(r#"{"repo":"ptr","pushed":3,"failed":0,"skipped":1,"errors":[]}"#)
+                .unwrap();
+        assert_eq!(
+            s.errors_truncated, 0,
+            "absent errors_truncated defaults to 0"
+        );
+        assert!(!s.aborted, "absent aborted defaults to false");
+    }
+
+    #[test]
+    fn tag_detail_dto_pushed_is_additive() {
+        // Absent on the wire (an old daemon) → empty.
+        let d: TagDetailDto =
+            serde_json::from_str(r#"{"tag":"character:samus","presence":"local","services":[]}"#)
+                .unwrap();
+        assert!(d.pushed.is_empty());
+        // Empty → omitted, so today's JSON does not move.
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(
+            !json.contains("\"pushed\""),
+            "empty pushed is omitted: {json}"
+        );
     }
 
     #[test]

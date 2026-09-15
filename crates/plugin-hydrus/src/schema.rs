@@ -16,6 +16,13 @@ fn err(e: impl std::fmt::Display) -> PluginError {
     PluginError(format!("hydrus db: {e}"))
 }
 
+/// Boundary-log interval for the PTR streaming reads below (docstrings on
+/// these methods cite 50-200M rows at full PTR scale). Reuses
+/// [`crate::is_import_progress_tick`]'s cadence helper rather than
+/// duplicating it; matches the 1M-mutation heartbeat cadence used by the
+/// bridge's own sidecar sync apply loop.
+const PTR_STREAM_TICK_EVERY: u64 = 1_000_000;
+
 /// Hydrus `services.service_type` for a remote tag repository (e.g. the PTR).
 ///
 /// These match Hydrus' `HydrusConstants` service-type enum: a remote tag
@@ -554,6 +561,7 @@ impl HydrusDb {
             Some(h) => stmt.query([h as i64]).map_err(err)?,
             None => stmt.query([]).map_err(err)?,
         };
+        let mut seen: u64 = 0;
         while let Some(row) = rows.next().map_err(err)? {
             let hash_id: i64 = row.get(0).map_err(err)?;
             let sha: String = row.get(1).map_err(err)?;
@@ -564,6 +572,10 @@ impl HydrusDb {
             } else {
                 format!("{ns}:{sub}")
             };
+            seen += 1;
+            if crate::is_import_progress_tick(seen, PTR_STREAM_TICK_EVERY) {
+                tracing::info!(target: "hydrus", table = %table_name, deleted, seen, "streaming PTR mappings pass");
+            }
             if let Ok(tag) = Tag::parse(&raw) {
                 if !sink(hash_id as u64, &sha, &tag.to_string(), deleted) {
                     return Ok(false);
@@ -629,9 +641,14 @@ impl HydrusDb {
         );
         let mut stmt = self.conn.prepare(&sql).map_err(err)?;
         let mut rows = stmt.query([]).map_err(err)?;
+        let mut seen: u64 = 0;
         while let Some(row) = rows.next().map_err(err)? {
             let id: i64 = row.get(0).map_err(err)?;
             let sha: String = row.get(1).map_err(err)?;
+            seen += 1;
+            if crate::is_import_progress_tick(seen, PTR_STREAM_TICK_EVERY) {
+                tracing::info!(target: "hydrus", svc, seen, "streaming PTR hash id map");
+            }
             if !sink(id as u64, &sha) {
                 return Ok(());
             }
@@ -685,6 +702,7 @@ impl HydrusDb {
         );
         let mut stmt = self.conn.prepare(&sql).map_err(err)?;
         let mut rows = stmt.query([]).map_err(err)?;
+        let mut seen: u64 = 0;
         while let Some(row) = rows.next().map_err(err)? {
             let id: i64 = row.get(0).map_err(err)?;
             let ns: String = row.get(1).map_err(err)?;
@@ -694,6 +712,10 @@ impl HydrusDb {
             } else {
                 format!("{ns}:{sub}")
             };
+            seen += 1;
+            if crate::is_import_progress_tick(seen, PTR_STREAM_TICK_EVERY) {
+                tracing::info!(target: "hydrus", svc, seen, "streaming PTR tag id map");
+            }
             let Ok(tag) = Tag::parse(&raw) else {
                 continue; // skip unparseable, same as repository_tag_id_map
             };
@@ -734,9 +756,14 @@ impl HydrusDb {
         let lo = lo_hash_id.min(i64::MAX as u64) as i64;
         let hi = hi_hash_id.min(i64::MAX as u64) as i64;
         let mut rows = stmt.query(params![lo, hi]).map_err(err)?;
+        let mut seen: u64 = 0;
         while let Some(r) = rows.next().map_err(err)? {
             let hash_vec: Vec<u8> = r.get(0).map_err(err)?;
             let tag_id: i64 = r.get(1).map_err(err)?;
+            seen += 1;
+            if crate::is_import_progress_tick(seen, PTR_STREAM_TICK_EVERY) {
+                tracing::info!(target: "hydrus", svc, lo_hash_id, hi_hash_id, seen, "streaming PTR id-band mappings");
+            }
             let Ok(hash) = <[u8; 32]>::try_from(hash_vec.as_slice()) else {
                 continue; // a non-32-byte hash blob cannot be a sha256 key
             };
@@ -770,6 +797,7 @@ impl HydrusDb {
         );
         let mut stmt = self.conn.prepare(&sql).map_err(err)?;
         let mut rows = stmt.query([]).map_err(err)?;
+        let mut seen: u64 = 0;
         while let Some(row) = rows.next().map_err(err)? {
             let tag_id: i64 = row.get(0).map_err(err)?;
             let sid: i64 = row.get(1).map_err(err)?;
@@ -780,6 +808,10 @@ impl HydrusDb {
             } else {
                 format!("{ns}:{sub}")
             };
+            seen += 1;
+            if crate::is_import_progress_tick(seen, PTR_STREAM_TICK_EVERY) {
+                tracing::info!(target: "hydrus", svc, seen, "streaming PTR tag translation");
+            }
             if Tag::parse(&raw).is_err() {
                 continue; // F10: skip unparseable tags
             }

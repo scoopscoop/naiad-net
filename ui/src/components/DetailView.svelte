@@ -1,14 +1,17 @@
 <script lang="ts">
   import type { FileDto, RawTagRow, TagDetail } from '../lib/types';
   import { tagsDetailed, fileTagsRaw, addTags, removeTags, report as sendReport } from '../lib/api';
+  import { runSubmitTag } from '../lib/push-runner';
   import { contextMenu } from '../lib/context-menu.svelte';
   import { buildRawTagMenu } from '../lib/menu-items';
   import { createRejectFlow } from '../lib/reject-flow.svelte';
   import { createPullRemote } from '../lib/pull-remote.svelte';
-  import { pullFailure } from '../lib/pull-failure.svelte';
+  import { modals } from '../lib/modal-stack.svelte';
+  import { tagData } from '../lib/tag-data.svelte';
   import { groupByCategory } from '../lib/namespace';
   import { categories } from '../lib/categories.svelte';
   import { view } from '../lib/settings.svelte';
+  import { createPending } from '../lib/pending.svelte';
   import ImageStage from './ImageStage.svelte';
   import TagGroupList from './TagGroupList.svelte';
   import IdentityCard from './IdentityCard.svelte';
@@ -18,8 +21,9 @@
   import KnownUrlsSection from './KnownUrlsSection.svelte';
   import NotesPanel from './NotesPanel.svelte';
   import ReportModal from './ReportModal.svelte';
+  import PushDialog from './PushDialog.svelte';
   import RejectFlash from './RejectFlash.svelte';
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
 
   interface Props {
     file: FileDto;
@@ -31,6 +35,9 @@
     position?: { index: number; total: number } | null;
     /** Opens a new gallery tab searching for the given tag (spec §6.2). */
     onsearchtag: (tag: string) => void;
+    /** Attached subscribed repo names, in listRepos() order. Empty = no push
+     *  rows in the tag menu (#292 §8.2). */
+    repos?: string[];
   }
 
   let {
@@ -42,6 +49,7 @@
     onnext = () => {},
     position = null,
     onsearchtag,
+    repos = [],
   }: Props = $props();
 
   let tags = $state<TagDetail[]>([]);
@@ -99,9 +107,14 @@
     if (!showRaw) return;
     rawSeq += 1;
     const seq = rawSeq;
+    // untrack: start() reads `shown` ($state); without this the effect would
+    // pick up a dependency on it and the 150ms delay-timer flip would re-run
+    // the effect, firing a second identical fetch.
+    untrack(() => rawPending.start());
     fileTagsRaw(hash)
       .then((r) => { if (seq === rawSeq && file.hash === hash) rawTags = r; })
-      .catch((e) => { if (seq === rawSeq && file.hash === hash) report(e); });
+      .catch((e) => { if (seq === rawSeq && file.hash === hash) report(e); })
+      .finally(() => rawPending.end());
   });
   let paneEl = $state<HTMLElement>();
   let paneH = $state(0);
@@ -116,6 +129,14 @@
    *  same hash — the file-change effect's, overtaken by a mutation's refresh —
    *  cannot resurrect the tag the mutation just removed. */
   let requestId = 0;
+
+  /** Grace-guarded busy flags for the two tag reads (Inspector.svelte:49).
+   *  Arrow-key paging over warm files must leave the panel completely still. */
+  const tagsPending = createPending();
+  const rawPending = createPending();
+
+  // Timers armed against destroyed $state if a read is in flight at unmount.
+  $effect(() => () => { tagsPending.reset(); rawPending.reset(); });
 
   /** Bumped after reject or restore to tell RejectedSection to re-fetch. */
   let rejectedSectionTick = $state(0);
@@ -142,7 +163,8 @@
   const busy = $derived(mutating);
 
   function report(e: unknown) {
-    onerror(e instanceof Error ? e.message : String(e));
+    console.warn('DetailView:', e instanceof Error ? e.message : String(e));
+    onerror("That didn't go through. Check the connection and try again.");
   }
 
   // Pull-remote acts on the single displayed file — targets is always [file.hash].
@@ -159,21 +181,48 @@
    *  which fires on blur, so a click on Add or a remove `x` can land on a guard
    *  the user never saw take hold. */
   function rejectBusy() {
-    report(new Error('Another change is still saving. Try again in a moment.'));
+    onerror('Another change is still saving. Try again in a moment.');
   }
 
   async function load(hash: string, seq: number) {
+    // untrack: start() reads `shown` ($state). load() is called synchronously
+    // from the file-change $effect below; without this the effect would pick
+    // up a dependency on `shown` and the 150ms delay-timer flip would re-run
+    // it, firing a second identical fetch.
+    untrack(() => tagsPending.start());
     try {
       const next = await tagsDetailed(hash, view.localOnly);
       if (seq === requestId && file.hash === hash) tags = next;
     } catch (e) {
       if (seq === requestId && file.hash === hash) report(e);
+    } finally {
+      tagsPending.end();
     }
   }
 
   async function refresh(hash: string) {
     requestId += 1;
     await load(hash, requestId);
+  }
+
+  /** Tag scoped to the file whose >3-repo push dialog is open, else null. */
+  let pushDialogTag = $state<string | null>(null);
+
+  /** #292 D2a: one tag, one repo, one toast. Goes through `runSubmitTag`, not
+   *  a bare `submitTag`: §8.6 promises a success line and this component has
+   *  no success surface (only `onerror` and the hard-coded "Report sent"), so
+   *  the push-tags activity job carries both outcomes — spec §8.5 amendment,
+   *  2026-09-03. Refresh unconditionally: this component owns the file the
+   *  tag belongs to. */
+  function pushTag(tag: string, repo: string) {
+    void runSubmitTag({
+      repo,
+      hash: file.hash,
+      tag,
+      onSettled: (ok) => {
+        if (ok) void refresh(file.hash);
+      },
+    });
   }
 
   // Reload tags whenever the shown file changes. Read `file.hash` first so the
@@ -189,6 +238,18 @@
     load(hash, requestId);
   });
 
+  /** #314: a repo purge deletes mappings for the file this tab is showing, and
+   *  the effect above never re-runs — the hash has not moved. `refresh()` keeps
+   *  the current rows on screen until the new ones land, where re-running that
+   *  effect would clear the add-tag field and the reject flash mid-view. */
+  let lastTagTick = tagData.tick;
+  $effect(() => {
+    const t = tagData.tick;
+    if (t === lastTagTick) return;
+    lastTagTick = t;
+    void refresh(file.hash);
+  });
+
   // Arrow-key navigation across the gallery snapshot. Re-bound when the handlers
   // change so the listener always calls the current tab's prev/next. Ignored
   // while a text field is focused so arrows still move the caret in "add tag".
@@ -198,8 +259,10 @@
     function onKey(e: KeyboardEvent) {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-      // #228: the failure notice is modal — arrows must not navigate behind it.
-      if (pullFailure.current !== null) return;
+      // #307: any open modal layer — the pull-failure notice (#228), a push
+      // dialog, a report dialog — owns the keyboard; arrows must not navigate
+      // the gallery behind it.
+      if (modals.blocked) return;
       if (e.key === 'ArrowRight') onnext();
       else if (e.key === 'ArrowLeft') onprev();
     }
@@ -306,7 +369,15 @@
     <h2 title={file.name}>{file.name}</h2>
 
     <h3 class="section between">
-      <span>TAGS · {showRaw ? rawCounts.length : tags.length}</span>
+      <span>
+        TAGS · {showRaw ? rawCounts.length : tags.length}
+        <span class="loading" role="status">
+          {#if showRaw ? rawPending.busy : tagsPending.busy}
+            <Spinner size={12} />
+            <span class="sr">loading tags</span>
+          {/if}
+        </span>
+      </span>
       <div class="section-actions">
         <button
           class="raw-toggle"
@@ -353,8 +424,11 @@
         {busyTag}
         mutating={busy}
         fileHash={file.hash}
+        {repos}
         onremove={remove}
         onreject={reject}
+        onpush={pushTag}
+        onpushdialog={(tag) => (pushDialogTag = tag)}
         {onsearchtag}
       />
     {/if}
@@ -413,6 +487,15 @@
   />
 {/if}
 
+{#if pushDialogTag}
+  <PushDialog
+    hashes={[file.hash]}
+    {repos}
+    onclose={() => (pushDialogTag = null)}
+    onsettled={(ok) => { if (ok) void refresh(file.hash); }}
+  />
+{/if}
+
 <style>
   .pane {
     height: 100%;
@@ -443,6 +526,19 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
+  }
+  .section .loading {
+    display: inline-flex;
+    align-items: center;
+    margin-left: 6px;
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
   .note {
     margin: 8px 2px 0;
@@ -492,20 +588,6 @@
   form button[aria-disabled='true'] {
     opacity: 0.5;
     cursor: default;
-  }
-  .rate {
-    margin-top: 8px;
-    padding: 9px 11px;
-    background: var(--ink-900);
-    border: 1px solid var(--line-soft);
-    border-radius: 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-  }
-  .rate-head {
-    font: 600 11px/1 var(--mono);
-    color: var(--text);
   }
   .section-actions {
     display: flex;

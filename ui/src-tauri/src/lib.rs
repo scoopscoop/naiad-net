@@ -526,6 +526,60 @@ fn save_tile(
     set_tile(&lock, &path, tile).map_err(|e| format!("could not save view state: {e}"))
 }
 
+/// Mirror the app's aggregate progress onto the OS taskbar button (#281, #289).
+///
+/// The UI already throttles this to ~5/s with a trailing edge, so the final
+/// value always lands (`ui/src/lib/taskbar.ts`); this end is a pass-through.
+/// On Windows the taskbar work happens on the main thread, where tao/wry have
+/// already put the process's STA and where `naiad_taskbar` caches the
+/// ITaskbarList3 — the command thread pool must not create apartments of its
+/// own there. On Linux there is no such hop: zbus's blocking connection is
+/// thread-safe, so the command thread pool calls `naiad_taskbar::set_progress`
+/// directly.
+///
+/// `state` is one of "none" | "indeterminate" | "normal" | "error"; `fraction`
+/// is 0..1 and is only meaningful for "normal". A missing taskbar is not a
+/// user-facing failure, so the caller logs and ignores the Err.
+#[tauri::command]
+fn set_taskbar_progress(
+    window: tauri::WebviewWindow,
+    state: String,
+    fraction: Option<f64>,
+) -> Result<(), String> {
+    let parsed = naiad_taskbar::parse_state(&state)
+        .ok_or_else(|| format!("unknown taskbar state {state:?}"))?;
+    #[cfg(windows)]
+    {
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+        window
+            .app_handle()
+            .run_on_main_thread(move || {
+                if let Err(e) = naiad_taskbar::set_progress(hwnd, parsed, fraction) {
+                    log::debug!("taskbar progress: {e}");
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // No main-thread hop needed here: zbus's blocking connection is
+        // thread-safe, and emitting the signal is a non-blocking write, not
+        // a call into a UI toolkit's apartment/thread affinity like Windows'
+        // ITaskbarList3 (#289).
+        if let Err(e) = naiad_taskbar::set_progress(0, parsed, fraction) {
+            log::debug!("taskbar progress: {e}");
+        }
+        let _ = &window;
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        // No taskbar backend on this platform; the command is accepted and
+        // ignored so the UI needs no platform branch of its own.
+        let _ = (&window, parsed, fraction);
+    }
+    Ok(())
+}
+
 /// Extract the `host:port` authority from the daemon's startup line.
 ///
 /// `"naiad daemon on http://127.0.0.1:54321"` -> `Some("127.0.0.1:54321")`.
@@ -720,25 +774,47 @@ fn resolve_db_arg() -> Result<(String, naiad_bootstrap::DbPathResolution), Strin
     Ok((path, resolution))
 }
 
-/// Read `[log].console` from the `naiad.toml` beside the database. Returns
-/// `Some(value)` when the key is explicitly present, `None` when absent or
-/// when the file cannot be read — a debug switch must never block startup.
-fn toml_console_setting() -> Option<bool> {
+/// The `[log]` section of `naiad.toml`, as read by the shell for both the
+/// debug-console switch and the desktop log level.
+#[derive(serde::Deserialize, Default)]
+struct LogSection {
+    /// `None` when the key is absent from the file.
+    #[serde(default)]
+    console: Option<bool>,
+    /// `None` when the key is absent from the file.
+    #[serde(default)]
+    level: Option<String>,
+}
+
+/// Read the `[log]` section of `naiad.toml` beside the database, in one
+/// place, so `toml_console_setting` and `toml_log_level` share a single
+/// parse of the file. Returns `None` when the db path is unresolvable, the
+/// file cannot be read, or does not parse — a debug switch or log level must
+/// never block startup.
+fn read_toml_log_section() -> Option<LogSection> {
     #[derive(serde::Deserialize, Default)]
     struct Root {
         #[serde(default)]
         log: LogSection,
     }
-    #[derive(serde::Deserialize, Default)]
-    struct LogSection {
-        /// `None` when the key is absent from the file.
-        #[serde(default)]
-        console: Option<bool>,
-    }
     let db = resolve_db_path()?;
     let toml_path = db.with_file_name("naiad.toml");
     let text = std::fs::read_to_string(&toml_path).ok()?;
-    toml::from_str::<Root>(&text).ok()?.log.console
+    Some(toml::from_str::<Root>(&text).ok()?.log)
+}
+
+/// Read `[log].console` from the `naiad.toml` beside the database. Returns
+/// `Some(value)` when the key is explicitly present, `None` when absent or
+/// when the file cannot be read — a debug switch must never block startup.
+fn toml_console_setting() -> Option<bool> {
+    read_toml_log_section()?.console
+}
+
+/// Read `[log].level` from the `naiad.toml` beside the database. Returns
+/// `Some(value)` when the key is explicitly present, `None` when absent or
+/// when the file cannot be read — logging must never block startup.
+fn toml_log_level() -> Option<String> {
+    read_toml_log_section()?.level
 }
 
 /// If requested, give this GUI-subsystem process a real console window so the
@@ -774,18 +850,85 @@ pub fn init_debug_console() {
     }
 }
 
+/// Map [`naiad_bootstrap::LogLevel`] to the `log` crate's level filter.
+fn level_filter(level: naiad_bootstrap::LogLevel) -> log::LevelFilter {
+    match level {
+        naiad_bootstrap::LogLevel::Off => log::LevelFilter::Off,
+        naiad_bootstrap::LogLevel::Error => log::LevelFilter::Error,
+        naiad_bootstrap::LogLevel::Warn => log::LevelFilter::Warn,
+        naiad_bootstrap::LogLevel::Info => log::LevelFilter::Info,
+        naiad_bootstrap::LogLevel::Debug => log::LevelFilter::Debug,
+        naiad_bootstrap::LogLevel::Trace => log::LevelFilter::Trace,
+    }
+}
+
+/// Build the `tauri-plugin-log` plugin: stderr always, plus a rotating
+/// `naiad-desktop.log` beside `naiad.db` when the db path is resolvable
+/// (logging must never block startup, so an unresolvable db path degrades to
+/// stderr-only). Our own crates (`app_lib`, `naiad_taskbar`) get the
+/// resolved level; everything else (wry/tauri/webview chatter) stays at
+/// `info` so a `debug` setting does not flood the file.
+fn log_plugin<R: tauri::Runtime>(
+    resolution: &naiad_bootstrap::LogLevelResolution,
+) -> tauri::plugin::TauriPlugin<R> {
+    let filter = level_filter(resolution.level);
+    let mut builder = tauri_plugin_log::Builder::new()
+        .clear_targets()
+        .target(tauri_plugin_log::Target::new(
+            tauri_plugin_log::TargetKind::Stderr,
+        ))
+        .level(log::LevelFilter::Info)
+        .level_for("app_lib", filter)
+        .level_for("naiad_taskbar", filter)
+        .max_file_size(1024 * 1024)
+        .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepOne);
+
+    if let Some(dir) = resolve_db_path().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        builder = builder.target(tauri_plugin_log::Target::new(
+            tauri_plugin_log::TargetKind::Folder {
+                path: dir,
+                file_name: Some("naiad-desktop".into()),
+            },
+        ));
+    }
+
+    builder.build()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let log_resolution = naiad_bootstrap::resolve_desktop_log_level(
+        std::env::var("RUST_LOG").ok().as_deref(),
+        toml_log_level().as_deref(),
+    );
     let app = tauri::Builder::default()
+        .plugin(log_plugin(&log_resolution))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             daemon_state,
             load_view_state,
             save_inspector_collapsed,
-            save_tile
+            save_tile,
+            set_taskbar_progress
         ])
-        .setup(|app| {
+        .setup(move |app| {
+            // The log plugin's own `setup` runs before this closure, so the
+            // global logger is already attached — these are the first lines
+            // the desktop shell logs.
+            log::info!(
+                "desktop log level: {} from {}",
+                level_filter(log_resolution.level),
+                log_resolution.source.name()
+            );
+            for (skipped_source, skipped_val) in &log_resolution.skipped_directives {
+                log::warn!(
+                    "{}: {:?} is a filter directive, not a level; the desktop shell ignores it",
+                    skipped_source.name(),
+                    skipped_val
+                );
+            }
+
             app.manage(ViewStateLock::default());
             app.manage(DaemonStatus {
                 state: Mutex::new(Status::Starting),
@@ -827,15 +970,42 @@ pub fn run() {
             let window_for_state = window.clone();
             let saver = window_state_path.clone().map(WindowStateSaver::new);
             window.on_window_event(move |event| {
-                let Some(saver) = saver.as_ref() else {
-                    return;
-                };
                 match event {
                     WindowEvent::Resized(_)
                     | WindowEvent::Moved(_)
-                    | WindowEvent::ScaleFactorChanged { .. } => saver.record(&window_for_state),
+                    | WindowEvent::ScaleFactorChanged { .. } => {
+                        if let Some(saver) = saver.as_ref() {
+                            saver.record(&window_for_state);
+                        }
+                    }
                     WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
-                        saver.flush(&window_for_state)
+                        if let Some(saver) = saver.as_ref() {
+                            saver.flush(&window_for_state);
+                        }
+                        // #281: never leave a progress bar on a taskbar button whose
+                        // window is going away. Called directly, not via
+                        // run_on_main_thread: tao delivers window events on the event
+                        // loop thread (so this is already the right thread and the right
+                        // thread-local), and posting a task at shutdown risks it never
+                        // being drained. On `Destroyed` the HWND is already gone and the
+                        // call harmlessly fails; `CloseRequested` is the one that counts.
+                        #[cfg(windows)]
+                        if let Ok(hwnd) = window_for_state.hwnd() {
+                            let _ = naiad_taskbar::set_progress(
+                                hwnd.0 as isize,
+                                naiad_taskbar::ProgressState::None,
+                                None,
+                            );
+                        }
+                        // #289: same rule on Linux, minus the HWND lookup — the
+                        // dock identifies the window by desktop-file id, not a
+                        // handle, so `_handle` is unused (see naiad_taskbar::unity).
+                        #[cfg(target_os = "linux")]
+                        let _ = naiad_taskbar::set_progress(
+                            0,
+                            naiad_taskbar::ProgressState::None,
+                            None,
+                        );
                     }
                     _ => {}
                 }
@@ -1476,6 +1646,7 @@ mod tests {
             "load_view_state",
             "save_inspector_collapsed",
             "save_tile",
+            "set_taskbar_progress",
         ] {
             let permission =
                 serde_json::Value::from(format!("allow-{}", command.replace('_', "-")));

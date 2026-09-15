@@ -5,6 +5,8 @@ import {
   applyCompletion,
   mergeNamespaces,
   quoteTagForQuery,
+  systemHints,
+  isSystemToken,
 } from './completion';
 
 describe('lastToken', () => {
@@ -120,5 +122,79 @@ describe('mergeNamespaces', () => {
     ];
     const out = mergeNamespaces('art', lib, []);
     expect(out.map((n) => n.namespace)).toEqual(['artist']);
+  });
+});
+
+describe('systemHints', () => {
+  it('does not trigger below three characters or on a real tag', () => {
+    expect(systemHints('s')).toEqual([]);
+    expect(systemHints('sy')).toEqual([]);
+    expect(systemHints('character:sam')).toEqual([]);
+    expect(systemHints('')).toEqual([]);
+    expect(systemHints('-')).toEqual([]);
+    expect(systemHints('-sy')).toEqual([]);
+    expect(systemHints('systemx')).toEqual([]);
+  });
+  it('triggers on a three-plus character prefix of system:', () => {
+    expect(systemHints('sys').map((h) => h.insert)[0]).toBe('system:untagged');
+    expect(systemHints('system').length).toBe(11);
+    expect(systemHints('system:').length).toBe(11);
+    expect(systemHints('SYS').map((h) => h.insert)[0]).toBe('system:untagged');
+  });
+  it('lists every predicate for the bare system: token, untagged first', () => {
+    const inserts = systemHints('system:').map((h) => h.insert);
+    expect(inserts[0]).toBe('system:untagged');
+    expect(inserts).toContain('system:imported_at');
+    expect(inserts).toContain('system:name=');
+    expect(inserts).toContain('system:origin=');
+  });
+  it('filters to the entries starting with the typed text', () => {
+    const hs = systemHints('system:im');
+    expect(hs.map((h) => h.insert)).toEqual(['system:imported_at']);
+    expect(hs[0].space).toBe(false);
+  });
+  it('returns nothing for an unknown predicate', () => {
+    expect(systemHints('system:nonsense')).toEqual([]);
+  });
+  it('preserves a leading minus', () => {
+    const hs = systemHints('-system:un');
+    expect(hs.map((h) => h.insert)).toEqual(['-system:untagged']);
+    expect(hs[0].label).toBe('-system:untagged');
+    expect(hs[0].space).toBe(true);
+  });
+});
+
+describe('isSystemToken', () => {
+  it('is true for any system: token, even past the predicate name', () => {
+    expect(isSystemToken('system:size>2')).toBe(true);
+    expect(isSystemToken('-SYSTEM:nonsense')).toBe(true);
+    expect(isSystemToken('sys')).toBe(true);
+  });
+  it('is false below three characters and for real tags', () => {
+    expect(isSystemToken('sy')).toBe(false);
+    expect(isSystemToken('systemx')).toBe(false);
+    expect(isSystemToken('character:sam')).toBe(false);
+  });
+});
+
+describe('applyCompletion with a system pick', () => {
+  it('appends a trailing space for a complete predicate', () => {
+    expect(
+      applyCompletion('system:un', { kind: 'system', insert: 'system:untagged', space: true }),
+    ).toBe('system:untagged ');
+  });
+  it('omits the space when a comparator or value is still needed', () => {
+    expect(
+      applyCompletion('system:im', { kind: 'system', insert: 'system:imported_at', space: false }),
+    ).toBe('system:imported_at');
+  });
+  it('replaces only the trailing token', () => {
+    expect(
+      applyCompletion('character:samus system:un', {
+        kind: 'system',
+        insert: 'system:untagged',
+        space: true,
+      }),
+    ).toBe('character:samus system:untagged ');
   });
 });

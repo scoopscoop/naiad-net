@@ -1215,6 +1215,12 @@ fn dual_domain_leg_shows_domain_transition() {
 /// stride scale is pre-existing #270 behavior, and the `new_files > 0`
 /// scaling arm of `sha256_apply_done` is pinned by its unit tests — with a
 /// successful blake3 leg the union adds no sha256-only files.)
+///
+/// #284: alongside the untouched `done`/`total` distinct-file invariant, this
+/// also pins the bar-only `work_done`/`work_total` — the summed per-leg work,
+/// 2 files × 2 legs = 4, constant on every tick (never the distinct-file union
+/// of 2) — monotonic across the leg boundary, and landing on 4 at the final
+/// tick.
 #[test]
 fn dual_domain_applying_total_counts_distinct_files() {
     use naiad_core::hash_reader_dual;
@@ -1261,10 +1267,16 @@ fn dual_domain_applying_total_counts_distinct_files() {
     .unwrap();
 
     let phases = obs.phases.into_inner();
-    let applying: Vec<(usize, usize)> = phases
+    let applying: Vec<(usize, usize, u64, u64)> = phases
         .iter()
         .filter_map(|p| match p {
-            PullPhase::Applying { done, total, .. } => Some((*done, *total)),
+            PullPhase::Applying {
+                done,
+                total,
+                work_done,
+                work_total,
+                ..
+            } => Some((*done, *total, *work_done, *work_total)),
             _ => None,
         })
         .collect();
@@ -1273,7 +1285,7 @@ fn dual_domain_applying_total_counts_distinct_files() {
         !applying.is_empty(),
         "dual-domain pull with tags on both legs must emit Applying phases"
     );
-    for (i, (done, total)) in applying.iter().enumerate() {
+    for (i, (done, total, work_done, work_total)) in applying.iter().enumerate() {
         assert_eq!(
             *total, 2,
             "applying[{i}]: total must be distinct files (2), not per-leg sum; got {total}"
@@ -1281,6 +1293,15 @@ fn dual_domain_applying_total_counts_distinct_files() {
         assert!(
             done <= total,
             "applying[{i}]: done {done} exceeds total {total}"
+        );
+        assert_eq!(
+            *work_total, 4,
+            "applying[{i}]: work_total must be the summed per-leg work (2 files x 2 legs = 4), \
+             not the distinct-file total; got {work_total}"
+        );
+        assert!(
+            work_done <= work_total,
+            "applying[{i}]: work_done {work_done} exceeds work_total {work_total}"
         );
     }
     for (i, w) in applying.windows(2).enumerate() {
@@ -1291,20 +1312,32 @@ fn dual_domain_applying_total_counts_distinct_files() {
             w[0],
             w[1]
         );
+        assert!(
+            w[0].2 <= w[1].2,
+            "applying work_done must be monotonic across legs; ticks {i}/{}: {:?} → {:?}",
+            i + 1,
+            w[0],
+            w[1]
+        );
     }
     assert_eq!(
         applying.last().unwrap().0,
         2,
         "final applying tick must reach the distinct-file total"
     );
+    assert_eq!(
+        applying.last().unwrap().2,
+        4,
+        "final applying tick must reach the summed work_total (#284)"
+    );
 }
 
-// ── #179: Floor clamp-up integration tests (§8.3 tests 8-12) ────────────────
+// ── #179/#300: Floor negotiation integration tests (§8.3 tests 8-12) ───────
 //
-// Verify the client-side floor clamp-up logic: the sha256/snapshot leg queries
-// at max(floor, min(advertised, ceiling)), while the native blake3 leg is never
-// floored.  Also pins the warn-once dedup and old-server (no min_query_bits)
-// fallback.
+// Verify the client-side floor negotiation: the sha256/snapshot leg queries at
+// min(advertised, ceiling) and is refused outright when the repo's floor is
+// finer than that (#300), while the native blake3 leg is never floored. Also
+// pins the warn-once dedup and old-server (no min_query_bits) fallback.
 
 /// A dual-domain mock repo that advertises a floor (`min_query_bits`) and
 /// captures ALL bucket requests in order, so tests can inspect per-domain
@@ -1381,24 +1414,26 @@ fn spawn_floored_dual_domain_repo(advertised_bits: u32, floor: u32) -> FlooredDu
     }
 }
 
-/// §8.3 test 8 + 9 — sha256 leg is raised to the floor; native blake3 leg is
-/// NOT floored.
+/// #300 — a floor the ceiling cannot reach refuses the sha256 leg; the native
+/// blake3 leg is unaffected and still queries at the ceiling.
 ///
 /// Repo: dual-domain, prefix_bits=256, min_query_bits=16.
-/// Client ceiling: 12 (below floor).
+/// Client ceiling: 12 (below the floor).
 ///
 /// Expected:
-///   - sha256 bucket request prefix_bits == 16 (floor, not 12)
-///   - blake3 bucket request prefix_bits == 12 (ceiling only, floor not applied)
+///   - the pull fails, and the error explains the refusal
+///   - NO bucket request at 16 bits (the floor) — #179 used to raise the sha256
+///     leg up to it, which is the disclosure this fixes
+///   - the blake3 request still goes out at 12 (ceiling only, floor never applies)
 #[test]
-fn floor_clamp_raises_sha256_leg_not_blake3() {
+fn floor_above_ceiling_refuses_sha256_leg_and_spares_blake3() {
     let owned = hash_bytes(b"floor-clamp-sha256-not-b3");
     let server = spawn_floored_dual_domain_repo(256, 16);
     let url = format!("http://{}", server.addr);
 
     let db = Db::open_in_memory().unwrap();
-    // Give the file a sha256 so the sha256 leg computes bucket keys and actually
-    // sends a non-trivial request (even an empty-bucket request exercises the floor).
+    // Give the file a sha256 so the sha256 leg would compute bucket keys and
+    // send a request if the negotiation allowed one.
     let fake_sha256 = "aa".repeat(32); // valid 64-char hex, accepted by insert_file
     db.insert_file(
         &naiad_core::FileRecord::new(owned, "/lib/floor-test.bin".into(), 1, Some(1))
@@ -1410,35 +1445,89 @@ fn floor_clamp_raises_sha256_leg_not_blake3() {
     let db = Mutex::new(db);
 
     // Pull with ceiling = 12 (below floor 16).
-    pull_repo(&db, &CapsCache::new(), "ptr", 12, None).unwrap();
+    let err = pull_repo(&db, &CapsCache::new(), "ptr", 12, None)
+        .expect_err("a floor above the ceiling must fail the pull, not widen the query");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("16") && msg.contains("12"),
+        "pull error must name the floor (16) and the ceiling (12); got: {msg}"
+    );
 
     let reqs = server.captured.lock().unwrap().clone();
-    // Both the blake3 and sha256 legs send a bucket request, so we expect ≥2.
-    assert!(
-        reqs.len() >= 2,
-        "expected ≥2 bucket requests (one per domain); got {}",
-        reqs.len()
-    );
-
     let bits: std::collections::HashSet<u32> = reqs.iter().map(|r| r.prefix_bits).collect();
 
-    // §8.3 test 8: the sha256 leg must be raised to the floor.
+    // The sha256 leg must have sent nothing: no request at the floor, and none
+    // above the ceiling by any other route.
     assert!(
-        bits.contains(&16),
-        "sha256 leg must query at floor (16), not ceiling (12); got: {bits:?}"
+        !bits.contains(&16),
+        "sha256 leg must send no request at the floor (16); got: {bits:?}"
+    );
+    assert!(
+        bits.iter().all(|b| *b <= 12),
+        "no request may exceed the ceiling (12); got: {bits:?}"
     );
 
-    // §8.3 test 9: the blake3 leg must stay at the ceiling (no floor applied).
+    // The blake3 leg is never floored, so it still queries at the ceiling.
     assert!(
         bits.contains(&12),
-        "blake3 leg must stay at ceiling (12), not raised to floor; got: {bits:?}"
+        "blake3 leg must still query at the ceiling (12); got: {bits:?}"
     );
 }
 
-/// §8.3 test 10 — warn-once: a second pull for the same (service, sha256)
-/// pair pushes no new pending_notices entry.
+/// #300 acceptance test — the hostile advertisement from the issue: a repo
+/// advertising a 256-bit floor against the client's default 24-bit ceiling must
+/// never put an exact hash on the wire.
+///
+/// `min_query_bits = 256` collapses every bucket to a singleton, so the bucket
+/// key a 256-bit query sends *is* the SHA-256 of a file the user owns. Before
+/// the fix `min(max(min(256, 24), 256), 256) = 256` and the client sent it.
 #[test]
-fn floor_clamp_warn_once_dedup() {
+fn hostile_256_bit_floor_never_sends_an_exact_hash() {
+    let owned = hash_bytes(b"hostile-256-bit-floor");
+    let server = spawn_floored_dual_domain_repo(256, 256);
+    let url = format!("http://{}", server.addr);
+
+    let db = Db::open_in_memory().unwrap();
+    let sha256_hex = "dd".repeat(32);
+    db.insert_file(
+        &naiad_core::FileRecord::new(owned, "/lib/hostile.bin".into(), 1, Some(1))
+            .with_sha256(sha256_hex.clone()),
+        1,
+    )
+    .unwrap();
+    db.add_shared_service("ptr", &url, None).unwrap();
+    let db = Mutex::new(db);
+
+    let err = pull_repo(&db, &CapsCache::new(), "ptr", 24, None)
+        .expect_err("a 256-bit floor under a 24-bit ceiling must refuse the pull");
+    assert!(
+        format!("{err:#}").contains("256"),
+        "pull error must name the width the repo demands; got: {err:#}"
+    );
+
+    let reqs = server.captured.lock().unwrap().clone();
+    for req in &reqs {
+        assert!(
+            req.prefix_bits <= 24,
+            "no request may exceed the 24-bit ceiling; got {} bits",
+            req.prefix_bits
+        );
+    }
+    // Belt and braces: the exact hash must not appear as a bucket key anywhere,
+    // at any width, in any leg.
+    for req in &reqs {
+        assert!(
+            !req.buckets.iter().any(|k| k == &sha256_hex),
+            "the exact sha256 must never appear as a bucket key; got: {:?}",
+            req.buckets
+        );
+    }
+}
+
+/// §8.3 test 10 (#300 wording) — warn-once: a second pull for the same
+/// (service, sha256) pair pushes no new pending_notices entry.
+#[test]
+fn floor_refusal_warn_once_dedup() {
     let owned = hash_bytes(b"floor-warn-once-file");
     let server = spawn_floored_dual_domain_repo(256, 16);
     let url = format!("http://{}", server.addr);
@@ -1454,8 +1543,9 @@ fn floor_clamp_warn_once_dedup() {
     let db = Mutex::new(db);
     let cache = CapsCache::new();
 
-    // First pull: expect exactly one notice (sha256 domain, floor clamp-up).
-    pull_repo(&db, &cache, "ptr", 12, None).unwrap();
+    // First pull: expect exactly one notice (sha256 domain, refused leg). The
+    // pull itself fails — the sha256 leg cannot be served within the ceiling.
+    pull_repo(&db, &cache, "ptr", 12, None).expect_err("refused sha256 leg fails the pull");
 
     let svc_id = db
         .lock()
@@ -1468,7 +1558,8 @@ fn floor_clamp_warn_once_dedup() {
     let notice = cache
         .drain_pending_notice(svc_id)
         .expect("first pull with ceiling below floor must produce a pending notice");
-    // Notice must name the ceiling, the floor, and the [[repos]] knob.
+    // Notice must name the ceiling, the floor, and the [[repos]] knob so the
+    // user can decide whether to allow the finer query.
     assert!(
         notice.contains("12"),
         "notice must name the ceiling (12); got: {notice}"
@@ -1484,7 +1575,7 @@ fn floor_clamp_warn_once_dedup() {
 
     // Second pull with the same cache: floor_clamp_warned already set for
     // (svc_id, sha256), so no new pending_notices entry must be pushed.
-    pull_repo(&db, &cache, "ptr", 12, None).unwrap();
+    pull_repo(&db, &cache, "ptr", 12, None).expect_err("still refused on the retry");
     let second_notice = cache.drain_pending_notice(svc_id);
     assert!(
         second_notice.is_none(),
@@ -1516,10 +1607,21 @@ fn floor_clamp_notice_reaches_hash_targeted_pull() {
     let db = Mutex::new(db);
     let cache = CapsCache::new();
 
-    // Ceiling 12 < floor 16 → the sha256 leg clamps up and pushes a notice,
+    // Ceiling 12 < floor 16 → the sha256 leg is refused and pushes a notice,
     // exactly as the streamed handler's `repo_max_query_bits` hint (12) would.
+    // The per-file pull itself still succeeds: the blake3 leg carries it, and
+    // the refused sha256 leg is reported through the notice.
     let obs = RecordingObserver::new();
-    pull_repo_for_hashes(&db, &cache, "ptr", 12, &[owned], &obs, None).unwrap();
+    let outcome = pull_repo_for_hashes(&db, &cache, "ptr", 12, &[owned], &obs, None)
+        .expect("the blake3 leg still carries the per-file pull");
+    let failure = outcome
+        .failure
+        .as_ref()
+        .expect("the refused sha256 leg must be reported as a failure");
+    assert!(
+        format!("{failure:?}").contains("16"),
+        "the reported failure must name the floor (16); got: {failure:?}"
+    );
 
     let svc_id = db
         .lock()
@@ -1539,7 +1641,7 @@ fn floor_clamp_notice_reaches_hash_targeted_pull() {
 }
 
 /// §8.3 test 12 — old server (no min_query_bits) falls back to
-/// `min(advertised, ceiling)` with no clamp-up and no pending notice.
+/// `min(advertised, ceiling)` with no refusal and no pending notice.
 #[test]
 fn old_server_no_floor_uses_ceiling_only() {
     // spawn_caps_injecting_repo advertises min_query_bits: None.
@@ -1573,7 +1675,7 @@ fn old_server_no_floor_uses_ceiling_only() {
         req.prefix_bits
     );
 
-    // No floor → no clamp-up notice.
+    // No floor → no floor notice.
     let svc_id = db
         .lock()
         .unwrap()

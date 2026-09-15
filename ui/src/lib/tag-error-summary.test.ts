@@ -45,13 +45,13 @@ describe('summarizeErrors', () => {
     expect(s.groups).toEqual([{ message: 'network error', count: 3 }]);
   });
 
-  it('folds a missing/blank message into a single Unknown error group', () => {
+  it('folds a missing/blank message into a single "no message recorded" group', () => {
     const s = summarizeErrors([
       row('error', undefined),
       row('error', '   '),
       row('error', 'real'),
     ]);
-    const unknown = s.groups.find((g) => g.message === 'Unknown error');
+    const unknown = s.groups.find((g) => g.message === 'No error message was recorded');
     expect(unknown?.count).toBe(2);
   });
 
@@ -122,10 +122,10 @@ describe('errorReportText', () => {
     expect(report).not.toContain('other cause');
   });
 
-  it('normalizes whitespace and folds a blank message to Unknown error', () => {
+  it('normalizes whitespace and folds a blank message to the no-message fallback', () => {
     const rows = [row('error', '  rate   limited '), row('error', 'rate limited'), row('error', '')];
     expect(errorReportText(rows)).toBe(
-      ['Tagger run — 3 files failed', '', '2\trate limited', '1\tUnknown error'].join('\n'),
+      ['Tagger run — 3 files failed', '', '2\trate limited', '1\tNo error message was recorded'].join('\n'),
     );
   });
 

@@ -238,7 +238,7 @@ describe('PullFailureModal', () => {
       resumable: true,
     };
 
-    it('repo / no partial: shows "still configured" copy', async () => {
+    it('repo / no partial: shows the "check the address" copy', async () => {
       render(PullFailureModal, {
         kind: 'repo',
         repos: ['ptr'],
@@ -247,7 +247,7 @@ describe('PullFailureModal', () => {
       });
       await tick();
       const dialog = screen.getByRole('alertdialog');
-      expect(dialog).toHaveTextContent('still configured');
+      expect(dialog).toHaveTextContent('Check the address in Settings, then try again.');
       expect(dialog).not.toHaveTextContent('mappings');
     });
 

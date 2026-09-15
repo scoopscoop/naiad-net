@@ -5,13 +5,16 @@
   import { tabs } from '../lib/tabs.svelte';
   import { activity } from '../lib/activity.svelte';
   import TagSessionHeader from './TagSessionHeader.svelte';
+  import ManualTags from './ManualTags.svelte';
   import TagSessionSheet from './TagSessionSheet.svelte';
   import TagSessionFilter, { type RowFilter } from './TagSessionFilter.svelte';
   import TagSessionSearch from './TagSessionSearch.svelte';
   import type { Row } from '../lib/tag-session.svelte';
   import { tagSessionKey } from '../lib/tag-session-keys';
   import { etaText } from '../lib/tag-eta';
+  import { busyWriteLabel } from '../lib/tag-write-progress';
   import { summarizeErrors, normalizeErrorMessage, errorReportText } from '../lib/tag-error-summary';
+  import { displayCause } from '../lib/tag-session.svelte';
 
   interface Props {
     session: Session;
@@ -56,7 +59,8 @@
         if (session.selected.length === 0 && m.length > 0) session.setMethod(m[0].id);
       })
       .catch((e) => {
-        const msg = e instanceof Error ? e.message : String(e);
+        console.warn('TagSession: taggerMethods fetch failed —', e instanceof Error ? e.message : String(e));
+        const msg = "Couldn't reach the daemon to list taggers. Check it's running, then retry.";
         methodsLoaded = true;
         methodsError = msg;
         onerror(msg);
@@ -118,7 +122,7 @@
   });
   const sourceTitle = $derived.by(() => {
     if (session.method === 'hydrus' && hydrusDir) {
-      return `Reads tags from the local Hydrus database at ${hydrusDir} — not from a sync repo`;
+      return `Reads tags from the local Hydrus database at ${hydrusDir}, not from a repo`;
     }
     if (session.method === 'repo' && repos.length > 0) {
       return `Pulls tags over the network from ${repos.map((r) => `${r.name} (${r.url})`).join(', ')}`;
@@ -162,7 +166,7 @@
     const parts: string[] = [];
     for (const id of sel) {
       if (id === 'hydrus') parts.push('No Hydrus DB configured — set the Hydrus database directory in Settings before running.');
-      else if (id === 'repo') parts.push('No repos subscribed — subscribe to a sync repo in Settings before running.');
+      else if (id === 'repo') parts.push('No repos subscribed — subscribe to a repo in Settings before running.');
     }
     return parts.join(' ');
   });
@@ -338,8 +342,9 @@
       reportCopied = true;
       if (reportCopiedTimer) clearTimeout(reportCopiedTimer);
       reportCopiedTimer = setTimeout(() => { reportCopied = false; }, 1500);
-    } catch {
-      onerror('copy to clipboard failed');
+    } catch (e) {
+      console.warn('TagSession: clipboard write failed —', e instanceof Error ? e.message : String(e));
+      onerror("Couldn't copy to clipboard. Select and copy the report manually.");
     }
   }
 
@@ -601,6 +606,13 @@
     return etaText(session.unitsDone, session.unitsTotal, nowMs - streamStartMs);
   });
 
+  // Undo button label: "Undoing… N/M files" while the unapply write is in
+  // flight (busyTotal/busyDone track it), else "Undo" (audit: this button was
+  // a static "Undoing…" label for the whole write).
+  const undoLabel = $derived(
+    session.busy ? busyWriteLabel('Undoing', session.busyDone, session.busyTotal) : 'Undo',
+  );
+
   // Set once apply succeeds. Instead of instantly closing the tab (which
   // destroyed the review context and left only a transient toast), the session
   // stays open showing an explicit applied-confirmation banner so the user can
@@ -672,10 +684,22 @@
     }
     return parts.join(' · ');
   });
+
+  // The error bar leads with a plain summary (session.error can be raw daemon/
+  // plugin text from any of run/apply/undo — "stream died", a Rust panic
+  // message, etc). The raw text stays reachable, just demoted behind this
+  // toggle instead of being the primary sentence (copy audit, 2026-09).
+  // Reset whenever the error clears so a later, different failure doesn't
+  // inherit a stale "expanded" state.
+  let showRunErrorDetail = $state(false);
+  $effect(() => {
+    if (!session.error) showRunErrorDetail = false;
+  });
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <section class="pane" tabindex="-1" onkeydown={onKey} bind:this={sectionEl}>
+  <ManualTags state={session.manual} disabled={session.running || session.hydrating || session.busy} />
   <TagSessionHeader
     {methods}
     selected={session.selected}
@@ -683,7 +707,7 @@
     {sourceTitle}
     running={session.running}
     reconnecting={session.reconnecting}
-    runBlocked={runBlockedReason !== null}
+    runBlocked={runBlockedReason !== null || session.manual.busy}
     canApply={session.canApply}
     applying={session.busy && !session.applied}
     applied={session.applied}
@@ -692,6 +716,8 @@
     hydrating={session.hydrating}
     unitsDone={session.preparing || session.hydrating ? session.prepDone : session.unitsDone}
     unitsTotal={session.preparing || session.hydrating ? session.prepTotal : session.unitsTotal}
+    applyingDone={session.busyDone}
+    applyingTotal={session.busyTotal}
     runWithTags={runTally.withTags}
     runErrored={runTally.errored}
     {eta}
@@ -703,16 +729,25 @@
   />
   {#if session.error}
     <div class="error-bar" role="status">
-      <span class="error-bar-text">{session.error}</span>
+      <span class="error-bar-text">The tagger run failed. Retry, or check the plugin/repo in Settings.</span>
+      <button
+        class="error-detail-toggle"
+        type="button"
+        aria-expanded={showRunErrorDetail}
+        onclick={() => { showRunErrorDetail = !showRunErrorDetail; }}
+      >{showRunErrorDetail ? 'Hide details' : 'Details'}</button>
       {#if session.failedBatches.length > 0}
         <button
           class="retry-apply"
           type="button"
-          disabled={session.busy}
+          disabled={session.busy || session.manual.busy}
           onclick={() => { void retryApply(); }}
         >{session.busy ? 'Retrying…' : 'Retry'}</button>
       {/if}
     </div>
+    {#if showRunErrorDetail}
+      <div class="error-detail">{session.error}</div>
+    {/if}
   {/if}
   {#if runBlockedReason && !session.running}
     <div class="blocked-bar" role="status">{runBlockedReason}</div>
@@ -745,8 +780,8 @@
         class="applied-undo"
         type="button"
         onclick={() => { void undo(); }}
-        disabled={session.busy}
-      >{session.busy ? 'Undoing…' : 'Undo'}</button>
+        disabled={session.busy || session.manual.busy}
+      >{undoLabel}</button>
       <button
         class="applied-close"
         type="button"
@@ -775,8 +810,8 @@
     <div class="empty" role="status">
       <p class="empty-title">No tagger plugins installed</p>
       <p class="empty-hint">
-        Install and enable a plugin with the <code>tagger</code> capability from
-        the <strong>Plugins</strong> tab, then reopen this session to tag files.
+        You can add manual tags above, or install and enable a tagger plugin from the <strong>Plugins</strong> tab,
+        then reopen this session.
       </p>
     </div>
   {:else}
@@ -847,19 +882,22 @@
                      so it stays a static, non-clickable row. -->
                 <div class="err-cause err-cause-fold">
                   <span class="err-count">{g.count}</span>
-                  <span class="err-msg" title={g.message}>{g.message}</span>
+                  <span class="err-msg" title={displayCause(g.message)}>{displayCause(g.message)}</span>
                 </div>
               {:else}
+                <!-- The click/active-state key is always the raw message (it
+                     has to match row.error via normalizeErrorMessage) — only
+                     the shown text and title go through displayCause. -->
                 <button
                   class="err-cause err-cause-btn"
                   class:active={errorCause === g.message}
                   type="button"
                   aria-pressed={errorCause === g.message}
-                  title="Show only rows that failed with: {g.message}"
+                  title="Show only rows that failed with: {displayCause(g.message)}"
                   onclick={() => selectCause(g.message)}
                 >
                   <span class="err-count">{g.count}</span>
-                  <span class="err-msg">{g.message}</span>
+                  <span class="err-msg">{displayCause(g.message)}</span>
                 </button>
               {/if}
             </li>
@@ -931,6 +969,27 @@
     color: var(--warn);
   }
   .error-bar-text { flex: 1; min-width: 0; }
+  .error-detail-toggle {
+    flex: none;
+    height: 22px;
+    padding: 0 8px;
+    background: var(--ink-900);
+    color: var(--warn);
+    border: 1px solid var(--err-line);
+    border-radius: 6px;
+    font: 500 10.5px/1 var(--mono);
+    cursor: pointer;
+  }
+  .error-detail-toggle:hover { filter: brightness(1.15); }
+  .error-detail-toggle:focus-visible { outline: 2px solid var(--warn); outline-offset: 2px; }
+  .error-detail {
+    padding: 6px 14px;
+    background: var(--ink-900);
+    border-bottom: 1px solid var(--err-line);
+    font: 500 11px/1.5 var(--mono);
+    color: var(--text-mute);
+    user-select: text;
+  }
   .retry-apply {
     flex: none;
     height: 26px;
@@ -1031,10 +1090,6 @@
     max-width: 360px;
     font: 500 11.5px/1.6 var(--mono);
     color: var(--text-mute);
-  }
-  .empty-hint code {
-    font: inherit;
-    color: var(--accent);
   }
   .empty-hint strong {
     font-weight: 600;

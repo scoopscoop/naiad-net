@@ -3,6 +3,8 @@ import { tick } from 'svelte';
 import { render, screen, fireEvent, within } from '@testing-library/svelte';
 import PluginSettingsForm from './PluginSettingsForm.svelte';
 import * as api from '../lib/api';
+import { ApiError } from '../lib/api';
+import type { PluginConfigResponse } from '../lib/types';
 
 vi.mock('../lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof api>();
@@ -207,9 +209,9 @@ describe('PluginSettingsForm', () => {
     expect(onsaved).toHaveBeenCalled();
   });
 
-  it('rejected save shows the error message under the row and keeps the draft', async () => {
+  it('rejected save shows the daemon explanation under the row and keeps the draft', async () => {
     vi.mocked(api.setPluginConfig).mockRejectedValueOnce(
-      new Error('value 5000 exceeds maximum 60'),
+      new ApiError(400, 'setting "rate_limit_per_min": value 5000 exceeds maximum 60'),
     );
 
     render(PluginSettingsForm, { pluginId: 'rule34' });
@@ -221,7 +223,10 @@ describe('PluginSettingsForm', () => {
     const saveBtn = within(rowFor('rate_limit_per_min')).getByRole('button', { name: 'Save' });
     await fireEvent.click(saveBtn);
 
-    expect(await screen.findByText('value 5000 exceeds maximum 60')).toBeInTheDocument();
+    // #312: the daemon's own words, not a blanket min/max sentence.
+    expect(
+      await screen.findByText(/value 5000 exceeds maximum 60/),
+    ).toBeInTheDocument();
 
     // Draft is kept (the input still shows 5000)
     expect(rateInput).toHaveValue(5000);
@@ -246,7 +251,9 @@ describe('PluginSettingsForm', () => {
     vi.mocked(api.pluginConfig).mockRejectedValueOnce(new Error('could not reach daemon'));
 
     render(PluginSettingsForm, { pluginId: 'rule34' });
-    expect(await screen.findByText('could not reach daemon')).toBeInTheDocument();
+    expect(
+      await screen.findByText("Couldn't load this plugin's settings. Check the daemon is running, then try again."),
+    ).toBeInTheDocument();
   });
 
   // New test: documents fix #1 — saving one row must not clobber edits on other rows
@@ -679,5 +686,329 @@ describe('PluginSettingsForm', () => {
     expect(screen.queryByText(/keeps its old state until it re-spawns/)).not.toBeInTheDocument();
     // The settings rows are untouched — only the stale note went away.
     expect(screen.getByLabelText('rate_limit_per_min')).toBeInTheDocument();
+  });
+});
+
+// #312: every save rejection used to read "That value is out of range. Check
+// the min/max shown below the field." — advice that cannot resolve a dead
+// daemon, and that names bounds a string setting does not have.
+describe('PluginSettingsForm save-failure copy (#312)', () => {
+  const CONFIG = {
+    plugin_id: 'rule34',
+    settings: [
+      {
+        key: 'user_agent',
+        type: 'string',
+        secret: false,
+        runtime: false,
+        required: false,
+        description: 'Sent on every request',
+        value: 'naiad/1.0',
+        is_default: false,
+      },
+      {
+        key: 'api_key',
+        type: 'string',
+        secret: true,
+        runtime: false,
+        required: true,
+        description: 'API key',
+        value: 'k123',
+        is_default: false,
+      },
+    ],
+  };
+
+  beforeEach(() => {
+    vi.mocked(api.pluginConfig).mockReset();
+    vi.mocked(api.setPluginConfig).mockReset();
+    vi.mocked(api.pluginConfig).mockResolvedValue(CONFIG);
+  });
+
+  /** Render, edit `key` to `value`, click its Save. */
+  async function editAndSave(key: string, value: string) {
+    const input = await screen.findByLabelText(key);
+    await fireEvent.input(input, { target: { value } });
+    await fireEvent.click(within(rowFor(key)).getByRole('button', { name: 'Save' }));
+    return input;
+  }
+
+  it('a string setting saved while the daemon is down reports connectivity, not a range', async () => {
+    // What fetch throws when nothing is listening — never an ApiError.
+    vi.mocked(api.setPluginConfig).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    render(PluginSettingsForm, { pluginId: 'rule34' });
+
+    const input = await editAndSave('user_agent', 'naiad/2.0');
+
+    const err = await screen.findByText(/Couldn't reach the daemon/);
+    expect(err).toBeInTheDocument();
+    expect(err.textContent).not.toMatch(/range|min\/max/i);
+    // The draft survives, and the row is still dirty so Save is live again.
+    expect(input).toHaveValue('naiad/2.0');
+    expect(within(rowFor('user_agent')).getByRole('button', { name: 'Save' })).toBeEnabled();
+  });
+
+  it('the retry after a connection failure goes through and clears the error', async () => {
+    vi.mocked(api.setPluginConfig)
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(undefined);
+    render(PluginSettingsForm, { pluginId: 'rule34' });
+
+    await editAndSave('user_agent', 'naiad/2.0');
+    await screen.findByText(/Couldn't reach the daemon/);
+
+    await fireEvent.click(within(rowFor('user_agent')).getByRole('button', { name: 'Save' }));
+
+    await vi.waitFor(() => expect(screen.queryByText(/Couldn't reach the daemon/)).toBeNull());
+    expect(api.setPluginConfig).toHaveBeenNthCalledWith(2, 'rule34', 'user_agent', 'naiad/2.0');
+  });
+
+  it('a generic server failure asks for a retry and quotes the daemon detail', async () => {
+    vi.mocked(api.setPluginConfig).mockRejectedValueOnce(
+      new ApiError(500, 'db: database is locked'),
+    );
+    render(PluginSettingsForm, { pluginId: 'rule34' });
+
+    await editAndSave('user_agent', 'naiad/2.0');
+
+    const err = await screen.findByText(/couldn't save that setting/i);
+    expect(err.textContent).toContain('(db: database is locked)');
+    expect(err.textContent).not.toMatch(/range|min\/max/i);
+  });
+
+  it('a rejected secret never shows the daemon body', async () => {
+    vi.mocked(api.setPluginConfig).mockRejectedValueOnce(
+      new ApiError(400, 'invalid value "sk-live-abc123"'),
+    );
+    render(PluginSettingsForm, { pluginId: 'rule34' });
+
+    await editAndSave('api_key', 'sk-live-abc123');
+
+    const err = await screen.findByText(/rejected that value/);
+    expect(err.textContent).not.toContain('sk-live-abc123');
+  });
+});
+
+// #310: the fields stay editable while a save is in flight, so the user can
+// type past their own request. The post-save refresh used to reseed the draft
+// unconditionally, replacing whatever they had typed with the value the server
+// had just stored — a silent edit loss with no error and a "saved" marker on it.
+describe('PluginSettingsForm in-flight edits (#310)', () => {
+  const BASE: PluginConfigResponse = {
+    plugin_id: 'rule34',
+    settings: [
+      {
+        key: 'user_agent',
+        type: 'string',
+        secret: false,
+        runtime: false,
+        required: false,
+        description: 'Sent on every request',
+        value: 'naiad/1.0',
+        is_default: false,
+      },
+      {
+        key: 'rate_limit_per_min',
+        type: 'int',
+        secret: false,
+        runtime: true,
+        required: false,
+        description: 'Max requests per minute',
+        min: 1,
+        max: 60,
+        value: '55',
+        is_default: false,
+      },
+    ],
+  };
+
+  /** BASE with the given keys' server values replaced. */
+  function serverWith(values: Record<string, string>): PluginConfigResponse {
+    return {
+      plugin_id: 'rule34',
+      settings: BASE.settings.map((s) =>
+        values[s.key] != null ? { ...s, value: values[s.key] } : s,
+      ),
+    };
+  }
+
+  /** A promise plus its resolver, for holding a response open mid-test. */
+  function deferred<T>() {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  beforeEach(() => {
+    vi.mocked(api.pluginConfig).mockReset();
+    vi.mocked(api.setPluginConfig).mockReset();
+    vi.mocked(api.pluginConfig).mockResolvedValue(BASE);
+    vi.mocked(api.setPluginConfig).mockResolvedValue(undefined);
+  });
+
+  it('typing while the POST is in flight keeps the newer draft, dirty and saveable', async () => {
+    const post = deferred<void>();
+    vi.mocked(api.setPluginConfig).mockReturnValueOnce(post.promise);
+    // The refresh reports what the POST actually stored: 'naiad/2.0'.
+    vi.mocked(api.pluginConfig)
+      .mockResolvedValueOnce(BASE)
+      .mockResolvedValueOnce(serverWith({ user_agent: 'naiad/2.0' }));
+
+    render(PluginSettingsForm, { pluginId: 'rule34' });
+    const input = (await screen.findByLabelText('user_agent')) as HTMLInputElement;
+
+    await fireEvent.input(input, { target: { value: 'naiad/2.0' } });
+    await fireEvent.click(within(rowFor('user_agent')).getByRole('button', { name: 'Save' }));
+
+    // The field is still editable while the write is in flight — type past it.
+    await fireEvent.input(input, { target: { value: 'naiad/3.0' } });
+
+    post.resolve();
+    // Wait out the whole write: POST, re-read, and the reset of the row's
+    // in-flight flag (the button drops its "Saving…" label).
+    await vi.waitFor(() => {
+      expect(api.pluginConfig).toHaveBeenCalledTimes(2);
+      expect(within(rowFor('user_agent')).getByRole('button', { name: 'Save' })).toBeInTheDocument();
+    });
+
+    // The newer edit survives, stays dirty against the stored 'naiad/2.0', and
+    // Save is live so it can be sent in turn.
+    expect(input).toHaveValue('naiad/3.0');
+    expect(within(rowFor('user_agent')).getByRole('button', { name: 'Save' })).toBeEnabled();
+    // Nothing may claim the on-screen text was saved.
+    expect(within(rowFor('user_agent')).queryByText('saved')).not.toBeInTheDocument();
+  });
+
+  it('typing while the refresh is in flight keeps the newer draft', async () => {
+    // POST resolves immediately; the re-read is what lands late here.
+    const refresh = deferred<PluginConfigResponse>();
+    vi.mocked(api.pluginConfig)
+      .mockResolvedValueOnce(BASE)
+      .mockReturnValueOnce(refresh.promise);
+
+    render(PluginSettingsForm, { pluginId: 'rule34' });
+    const input = (await screen.findByLabelText('user_agent')) as HTMLInputElement;
+
+    await fireEvent.input(input, { target: { value: 'naiad/2.0' } });
+    await fireEvent.click(within(rowFor('user_agent')).getByRole('button', { name: 'Save' }));
+    await vi.waitFor(() => expect(api.pluginConfig).toHaveBeenCalledTimes(2));
+
+    await fireEvent.input(input, { target: { value: 'naiad/3.0' } });
+
+    refresh.resolve(serverWith({ user_agent: 'naiad/2.0' }));
+    // The row leaves its in-flight state only once the refresh has been folded
+    // in, so waiting for the button's label is waiting for the reseed decision.
+    await vi.waitFor(() => {
+      expect(within(rowFor('user_agent')).getByRole('button', { name: 'Save' })).toBeInTheDocument();
+    });
+
+    expect(input).toHaveValue('naiad/3.0');
+    expect(within(rowFor('user_agent')).getByRole('button', { name: 'Save' })).toBeEnabled();
+  });
+
+  it('an untouched draft still takes the canonical stored value and shows "saved"', async () => {
+    // The daemon normalises what it stores (here: trims); a draft the user has
+    // not touched since submitting must adopt that canonical form.
+    vi.mocked(api.pluginConfig)
+      .mockResolvedValueOnce(BASE)
+      .mockResolvedValueOnce(serverWith({ user_agent: 'naiad/2.0' }));
+
+    render(PluginSettingsForm, { pluginId: 'rule34' });
+    const input = (await screen.findByLabelText('user_agent')) as HTMLInputElement;
+
+    await fireEvent.input(input, { target: { value: 'naiad/2.0  ' } });
+    await fireEvent.click(within(rowFor('user_agent')).getByRole('button', { name: 'Save' }));
+
+    await vi.waitFor(() => {
+      expect(within(rowFor('user_agent')).getByText('saved')).toBeInTheDocument();
+    });
+    expect(api.setPluginConfig).toHaveBeenCalledWith('rule34', 'user_agent', 'naiad/2.0  ');
+    expect(input).toHaveValue('naiad/2.0');
+    expect(within(rowFor('user_agent')).getByRole('button', { name: 'Save' })).toBeDisabled();
+  });
+
+  it('a late refresh from one row does not undo another row that saved after it', async () => {
+    // Two saves overlap. The first row's re-read was issued before the second
+    // row's write landed, so it carries that row's OLD value; arriving last, it
+    // used to flip the just-saved row back to dirty and drop its "saved" marker.
+    const slowRefresh = deferred<PluginConfigResponse>();
+    vi.mocked(api.pluginConfig)
+      .mockResolvedValueOnce(BASE)
+      .mockReturnValueOnce(slowRefresh.promise)
+      .mockResolvedValueOnce(serverWith({ user_agent: 'naiad/2.0', rate_limit_per_min: '30' }));
+
+    render(PluginSettingsForm, { pluginId: 'rule34' });
+    const uaInput = await screen.findByLabelText('user_agent');
+
+    await fireEvent.input(uaInput, { target: { value: 'naiad/2.0' } });
+    await fireEvent.click(within(rowFor('user_agent')).getByRole('button', { name: 'Save' }));
+    await vi.waitFor(() => expect(api.pluginConfig).toHaveBeenCalledTimes(2));
+
+    const rateInput = screen.getByLabelText('rate_limit_per_min');
+    await fireEvent.input(rateInput, { target: { value: '30' } });
+    await fireEvent.click(within(rowFor('rate_limit_per_min')).getByRole('button', { name: 'Save' }));
+    await vi.waitFor(() => {
+      expect(within(rowFor('rate_limit_per_min')).getByText('saved')).toBeInTheDocument();
+    });
+
+    // Now the first row's stale re-read finally arrives (rate still 55).
+    slowRefresh.resolve(serverWith({ user_agent: 'naiad/2.0' }));
+    // Await the same promise so our assertions queue behind the component's
+    // own continuation — otherwise this passes without the stale read landing.
+    await slowRefresh.promise;
+    await tick();
+    await tick();
+
+    expect(rateInput).toHaveValue(30);
+    expect(within(rowFor('rate_limit_per_min')).getByText('saved')).toBeInTheDocument();
+    expect(
+      within(rowFor('rate_limit_per_min')).getByRole('button', { name: 'Save' }),
+    ).toBeDisabled();
+  });
+
+  it('a save refresh that lands after a plugin switch touches nothing', async () => {
+    const otherConfig: PluginConfigResponse = {
+      plugin_id: 'e621',
+      settings: [
+        {
+          key: 'user_agent',
+          type: 'string',
+          secret: false,
+          runtime: false,
+          required: false,
+          description: 'Sent on every request',
+          value: 'e621-agent',
+          is_default: false,
+        },
+      ],
+    };
+    const slowRefresh = deferred<PluginConfigResponse>();
+    vi.mocked(api.pluginConfig)
+      .mockResolvedValueOnce(BASE)
+      .mockReturnValueOnce(slowRefresh.promise)
+      .mockResolvedValueOnce(otherConfig);
+
+    const { rerender } = render(PluginSettingsForm, { pluginId: 'rule34' });
+    const input = await screen.findByLabelText('user_agent');
+
+    await fireEvent.input(input, { target: { value: 'naiad/2.0' } });
+    await fireEvent.click(within(rowFor('user_agent')).getByRole('button', { name: 'Save' }));
+    await vi.waitFor(() => expect(api.pluginConfig).toHaveBeenCalledTimes(2));
+
+    // Switch plugins before the refresh returns.
+    await rerender({ pluginId: 'e621' });
+    await vi.waitFor(() => {
+      expect(screen.getByLabelText('user_agent')).toHaveValue('e621-agent');
+    });
+
+    // rule34's refresh arrives against e621's card: it must not write a draft.
+    slowRefresh.resolve(serverWith({ user_agent: 'naiad/2.0' }));
+    await slowRefresh.promise;
+    await tick();
+    await tick();
+
+    expect(screen.getByLabelText('user_agent')).toHaveValue('e621-agent');
   });
 });

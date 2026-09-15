@@ -396,6 +396,7 @@ async fn api_delete(
         )
             .into_response();
     }
+    tracing::info!(target: "mod", count = body.pairs.len(), "moderator batch delete starting");
     let st2 = Arc::clone(&st);
     let out = tokio::task::spawn_blocking(move || {
         let store = st2.writer.lock_recover();

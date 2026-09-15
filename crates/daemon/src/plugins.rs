@@ -96,7 +96,17 @@ struct BatchSink<'a> {
     /// Running applied-count for parents (accumulated from flush returns).
     parents_ct: u64,
     err: Option<naiad_db::Error>,
+    /// Optional progress hook, fired with the running `(mappings, siblings,
+    /// parents)` counts after each buffer flush — i.e. at least once per
+    /// [`IMPORT_WRITE_BATCH`] records. `None` for callers that don't need
+    /// phase-level ticks (e.g. [`run_plugin_source_import`]).
+    on_flush: Option<BatchSinkProgressHook<'a>>,
 }
+
+/// Boxed progress callback fired by [`BatchSink`] after each buffer flush.
+/// Factored out of the `on_flush` field to keep the type below clippy's
+/// `type_complexity` threshold.
+type BatchSinkProgressHook<'a> = Box<dyn FnMut(u64, u64, u64) + 'a>;
 
 impl<'a> BatchSink<'a> {
     fn new(db: &'a Mutex<Db>, service_id: i64) -> Self {
@@ -111,6 +121,21 @@ impl<'a> BatchSink<'a> {
             siblings_ct: 0,
             parents_ct: 0,
             err: None,
+            on_flush: None,
+        }
+    }
+
+    /// Attach a progress hook (see `on_flush`). Consumes and returns `self` so
+    /// it chains onto `new`.
+    fn with_progress(mut self, cb: impl FnMut(u64, u64, u64) + 'a) -> Self {
+        self.on_flush = Some(Box::new(cb));
+        self
+    }
+
+    /// Fire `on_flush`, if attached, with the current running counts.
+    fn tick(&mut self) {
+        if let Some(cb) = &mut self.on_flush {
+            cb(self.mappings_ct, self.siblings_ct, self.parents_ct);
         }
     }
 
@@ -132,6 +157,7 @@ impl<'a> BatchSink<'a> {
             }
         }
         self.mappings.clear();
+        self.tick();
     }
 
     /// Flush the siblings buffer: lock → `add_siblings_batch` → unlock → clear.
@@ -149,6 +175,7 @@ impl<'a> BatchSink<'a> {
             }
         }
         self.siblings.clear();
+        self.tick();
     }
 
     /// Flush the parents buffer: lock → `add_parents_batch` → unlock → clear.
@@ -166,6 +193,7 @@ impl<'a> BatchSink<'a> {
             }
         }
         self.parents.clear();
+        self.tick();
     }
 
     /// Flush all three partial buffers. Call after `bulk_import` returns and
@@ -331,6 +359,20 @@ impl DaemonRegistry {
             .map(|ep| ep.manifest().clone())
     }
 
+    /// Union of every origin declared by an external plugin whose manifest sets
+    /// `generated = true` (#292). Derived at read time — there is no
+    /// `services.generated` column to keep in sync, and a manifest edit takes
+    /// effect on the next `POST /api/plugins/reload` with no migration.
+    #[must_use]
+    pub fn generated_origins(&self) -> std::collections::HashSet<String> {
+        self.externals
+            .iter()
+            .map(|ep| ep.manifest())
+            .filter(|m| m.generated)
+            .flat_map(|m| m.origins.iter().cloned())
+            .collect()
+    }
+
     /// Replace the external plugins by re-scanning `plugins_dir`.
     ///
     /// Returns the **old** `ExternalPlugin` instances so the caller can shut
@@ -479,6 +521,15 @@ impl RegistryHandle {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .manifest_for(plugin_id)
+    }
+
+    /// See [`DaemonRegistry::generated_origins`].
+    #[must_use]
+    pub fn generated_origins(&self) -> std::collections::HashSet<String> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .generated_origins()
     }
 
     /// Re-scan `plugins_dir` and replace the external plugin set.
@@ -1544,7 +1595,17 @@ pub fn run_plugin_source_import(
     Ok(outcome)
 }
 
-/// Run the full Hydrus bulk import: backfill sha256, stream records, resolve.
+/// Run the full Hydrus bulk import: see [`run_import_with_progress`].
+/// Convenience wrapper with no progress callback (used by the CLI and tests).
+///
+/// # Errors
+/// Returns an error if the import or any db step fails.
+pub fn run_import(db: &Mutex<Db>, cfg: &HydrusConfig) -> Result<ImportOutcome, PluginError> {
+    run_import_with_progress(db, cfg, |_, _, _, _| {})
+}
+
+/// Run the full Hydrus bulk import, reporting phase-level progress as it goes:
+/// backfill sha256, stream records, resolve.
 ///
 /// The naiad lock is held only in short bursts:
 ///
@@ -1556,9 +1617,20 @@ pub fn run_plugin_source_import(
 /// 4. **Resolve burst** — `resolve_staged_mappings` (one `INSERT … SELECT`;
 ///    accepted single burst, not a fairness regression).
 ///
+/// `on_progress(phase, mappings, siblings, parents)` fires once per phase
+/// transition (`"backfill"`, `"mappings"`, `"resolve"`, `"done"`), plus at
+/// least once per [`IMPORT_WRITE_BATCH`] records flushed during the streaming
+/// phase — so a caller streaming this to the UI (unlike the old blocking
+/// `run_import`, which reported nothing until it returned) can show which
+/// stage a full import is in, not just an unmoving spinner.
+///
 /// # Errors
 /// Returns an error if the import or any db step fails.
-pub fn run_import(db: &Mutex<Db>, cfg: &HydrusConfig) -> Result<ImportOutcome, PluginError> {
+pub fn run_import_with_progress(
+    db: &Mutex<Db>,
+    cfg: &HydrusConfig,
+    mut on_progress: impl FnMut(&str, u64, u64, u64),
+) -> Result<ImportOutcome, PluginError> {
     tracing::info!(target: "hydrus", "hydrus import started");
     let plugin = hydrus_plugin(cfg)?;
 
@@ -1570,26 +1642,34 @@ pub fn run_import(db: &Mutex<Db>, cfg: &HydrusConfig) -> Result<ImportOutcome, P
 
     // Backfill burst(s): snapshot work list, hash off-lock, write in chunks.
     // A fresh skip set per import: the Hydrus import is a one-shot operation
-    // so cross-call persistence doesn't help here.
+    // so cross-call persistence doesn't help here. `backfill_sha256` logs its
+    // own start/progress/done lines; no extra tracing needed here.
+    on_progress("backfill", 0, 0, 0);
     let sha256_backfilled = backfill_sha256(db, &mut HashSet::new())
         .map_err(|e| PluginError(format!("backfill: {e}")))?;
 
     // Streaming: bulk_import drives BatchSink, which flushes per buffer under
-    // brief lock bursts.  The TagCache persists across all flushes.
-    let mut sink = BatchSink::new(db, service_id);
-    let import_res = plugin.bulk_import(&mut sink);
-    // Flush the three partial buffers remaining after bulk_import.
-    sink.finish();
-    // A flush failure mid-stream aborts bulk_import with a generic message;
-    // sink.err holds the underlying db error, so surface it first.
-    if let Some(e) = sink.err.take() {
-        return Err(PluginError(format!("db sink: {e}")));
-    }
-    import_res?;
-    let (staged, siblings, parents) = (sink.mappings_ct, sink.siblings_ct, sink.parents_ct);
+    // brief lock bursts.  The TagCache persists across all flushes. Each flush
+    // ticks `on_progress` with the running counts.
+    on_progress("mappings", 0, 0, 0);
+    let (staged, siblings, parents) = {
+        let mut sink = BatchSink::new(db, service_id)
+            .with_progress(|m, s, p| on_progress("mappings", m, s, p));
+        let import_res = plugin.bulk_import(&mut sink);
+        // Flush the three partial buffers remaining after bulk_import.
+        sink.finish();
+        // A flush failure mid-stream aborts bulk_import with a generic message;
+        // sink.err holds the underlying db error, so surface it first.
+        if let Some(e) = sink.err.take() {
+            return Err(PluginError(format!("db sink: {e}")));
+        }
+        import_res?;
+        (sink.mappings_ct, sink.siblings_ct, sink.parents_ct)
+    };
 
     // Burst 3: resolve staged mappings (one INSERT … SELECT over the whole
     // staging table; unavoidable single burst, accepted).
+    on_progress("resolve", staged, siblings, parents);
     let resolved = {
         let guard = db.lock_recover();
         guard
@@ -1604,6 +1684,7 @@ pub fn run_import(db: &Mutex<Db>, cfg: &HydrusConfig) -> Result<ImportOutcome, P
         parents,
         sha256_backfilled,
     };
+    on_progress("done", outcome.mappings_resolved, siblings, parents);
     tracing::info!(
         target: "hydrus",
         staged = outcome.mappings_staged,
@@ -1649,6 +1730,8 @@ pub fn run_relations_import_with_progress(
 ) -> Result<RelationsOutcome, PluginError> {
     let plugin = hydrus_plugin(cfg)?;
     let total = plugin.count_relations()?;
+    tracing::info!(target: "hydrus", total, "hydrus relations import started");
+    let started = std::time::Instant::now();
 
     // Burst 1: ensure the service row exists.
     let service_id = {
@@ -1656,11 +1739,26 @@ pub fn run_relations_import_with_progress(
         ensure_service(&guard, HYDRUS_PLUGIN_ID)?
     };
 
+    // Wrap the caller's SSE callback so every batch boundary
+    // (`RELATIONS_PROGRESS_EVERY` streamed edges, driven by `ProgressSink`)
+    // also lands one `tracing` line under target `hydrus` — previously this
+    // function was silent in the log regardless of how long the import ran.
+    let mut logged_progress = |done: u64, total: u64, siblings: u64, parents: u64| {
+        tracing::info!(
+            target: "hydrus",
+            done,
+            total,
+            siblings,
+            parents,
+            "hydrus relations import progress"
+        );
+        on_progress(done, total, siblings, parents);
+    };
     let mut sink = ProgressSink {
         inner: BatchSink::new(db, service_id),
         done: 0,
         total,
-        on_progress: &mut on_progress,
+        on_progress: &mut logged_progress,
     };
     let import_res = plugin.import_relations_only(&mut sink);
     // Flush the partial siblings/parents buffers remaining after the stream.
@@ -1674,6 +1772,14 @@ pub fn run_relations_import_with_progress(
     let (siblings, parents) = (sink.inner.siblings_ct, sink.inner.parents_ct);
     drop(sink);
     on_progress(total, total, siblings, parents);
+    tracing::info!(
+        target: "hydrus",
+        edges = total,
+        siblings,
+        parents,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "hydrus relations import finished"
+    );
     Ok(RelationsOutcome { siblings, parents })
 }
 
@@ -1738,6 +1844,8 @@ pub fn run_library_import_with_progress(
         (service_id, applied, files)
     };
     let total = files.len() as u64;
+    tracing::info!(target: "hydrus", total, "hydrus library import started");
+    let started = std::time::Instant::now();
 
     let reader = plugin.reader()?;
     let mut done = 0u64;
@@ -1764,9 +1872,27 @@ pub fn run_library_import_with_progress(
                 .apply_mappings_batch(service_id, &batch)
                 .map_err(|e| PluginError(format!("apply: {e}")))?;
         }
+        // One line per LIBRARY_IMPORT_BATCH chunk (a batch boundary, not a
+        // per-item loop) — mirrors the SSE progress this same call reports.
+        tracing::info!(
+            target: "hydrus",
+            done,
+            total,
+            applied,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "hydrus library import progress"
+        );
         on_progress(done, total, applied);
     }
     on_progress(done, total, applied);
+    tracing::info!(
+        target: "hydrus",
+        files = total,
+        applied,
+        sha256_backfilled = backfilled,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "hydrus library import finished"
+    );
 
     Ok(ImportOutcome {
         mappings_staged: applied,
@@ -1882,6 +2008,22 @@ pub struct SessionApplyFile {
     pub notes: Vec<naiad_plugin_host::adapter::NoteRecord>,
 }
 
+/// Emit a `apply_session`/`unapply_session` progress tick every this many
+/// files. Matches `FLUSH_N` in the tagger-session stream handler
+/// (`server.rs`), so all three phases of a tag session (stream, apply,
+/// unapply) share one progress cadence under the same `plugin` target.
+const SESSION_WRITE_PROGRESS_EVERY: u64 = 256;
+
+/// True when `done` lands on a progress-log boundary for a per-item write
+/// loop: every `every` items, never on `0`. A loop shorter than `every`
+/// therefore logs nothing beyond its start/finished lines — same shape as the
+/// stream handler's `FLUSH_N` cadence, which only ticks once a full batch has
+/// been processed. Pure so the boundary cadence is unit-testable without a DB
+/// or a full apply/unapply run.
+fn is_session_write_progress_tick(done: u64, every: u64) -> bool {
+    every > 0 && done > 0 && done % every == 0
+}
+
 /// Result of `apply_session`: what a curated tag-session write landed.
 #[derive(Debug)]
 pub struct ApplyOutcome {
@@ -1982,12 +2124,15 @@ pub fn apply_session(
     let mut urls_inserted: Vec<(String, String)> = Vec::new();
     let mut notes_touched: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
 
+    let total_files = files.len() as u64;
+    let write_started = std::time::Instant::now();
+
     // Wrap all tag writes in a single transaction so a mid-apply db error
     // rolls the whole batch back — no partial state survives.
     // When session_id is Some, also flip applied=1 on inserted proposal rows and
     // update session status — all inside this same transaction (spec §2.2/§6.4).
     db.with_tx(|db| {
-        for f in files {
+        for (i, f) in files.iter().enumerate() {
             let blake3_hex = &f.hash;
             let Ok(hash) = blake3_hex.parse::<Hash>() else {
                 skipped += 1;
@@ -2062,6 +2207,18 @@ pub fn apply_session(
             }
             if wrote_any {
                 resolved_files += 1;
+            }
+            let done = (i + 1) as u64;
+            if is_session_write_progress_tick(done, SESSION_WRITE_PROGRESS_EVERY) {
+                tracing::info!(
+                    target: "plugin",
+                    plugin = %plugin_id,
+                    session = ?session_id,
+                    done,
+                    total = total_files,
+                    elapsed_ms = write_started.elapsed().as_millis() as u64,
+                    "tag session apply progress"
+                );
             }
         }
         // Session status: promote to 'applied' only when BOTH conditions hold
@@ -2252,12 +2409,15 @@ pub fn unapply_session(
     let mut removed = 0u64;
     let mut skipped = 0u64;
 
+    let total_files = files.len() as u64;
+    let write_started = std::time::Instant::now();
+
     if let Some(sid) = session_id {
         // Durable path: wrap all removals + flag clear + status revert in one
         // transaction (finding 2 — atomicity). A failure rolls back everything,
         // leaving the session in its pre-unapply state.
         db.with_tx(|db| {
-            for (blake3_hex, tags) in files {
+            for (i, (blake3_hex, tags)) in files.iter().enumerate() {
                 let Ok(hash) = blake3_hex.parse::<Hash>() else {
                     skipped += 1;
                     continue;
@@ -2280,6 +2440,18 @@ pub fn unapply_session(
                     resolved_files += 1;
                 }
                 removed += file_removed;
+                let done = (i + 1) as u64;
+                if is_session_write_progress_tick(done, SESSION_WRITE_PROGRESS_EVERY) {
+                    tracing::info!(
+                        target: "plugin",
+                        plugin = %plugin_id,
+                        session = sid,
+                        done,
+                        total = total_files,
+                        elapsed_ms = write_started.elapsed().as_millis() as u64,
+                        "tag session unapply progress"
+                    );
+                }
             }
             // Reverse session-inserted URL rows (delete only what this apply added).
             for (blake3_hex, normalized) in urls_inserted {
@@ -2332,7 +2504,7 @@ pub fn unapply_session(
     } else {
         // Stateless path: existing per-tag autocommit loop — byte-identical to
         // the pre-session behavior. Old clients and the online undo path use this.
-        for (blake3_hex, tags) in files {
+        for (i, (blake3_hex, tags)) in files.iter().enumerate() {
             let Ok(hash) = blake3_hex.parse::<Hash>() else {
                 skipped += 1;
                 continue;
@@ -2359,6 +2531,18 @@ pub fn unapply_session(
                 resolved_files += 1;
             }
             removed += file_removed;
+            let done = (i + 1) as u64;
+            if is_session_write_progress_tick(done, SESSION_WRITE_PROGRESS_EVERY) {
+                tracing::info!(
+                    target: "plugin",
+                    plugin = %plugin_id,
+                    session = ?session_id,
+                    done,
+                    total = total_files,
+                    elapsed_ms = write_started.elapsed().as_millis() as u64,
+                    "tag session unapply progress"
+                );
+            }
         }
         // Reverse session-inserted URL rows (stateless path).
         for (blake3_hex, normalized) in urls_inserted {
@@ -2553,6 +2737,51 @@ mod tests {
     use naiad_db::Db;
     use rusqlite::Connection;
     use std::sync::Mutex;
+
+    // ── apply/unapply progress-tick cadence ───────────────────────────────────
+
+    #[test]
+    fn progress_tick_fires_on_every_batch_boundary() {
+        assert!(is_session_write_progress_tick(256, 256));
+        assert!(is_session_write_progress_tick(512, 256));
+        assert!(is_session_write_progress_tick(
+            SESSION_WRITE_PROGRESS_EVERY,
+            SESSION_WRITE_PROGRESS_EVERY
+        ));
+    }
+
+    #[test]
+    fn progress_tick_silent_between_boundaries() {
+        for done in [1, 2, 100, 255, 257, 511] {
+            assert!(
+                !is_session_write_progress_tick(done, 256),
+                "done={done} should not tick"
+            );
+        }
+    }
+
+    #[test]
+    fn progress_tick_silent_at_zero_done() {
+        // An empty loop (0 files) never ticks — start/done lines cover it.
+        assert!(!is_session_write_progress_tick(0, 256));
+    }
+
+    #[test]
+    fn progress_tick_disabled_when_batch_is_zero() {
+        // A zero cadence must never divide-by-zero or tick.
+        assert!(!is_session_write_progress_tick(256, 0));
+        assert!(!is_session_write_progress_tick(0, 0));
+    }
+
+    #[test]
+    fn progress_tick_short_loop_never_ticks() {
+        // A session smaller than one batch (e.g. 10 files) ticks nowhere;
+        // only the done line reports it — matches the stream handler's
+        // FLUSH_N cadence, which only logs a full batch.
+        for done in 1..256u64 {
+            assert!(!is_session_write_progress_tick(done, 256));
+        }
+    }
 
     // ── URL normalization tests (#266, M2) ────────────────────────────────────
 
@@ -2807,6 +3036,68 @@ mod tests {
             outcome.mappings_resolved >= 1,
             "expected at least 1 resolved mapping"
         );
+    }
+
+    /// Visibility fix: a full import must report phase-level progress, not
+    /// silence until it returns. `source_import_stream_handler` relays these
+    /// ticks as SSE `progress` events when `library_only=false`.
+    #[test]
+    fn run_import_with_progress_emits_phase_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        build_fixture(dir.path());
+        let db = Db::open_in_memory().unwrap();
+
+        let (blake, _sha) = naiad_core::hash_reader_dual(&b"dummy"[..]).unwrap();
+        let rec = FileRecord::new(blake, std::path::PathBuf::from("dummy.jpg"), 5, None);
+        db.insert_file(&rec, 1).unwrap();
+        let file_id = db.file_id_by_hash(&blake).unwrap().unwrap();
+        db.set_sha256(file_id, SHA_HEX).unwrap();
+
+        let cfg = HydrusConfig {
+            dir: Some(dir.path().to_path_buf()),
+            tag_services: vec![9],
+        };
+        let db = Mutex::new(db);
+
+        let mut ticks: Vec<(String, u64, u64, u64)> = Vec::new();
+        let outcome = run_import_with_progress(&db, &cfg, |phase, mappings, siblings, parents| {
+            ticks.push((phase.to_owned(), mappings, siblings, parents));
+        })
+        .unwrap();
+
+        let phases: Vec<&str> = ticks.iter().map(|(p, ..)| p.as_str()).collect();
+        assert_eq!(
+            phases.first(),
+            Some(&"backfill"),
+            "must announce the backfill phase before doing any backfill work, \
+             not go silent until the import returns: {phases:?}"
+        );
+        assert_eq!(
+            phases.last(),
+            Some(&"done"),
+            "must announce completion: {phases:?}"
+        );
+        assert!(
+            phases.contains(&"mappings"),
+            "must announce the streaming/mappings phase: {phases:?}"
+        );
+        assert!(
+            phases.contains(&"resolve"),
+            "must announce the resolve phase: {phases:?}"
+        );
+        assert!(
+            phases
+                .iter()
+                .all(|p| matches!(*p, "backfill" | "mappings" | "resolve" | "done")),
+            "unexpected phase name: {phases:?}"
+        );
+
+        // The terminal tick's counts must agree with the returned outcome —
+        // the UI reads the last progress tick as the freshest number.
+        let (_, mappings, siblings, parents) = ticks.last().unwrap();
+        assert_eq!(*mappings, outcome.mappings_resolved);
+        assert_eq!(*siblings, outcome.siblings);
+        assert_eq!(*parents, outcome.parents);
     }
 
     #[test]

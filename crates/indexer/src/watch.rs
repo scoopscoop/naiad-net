@@ -34,6 +34,23 @@ impl Watcher {
         self.debouncer
             .watch(absolute(root), RecursiveMode::Recursive)
     }
+
+    /// Stop watching a root previously passed to [`Watcher::watch_root`] (or to
+    /// [`watch`]). Without this, "stop watching this folder" only unregistered
+    /// the root in the database — the OS watch stayed open and kept importing
+    /// until the daemon restarted (#303).
+    ///
+    /// Overlapping roots are safe: `notify` tracks each watched path
+    /// independently, so unwatching `D:\img\sub` leaves a recursive watch on
+    /// `D:\img` still covering those files, and unwatching `D:\img` leaves
+    /// `D:\img\sub`'s own watch in place.
+    ///
+    /// # Errors
+    /// Returns the `notify` error if the path was never watched.
+    pub fn unwatch_root(&mut self, root: &Path) -> notify::Result<()> {
+        tracing::info!(target: "watch", root = %root.display(), "unwatching root");
+        self.debouncer.unwatch(absolute(root))
+    }
 }
 
 /// Start watching every path in `roots` recursively. Returns the [`Watcher`]
@@ -152,6 +169,40 @@ mod tests {
             .expect("registering a root on a running watcher must succeed");
         // Release the OS watch handle before `dir` drops so its cleanup
         // succeeds on Windows.
+        drop(watcher);
+    }
+
+    /// A registered root can be released again on a running watcher, which is
+    /// what "stop watching this folder" needs to actually stop watching (#303).
+    #[test]
+    fn registered_root_can_be_unwatched() {
+        let (mut watcher, _events_rx) = watch(&[]).expect("empty-roots watch must construct");
+        let dir = tempfile::tempdir().expect("tempdir");
+        watcher.watch_root(dir.path()).expect("watch_root");
+        watcher
+            .unwatch_root(dir.path())
+            .expect("unwatching a watched root must succeed");
+        drop(watcher);
+    }
+
+    /// Overlapping roots are independent: releasing the child leaves the
+    /// parent's recursive watch intact, so coverage another root still needs
+    /// is never dropped (#303).
+    #[test]
+    fn unwatching_a_child_root_leaves_the_parent_watched() {
+        let (mut watcher, _events_rx) = watch(&[]).expect("empty-roots watch must construct");
+        let parent = tempfile::tempdir().expect("tempdir");
+        let child = parent.path().join("sub");
+        std::fs::create_dir(&child).expect("create child dir");
+
+        watcher.watch_root(parent.path()).expect("watch parent");
+        watcher.watch_root(&child).expect("watch child");
+        watcher.unwatch_root(&child).expect("unwatch child");
+
+        // The parent is still watched, so releasing it must also succeed.
+        watcher
+            .unwatch_root(parent.path())
+            .expect("parent must still be watched after the child was released");
         drop(watcher);
     }
 }

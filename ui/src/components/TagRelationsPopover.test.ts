@@ -88,25 +88,50 @@ describe('TagRelationsPopover', () => {
     await waitFor(() => expect(tagRelationsPopover.open).toBe(false));
   });
 
-  it('Escape closes the popover even when fetch failed (dialog not rendered)', async () => {
+  it('closes on Escape after a failed fetch', async () => {
     vi.mocked(api.fetchTagRelations).mockRejectedValue(new Error('network error'));
     render(TagRelationsPopover, { onsearchtag: () => {} });
     tagRelationsPopover.openAt({ x: 0, y: 0 }, 'character:samus', 'abc', null);
-    // Wait for the rejected promise to settle (data stays null, dialog not rendered).
+    // Wait for the rejected promise to settle (data stays null; the dialog
+    // renders its terminal "couldn't load" line instead of the row list).
     await waitFor(() => expect(api.fetchTagRelations).toHaveBeenCalled());
     // Escape via window keydown must still close.
     await fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => expect(tagRelationsPopover.open).toBe(false));
   });
 
-  it('click-away closes the popover even when fetch failed (el never rendered)', async () => {
+  it('click-away closes after a failed fetch', async () => {
     vi.mocked(api.fetchTagRelations).mockRejectedValue(new Error('network error'));
     render(TagRelationsPopover, { onsearchtag: () => {} });
     tagRelationsPopover.openAt({ x: 0, y: 0 }, 'character:samus', 'abc', null);
-    // Wait for the rejected promise to settle (data stays null, dialog not rendered, el is undefined).
+    // Wait for the rejected promise to settle (data stays null; the dialog
+    // renders its terminal "couldn't load" line instead of the row list).
     await waitFor(() => expect(api.fetchTagRelations).toHaveBeenCalled());
     // Click-away on document.body must still close despite el being undefined.
     await fireEvent.pointerDown(document.body);
     await waitFor(() => expect(tagRelationsPopover.open).toBe(false));
+  });
+
+  it('opens the frame with a spinner before the relations arrive', async () => {
+    let resolve!: (v: typeof rel) => void;
+    vi.mocked(api.fetchTagRelations).mockReturnValue(new Promise((r) => (resolve = r)));
+    render(TagRelationsPopover, { onsearchtag: () => {} });
+    tagRelationsPopover.openAt({ x: 0, y: 0 }, 'character:samus', 'abc', null);
+
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByText('loading relations')).toBeInTheDocument();
+
+    resolve(rel);
+    expect(await screen.findByText('samus_aran')).toBeInTheDocument();
+    expect(screen.queryByText('loading relations')).toBeNull();
+  });
+
+  it("a failed fetch shows a terminal line, never a permanent spinner", async () => {
+    vi.mocked(api.fetchTagRelations).mockRejectedValue(new Error('offline'));
+    render(TagRelationsPopover, { onsearchtag: () => {} });
+    tagRelationsPopover.openAt({ x: 0, y: 0 }, 'character:samus', 'abc', null);
+
+    expect(await screen.findByText(/couldn't load relations/i)).toBeInTheDocument();
+    expect(screen.queryByText('loading relations')).toBeNull();
   });
 });

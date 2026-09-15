@@ -1,16 +1,39 @@
 import type { GallerySort } from './gallery-sort';
-import type { BackupSummary, CatchupStatus, Completions, FileDto, FileNoteItem, FilePullRepoResult, FileUrlItem, HealthStatus, ImportProgress, NamespaceSuggestion, NoteUndoFile, PluginConfigResponse, PluginDto, PullConnecting, PullError, PullProgress, PullResumeToken, PullStage, PullSummary, RawTagRow, Rejection, RejectResponse, RelationsImportSummary, RelationsProgress, RepoDto, ScanProgress, ScanSummary, SourceImportSummary, TagDetail, TagRelations, TaggerLookupItem, TagSessionApplyFile, TagSessionApplySummary, TagSessionFileError, TagSessionGetResp, TagSessionListResp, TagSessionCreateResp, TagSessionResult, TagSessionRunSummary, TagSessionUnapplySummary, TagSessionVeto, TaggerMethod, UrlUndoFile, WarmupStatus, WatchStatus } from './types';
-export type { CatchupStatus, HealthStatus, WarmupPhase, WarmupStatus, WatchStatus } from './types';
+import type { RailCollapsed } from './rail-view';
+import { parseSseFrame, readPostSseStream } from './sse';
+import type { BackupSummary, CatchupStatus, Completions, FacetCounts, FileDto, FileNoteItem, FilePullRepoResult, FileUrlItem, HealthStatus, ImportProgress, NamespaceSuggestion, NoteUndoFile, PluginConfigResponse, PluginDto, PullConnecting, PullError, PullProgress, PullResumeToken, PullStage, PullSummary, PushConnecting, PushError, PushPreviewDto, PushProgress, PushSummary, RawTagRow, Rejection, RejectResponse, RelationRebuildStatus, RelationsImportSummary, RelationsProgress, RepoDto, SavedSearchRow, ScanProgress, ScanSummary, SourceImportSummary, TagDetail, TagRelations, TaggerLookupItem, TagSessionApplyFile, TagSessionApplySummary, TagSessionFileError, TagSessionGetResp, TagSessionListResp, TagSessionCreateResp, TagSessionResult, TagSessionRunSummary, TagSessionUnapplySummary, TagSessionVeto, TaggerMethod, UrlUndoFile, WarmupStatus, WatchStatus } from './types';
+export type { CatchupStatus, HealthStatus, RelationRebuildPhase, RelationRebuildStatus, SavedSearchRow, WarmupPhase, WarmupStatus, WatchStatus } from './types';
+
+export interface RailView {
+  width: number;
+  collapsed: RailCollapsed;
+}
 
 /**
- * Resolve to the response when ok; otherwise throw an Error carrying the
- * daemon's plain-text body (it returns 400/404/500 with a human-readable
- * message).
+ * A non-2xx response from the daemon. `message` is the daemon's plain-text
+ * body exactly as before, so every `e.message` handler keeps working; `status`
+ * is added so a caller can tell a *rejected request* (400 — the input is
+ * wrong, repeating it cannot help) from a *failed connection* (#311).
+ */
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+/**
+ * Resolve to the response when ok; otherwise throw an {@link ApiError} carrying
+ * the status and the daemon's plain-text body (it returns 400/404/500 with a
+ * human-readable message).
  */
 async function ensureOk(res: Response): Promise<Response> {
   if (!res.ok) {
     const body = (await res.text()).trim();
-    throw new Error(body || `request failed (${res.status})`);
+    throw new ApiError(res.status, body || "The daemon didn't respond as expected. Try again.");
   }
   return res;
 }
@@ -76,6 +99,16 @@ export async function addTags(hash: string, tags: string[]): Promise<void> {
   );
 }
 
+/** Add one manual tag to at most 256 files in a single local transaction. */
+export async function addTagBatch(hashes: string[], tag: string): Promise<{ files: number; added: number; tag: string }> {
+  const res = await ensureOk(await fetch('/api/tags/add-batch', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ hashes, tag }),
+  }));
+  return await res.json();
+}
+
 /** Remove tags from a file. */
 export async function removeTags(hash: string, tags: string[]): Promise<void> {
   await ensureOk(
@@ -121,7 +154,7 @@ export function scanStream(folder: string, handlers: ScanStreamHandlers): () => 
   });
   es.addEventListener('error', (e) => {
     const data = (e as MessageEvent).data;
-    handlers.onError(typeof data === 'string' && data ? data : 'scan connection lost');
+    handlers.onError(typeof data === 'string' && data ? data : 'Lost the connection to the daemon. Try again.');
     close();
   });
   return close;
@@ -157,10 +190,96 @@ export async function setGallerySort(sort: GallerySort): Promise<void> {
   );
 }
 
+/** Read the nav rail view preference (width + collapsed sections) from the daemon. */
+export async function getRailView(): Promise<RailView> {
+  const res = await ensureOk(await fetch('/api/view/rail'));
+  return (await res.json()) as RailView;
+}
+
+/** Persist the nav rail view preference to the daemon. */
+export async function setRailView(view: RailView): Promise<void> {
+  await ensureOk(
+    await fetch('/api/view/rail', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(view),
+    }),
+  );
+}
+
+// ── Saved-searches API (#286) ─────────────────────────────────────────────────
+
+/** List all DB-backed nav-rail saved searches. */
+export async function listSavedSearches(): Promise<SavedSearchRow[]> {
+  const res = await ensureOk(await fetch('/api/saved-searches'));
+  return (await res.json()) as SavedSearchRow[];
+}
+
+/** Create a new saved search. `name` falls back to `query` when blank. */
+export async function createSavedSearch(name: string, query: string): Promise<SavedSearchRow> {
+  const res = await ensureOk(
+    await fetch('/api/saved-searches', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, query }),
+    }),
+  );
+  return (await res.json()) as SavedSearchRow;
+}
+
+/** Delete a saved search by id. */
+export async function deleteSavedSearch(id: number): Promise<void> {
+  await ensureOk(
+    await fetch(`/api/saved-searches?id=${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  );
+}
+
+/** Reorder saved searches. Ids not in the list are appended at the end. */
+export async function reorderSavedSearches(ids: number[]): Promise<void> {
+  await ensureOk(
+    await fetch('/api/saved-searches/reorder', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    }),
+  );
+}
+
 /** List subscribed repositories. */
 export async function listRepos(): Promise<RepoDto[]> {
   const res = await ensureOk(await fetch('/api/repos'));
   return (await res.json()) as RepoDto[];
+}
+
+/** POST /api/repos/push/preview — the local services present in this
+ *  selection, with counts, kinds and the tick state the dialog should open
+ *  with. One round-trip: counts and the already-pushed subtraction come from
+ *  the same enumeration, so they cannot disagree. */
+export async function pushPreview(
+  repo: string,
+  hashes: string[],
+  wholeLibrary = false,
+): Promise<PushPreviewDto> {
+  const res = await ensureOk(
+    await fetch('/api/repos/push/preview', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ repo, hashes, whole_library: wholeLibrary }),
+    }),
+  );
+  return (await res.json()) as PushPreviewDto;
+}
+
+/** POST /api/repos/submit — sign and send ONE tag for one file (#292 D2a).
+ *  Adds only: `op` is always 'add'; retraction is a separate conversation. */
+export async function submitTag(repo: string, hash: string, tag: string): Promise<void> {
+  await ensureOk(
+    await fetch('/api/repos/submit', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: repo, file: hash, tag, op: 'add' }),
+    }),
+  );
 }
 
 /** Subscribe to a repository. The daemon validates the caps handshake first
@@ -239,21 +358,23 @@ export function fileUrl(hash: string): string {
 export async function health(): Promise<HealthStatus> {
   try {
     const res = await fetch('/api/health');
-    if (!res.ok) return { ok: false, watch: null, scan: null, warmup: null };
+    if (!res.ok) return { ok: false, watch: null, scan: null, warmup: null, relations: null };
     const body = (await res.json()) as {
       status?: string;
       watch?: WatchStatus;
       scan?: CatchupStatus;
       warmup?: WarmupStatus;
+      relations?: RelationRebuildStatus;
     };
     return {
       ok: true,
       watch: body.watch ?? null,
       scan: body.scan ?? null,
       warmup: body.warmup ?? null,
+      relations: body.relations ?? null,
     };
   } catch {
-    return { ok: false, watch: null, scan: null, warmup: null };
+    return { ok: false, watch: null, scan: null, warmup: null, relations: null };
   }
 }
 
@@ -401,12 +522,22 @@ export interface ImportStreamHandlers {
 }
 
 /**
- * Start a streaming library import over SSE: tags are committed and reported
- * file-by-file. Returns a function that closes the stream. `onSummary`/`onError`
- * are terminal — the stream is closed after either fires.
+ * Start a streaming Hydrus import over SSE. `libraryOnly` (default `true`)
+ * selects the library-scoped import — tags committed and reported file-by-file
+ * (`ImportProgress.phase === 'library'`); `false` selects the full import —
+ * every Hydrus-owned file, reported as phase-level ticks
+ * (`'backfill' | 'mappings' | 'resolve' | 'done'`) since it has no per-file
+ * count. Returns a function that closes the stream. `onSummary`/`onError` are
+ * terminal — the stream is closed after either fires.
  */
-export function sourceImportStream(pluginId: string, handlers: ImportStreamHandlers): () => void {
-  const es = new EventSource(`/api/source/import/stream?plugin_id=${encodeURIComponent(pluginId)}`);
+export function sourceImportStream(
+  pluginId: string,
+  handlers: ImportStreamHandlers,
+  libraryOnly = true,
+): () => void {
+  const es = new EventSource(
+    `/api/source/import/stream?plugin_id=${encodeURIComponent(pluginId)}&library_only=${libraryOnly}`,
+  );
   const close = () => es.close();
   es.addEventListener('progress', (e) =>
     handlers.onProgress?.(JSON.parse((e as MessageEvent).data) as ImportProgress),
@@ -417,7 +548,7 @@ export function sourceImportStream(pluginId: string, handlers: ImportStreamHandl
   });
   es.addEventListener('error', (e) => {
     const data = (e as MessageEvent).data;
-    handlers.onError(typeof data === 'string' && data ? data : 'import connection lost');
+    handlers.onError(typeof data === 'string' && data ? data : 'Lost the connection to the daemon. Try again.');
     close();
   });
   return close;
@@ -453,7 +584,7 @@ export function hydrusRelationsStream(handlers: RelationsStreamHandlers): () => 
   });
   es.addEventListener('error', (e) => {
     const data = (e as MessageEvent).data;
-    handlers.onError(typeof data === 'string' && data ? data : 'relations connection lost');
+    handlers.onError(typeof data === 'string' && data ? data : 'Lost the connection to the daemon. Try again.');
     close();
   });
   return close;
@@ -482,37 +613,25 @@ export interface PullStreamHandlers {
  *  buckets. Omit (or pass undefined/empty) for a fresh pull — the key is not
  *  serialised into the request body when absent, preserving old-daemon compat. */
 export function pullFileTagsStream(hashes: string[], handlers: PullStreamHandlers, resume?: PullResumeToken[]): () => void {
-  const controller = new AbortController();
-  let settled = false;
-  const fail = (m: string) => {
-    if (settled) return;
-    settled = true;
-    handlers.onError(m);
-  };
-  // Append the real exception message so transport failures (413 aborts,
-  // resets) don't all collapse into a bare "pull connection lost" (#275).
-  const withCause = (m: string, e: unknown) =>
-    e instanceof Error && e.message ? `${m}: ${e.message}` : m;
-
-  const handleFrame = (frame: string) => {
-    if (settled) return;
-    let event = 'message';
-    const dataLines: string[] = [];
-    for (const raw of frame.split('\n')) {
-      const line = raw.replace(/\r$/, '');
-      if (line.startsWith('event:')) event = line.slice(6).trim();
-      else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
-    }
-    if (dataLines.length === 0) return; // keep-alive comment or blank frame
-    const data = dataLines.join('\n');
-    try {
+  const FAILED = "The pull didn't finish. Try again, or check the repo is reachable.";
+  // Omit `resume` key when absent/empty for old-daemon compat (#270/#274).
+  const body = resume?.length
+    ? JSON.stringify({ hashes, resume })
+    : JSON.stringify({ hashes });
+  return readPostSseStream({
+    url: '/api/files/pull-tags/stream',
+    body,
+    lostMessage: 'Lost the connection while pulling. Try again.',
+    failMessage: FAILED,
+    onError: handlers.onError,
+    onFrame: ({ event, data }, fail) => {
       if (event === 'connecting') handlers.onConnecting?.(JSON.parse(data) as PullConnecting);
       else if (event === 'progress') handlers.onProgress?.(JSON.parse(data) as PullProgress);
       else if (event === 'stage') handlers.onStage?.(JSON.parse(data) as PullStage);
       else if (event === 'summary') {
-        const s = JSON.parse(data) as PullSummary; // parse before marking settled
-        settled = true;
+        const s = JSON.parse(data) as PullSummary; // parse before settling
         handlers.onSummary(s);
+        return 'done';
       } else if (event === 'error') {
         let msg = data;
         try {
@@ -520,63 +639,69 @@ export function pullFileTagsStream(hashes: string[], handlers: PullStreamHandler
         } catch {
           /* not JSON — use the raw data line */
         }
-        fail(msg || 'pull failed');
+        fail(msg || FAILED);
       }
-    } catch {
-      fail('pull failed');
-    }
-  };
+      return 'open';
+    },
+  });
+}
 
-  (async () => {
-    let res: Response;
-    try {
-      // Omit `resume` key when absent/empty for old-daemon compat (#270/#274).
-      const body = resume?.length
-        ? JSON.stringify({ hashes, resume })
-        : JSON.stringify({ hashes });
-      res = await fetch('/api/files/pull-tags/stream', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body,
-        signal: controller.signal,
-      });
-    } catch (e) {
-      fail(withCause('pull connection lost', e));
-      return;
-    }
-    if (!res.ok || !res.body) {
-      const body = (await res.text().catch(() => '')).trim();
-      fail(body ? `HTTP ${res.status}: ${body}` : `pull failed (HTTP ${res.status})`);
-      return;
-    }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = '';
-    try {
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        buf = buf.replace(/\r\n/g, '\n'); // normalize CRLF so \r\n\r\n separators work
-        let sep: number;
-        while ((sep = buf.indexOf('\n\n')) !== -1) {
-          handleFrame(buf.slice(0, sep));
-          buf = buf.slice(sep + 2);
-          if (settled) {
-            controller.abort();
-            return;
-          }
+export interface PushStreamHandlers {
+  onConnecting?: (c: PushConnecting) => void;
+  onProgress?: (p: PushProgress) => void;
+  /** Terminal on success or partial failure — the stream closes after it. */
+  onSummary: (s: PushSummary) => void;
+  /** Terminal on failure (unknown repo, nothing selected, transport dead). */
+  onError: (message: string) => void;
+}
+
+export interface PushStreamReq {
+  repo: string;
+  hashes: string[];
+  services: number[];
+  /** Push every file in the library rather than `hashes` (#295). The daemon
+   *  resolves the file set, so `hashes` stays empty — sending ~95 k of them
+   *  would be megabytes of JSON for a list the daemon already has. */
+  whole_library?: boolean;
+}
+
+/**
+ * Start a streaming push over SSE. Like `pullFileTagsStream` this POSTs a body
+ * (the hash and service lists), so it cannot use `EventSource` (GET-only); it
+ * reads the SSE frames off the fetch response instead. Returns a function that
+ * aborts the request.
+ *
+ * Aborting stops the narration, not the work: the daemon's `spawn_blocking`
+ * job runs to completion and its ledger writes land. That is the honest
+ * behaviour — the submissions really were sent — and it matches the pull.
+ */
+export function pushTagsStream(req: PushStreamReq, handlers: PushStreamHandlers): () => void {
+  const FAILED = "The push didn't finish. Try again, or check the repo is reachable.";
+  return readPostSseStream({
+    url: '/api/repos/push/stream',
+    body: JSON.stringify(req),
+    lostMessage: 'Lost the connection while pushing. Try again.',
+    failMessage: FAILED,
+    onError: handlers.onError,
+    onFrame: ({ event, data }, fail) => {
+      if (event === 'connecting') handlers.onConnecting?.(JSON.parse(data) as PushConnecting);
+      else if (event === 'progress') handlers.onProgress?.(JSON.parse(data) as PushProgress);
+      else if (event === 'summary') {
+        const s = JSON.parse(data) as PushSummary; // parse before settling
+        handlers.onSummary(s);
+        return 'done';
+      } else if (event === 'error') {
+        let msg = data;
+        try {
+          msg = (JSON.parse(data) as PushError).message;
+        } catch {
+          /* not JSON — use the raw data line */
         }
+        fail(msg || FAILED);
       }
-    } catch (e) {
-      fail(withCause('pull connection lost', e));
-      return;
-    }
-    // Stream ended without a terminal event → treat as a dropped connection.
-    if (!settled) fail('pull connection lost');
-  })();
-
-  return () => { settled = true; controller.abort(); };
+      return 'open';
+    },
+  });
 }
 
 export interface TagSessionStreamHandlers {
@@ -635,17 +760,14 @@ export function tagSessionStream(
     handlers.onError(m);
   };
 
-  const handleFrame = (frame: string) => {
+  // Shares the frame grammar with pull/push but not the reader: this stream
+  // owns a reconnect-with-backoff policy and yields the main thread mid-chunk
+  // during a replay burst, neither of which belongs in the shared reader (#297).
+  const handleFrame = (rawFrame: string) => {
     if (settled) return;
-    let event = 'message';
-    const dataLines: string[] = [];
-    for (const raw of frame.split('\n')) {
-      const line = raw.replace(/\r$/, '');
-      if (line.startsWith('event:')) event = line.slice(6).trim();
-      else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
-    }
-    if (dataLines.length === 0) return; // keep-alive comment or blank frame
-    const data = dataLines.join('\n');
+    const parsed = parseSseFrame(rawFrame);
+    if (!parsed) return; // keep-alive comment or blank frame
+    const { event, data } = parsed;
     try {
       if (event === 'result') handlers.onResult(JSON.parse(data) as TagSessionResult);
       else if (event === 'file_error') handlers.onFileError(JSON.parse(data) as TagSessionFileError);
@@ -660,10 +782,10 @@ export function tagSessionStream(
         } catch {
           /* not JSON — use the raw data line */
         }
-        fail(msg || 'tag session failed');
+        fail(msg || "The tagger run didn't finish. Try again, or check the plugin in Settings.");
       }
     } catch {
-      fail('tag session failed');
+      fail("The tagger run didn't finish. Try again, or check the plugin in Settings.");
     }
   };
 
@@ -698,7 +820,7 @@ export function tagSessionStream(
       if (sessionId != null && retryCount < RECONNECT_MAX_ATTEMPTS) {
         await scheduleRetry(retryCount);
       } else {
-        fail('tag session connection lost');
+        fail('Lost the connection to the tagger run. Try again.');
       }
       return;
     }
@@ -711,7 +833,7 @@ export function tagSessionStream(
         return;
       }
       const body = (await res.text().catch(() => '')).trim();
-      fail(body || 'tag session failed');
+      fail(body || "The tagger run didn't finish. Try again, or check the plugin in Settings.");
       return;
     }
     const reader = res.body.getReader();
@@ -752,7 +874,7 @@ export function tagSessionStream(
         await scheduleRetry(retryCount);
         return;
       }
-      fail('tag session connection lost');
+      fail('Lost the connection to the tagger run. Try again.');
       return;
     }
     // Body ended without a terminal event.
@@ -760,7 +882,7 @@ export function tagSessionStream(
       if (sessionId != null && retryCount < RECONNECT_MAX_ATTEMPTS) {
         await scheduleRetry(retryCount);
       } else {
-        fail('tag session connection lost');
+        fail('Lost the connection to the tagger run. Try again.');
       }
     }
   }
@@ -1031,4 +1153,29 @@ export async function deleteFileNote(hash: string, key: string): Promise<void> {
       body: JSON.stringify({ hash, key }),
     }),
   );
+}
+
+// ── Facet counts (#288) ──────────────────────────────────────────────────────
+
+/** Fetch type and date-bucket counts for the nav-rail BROWSE section.
+ *
+ * Predicate correspondence:
+ *   type.image      ↔ system:type=image
+ *   type.animation  ↔ system:type=animation
+ *   type.video      ↔ system:type=video
+ *   imported.last_7_days  ↔ system:imported_at<1w
+ *   imported.last_30_days ↔ system:imported_at<1m
+ *   imported.this_year    ↔ system:imported_at>=<YYYY>-01-01
+ *   (same pattern for created / modified)
+ *
+ * @param year - Optional client-local calendar year (1970..9999) for the
+ *   `this_year` buckets. When provided the client's year is sent so the count
+ *   matches the query the rail will run locally. Omit to let the server use
+ *   its UTC year.
+ */
+export async function getFacetCounts(year?: number): Promise<FacetCounts> {
+  const url =
+    year !== undefined ? `/api/facets/counts?year=${year}` : '/api/facets/counts';
+  const res = await ensureOk(await fetch(url));
+  return (await res.json()) as FacetCounts;
 }

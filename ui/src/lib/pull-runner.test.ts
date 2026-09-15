@@ -88,7 +88,7 @@ describe('runPullTags missing_sha256 surfacing (#144)', () => {
     // Must name the cause without promising a specific remedy: there are three
     // root causes (NULL sha256, corrupt stored value, hash not in library) and
     // only one is repaired by a rescan.
-    expect(line).toContain('sha256 unavailable');
+    expect(line).toContain("couldn't be matched to a file");
     expect(job?.status).toBe('warning');
   });
 
@@ -114,7 +114,7 @@ describe('runPullTags missing_sha256 surfacing (#144)', () => {
       1,
       4,
     );
-    expect(job?.message).toContain('a failed');
+    expect(job?.message).toContain("a didn't finish pulling");
     // onResult must NOT fire when there are failed repos — Inspector/DetailView
     // would otherwise flash "no new tags" beside the modal (#228 F5).
     expect(line).toBeUndefined();
@@ -352,6 +352,71 @@ describe('runPullTags applying stage weighted bar (#270)', () => {
   });
 });
 
+describe('runPullTags applying stage work_done/work_total bar (#284)', () => {
+  beforeEach(() => {
+    for (const a of [...activity.activities]) activity.dismiss(a.id);
+  });
+
+  /** #284: the apply bar's fraction is decoupled from the label. On a
+   *  dual-domain full-overlap pull the label's distinct-file union (chunk/
+   *  chunk_total) pins at 100/100 after the fast blake3 leg, while the real
+   *  work (blake3 + sha256 legs summed) is only half done — work_total = 200
+   *  (100 files x 2 legs), work_done = 100 (blake3 leg complete). The bar
+   *  must read 70% (0.4 + 0.6*0.5), not 100%, and the label must still read
+   *  the honest "100/100 files" (#279, unchanged). A second tick with
+   *  work_done: 200 (sha256 leg also complete) reaches 100%, label unchanged.
+   *  The chunk/chunk_total-only fallback path (old daemon, no work fields) is
+   *  already covered by the #270 tests above — not duplicated here. */
+  it('renders 70% then 100% from work_done/work_total while the label stays 100/100 files', () => {
+    let h: PullStreamHandlers | undefined;
+    vi.mocked(api.pullFileTagsStream).mockImplementation((_hashes, handlers) => {
+      h = handlers;
+      return vi.fn();
+    });
+    runPullTags({ hashes: ['a'] });
+    const job = () => activity.activities.find((a) => a.kind === 'pull-tags')!;
+    const pct = () => Math.round(((job().done ?? 0) / (job().total ?? 1)) * 100);
+
+    h!.onConnecting!({ repo: 'r1', index: 1, total: 1 });
+
+    // work_done: 100, work_total: 200 → frac = 0.4 + 0.6*(100/200) = 0.7.
+    h!.onStage!({
+      repo: 'r1',
+      index: 1,
+      total: 1,
+      phase: 'applying',
+      chunk: 100,
+      chunk_total: 100,
+      bytes: 1_000_000,
+      tags: 12_345,
+      work_done: 100,
+      work_total: 200,
+    });
+    expect(pct()).toBe(70);
+    expect(job().detail).toBe('applying tags — 100/100 files · 12,345 mappings');
+
+    // work_done: 200, work_total: 200 → frac = 0.4 + 0.6*1 = 1.0.
+    h!.onStage!({
+      repo: 'r1',
+      index: 1,
+      total: 1,
+      phase: 'applying',
+      chunk: 100,
+      chunk_total: 100,
+      bytes: 1_000_000,
+      tags: 25_000,
+      work_done: 200,
+      work_total: 200,
+    });
+    expect(pct()).toBe(100);
+    expect(job().detail).toBe('applying tags — 100/100 files · 25,000 mappings');
+
+    h!.onStage!({ repo: 'r1', index: 1, total: 1, phase: 'done', chunk: 0, chunk_total: 0, bytes: 1_000_000 });
+    h!.onProgress!({ repos_done: 1, repos_total: 1, repo: 'r1', matched_files: 100, mappings: 25_000 });
+    h!.onSummary!({ results: [], matched_files: 100, mappings: 25_000 });
+  });
+});
+
 describe('runPullTags floor clamp-up notice (#179)', () => {
   /** Run a pull and deliver one summary; returns the job. */
   function pullWithSummary(results: PullRepoOutcome[], matched = 0, mappings = 0) {
@@ -426,7 +491,7 @@ describe('runPullTags floor clamp-up notice (#179)', () => {
     // Job must be in warning state (not error — a per-repo failure is a warn).
     expect(job?.status).toBe('warning');
     // Message must name the failed repo.
-    expect(job?.message).toContain('a failed');
+    expect(job?.message).toContain("a didn't finish pulling");
     // The notice must NOT have clobbered the failure message.
     expect(job?.message).not.toContain('floor clamp notice');
   });
@@ -520,7 +585,7 @@ describe('runPullTags failure modal (#228)', () => {
       { repo: 'a', matched_files: 0, mappings: 0, error: 'unreachable' },
     ]);
     // Panel history preserved — message still names the failed repo.
-    expect(job?.message).toContain('a failed');
+    expect(job?.message).toContain("a didn't finish pulling");
     expect(job?.status).toBe('warning');
     // announce: false suppresses the transient toast while keeping the panel row.
     expect(job?.announce).toBe(false);

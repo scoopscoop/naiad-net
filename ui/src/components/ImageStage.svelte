@@ -2,6 +2,7 @@
   import type { FileDto } from '../lib/types';
   import { createPending } from '../lib/pending.svelte';
   import { loadStageImage } from '../lib/stage-loader';
+  import { elapsedLabel } from '../lib/elapsed';
   import Spinner from './Spinner.svelte';
   import { FIT, zoomAbout, wheelFactor, clampPan, toggleZoom, type View } from '../lib/zoompan';
 
@@ -47,6 +48,34 @@
 
   const onLoadStart = () => loadPending.start();
   const onLoadEnd = () => loadPending.end();
+
+  /** Elapsed-time cue past a threshold: a large file or a stalled read
+   *  otherwise spins forever with no sense of how long it's been. Ticks once
+   *  a second only while `loadPending.busy` is true — the interval is started
+   *  when busy flips true and cleared when it flips false or on destroy, so
+   *  none runs while idle. `elapsedLabel` is shared with ActivityIndicator and
+   *  SearchBar (lib/elapsed.ts) — same readout everywhere. */
+  const ELAPSED_CUE_MS = 5000;
+  let elapsedMs = $state(0);
+
+  $effect(() => {
+    // Tracked so a file change (in-place navigation) restarts the clock even
+    // though `loadPending.busy` itself may never flip false: createPending
+    // holds `shown` true for HOLD_MS across a superseded cycle, so paging to
+    // a new file mid-hold would otherwise inherit the previous file's
+    // elapsed readout instead of starting fresh at 0.
+    file.hash;
+    if (!loadPending.busy) {
+      elapsedMs = 0;
+      return;
+    }
+    const startedAt = Date.now();
+    elapsedMs = 0;
+    const timer = setInterval(() => {
+      elapsedMs = Date.now() - startedAt;
+    }, 1000);
+    return () => clearInterval(timer);
+  });
 
   // Reset zoom/pan whenever the shown file changes (in-place navigation).
   $effect(() => {
@@ -159,6 +188,9 @@
 
   {#if loadPending.busy}
     <div class="loading" role="status" aria-label="loading image">
+      {#if elapsedMs >= ELAPSED_CUE_MS}
+        <span class="elapsed">loading · {elapsedLabel(elapsedMs)}</span>
+      {/if}
       <Spinner size={14} />
     </div>
   {/if}
@@ -220,10 +252,16 @@
     bottom: 10px;
     display: flex;
     align-items: center;
+    gap: 6px;
     justify-content: center;
     padding: 6px;
     border-radius: 999px;
     background: rgba(20, 18, 14, 0.68);
+  }
+  .elapsed {
+    color: var(--text-mute);
+    font: 600 11px/1 var(--mono);
+    white-space: nowrap;
   }
   .nav {
     position: absolute;

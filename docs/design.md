@@ -272,6 +272,24 @@ See §7.
   (`system:origin=wd14-tagger`), `system:origin=manual` matches hand-typed (origin-less) tags, and
   `-system:origin=…` excludes. Matches nothing until a producer or a repo pull stamps origins
   (ADR 0026); a plain `origin:foo` token stays an ordinary tag.
+- **Untagged**: `system:untagged` matches files with no visible current tag on the in-scope services;
+  honours block/reject rules and the Local-only read scope; `-system:untagged` is "has at least one
+  visible tag".
+- **Import/creation/modification date**: `system:imported_at`/`created_at`/`modified_at`, compared
+  against a `YYYY-MM-DD` date (UTC, day granularity — `=2026-01-01` covers the whole day, midnight to
+  midnight). `imported_at` is `files.imported_at`; `created_at`/`modified_at` come from any *present*
+  location (`file_locations.created_at`/`mtime`), so multi-location content matches if any copy
+  qualifies. Or compared against a relative duration measured from the wall clock at query time:
+  `<Δ` is "within the last Δ", `>Δ` is "older than Δ" (and `<=`/`>=` are their inclusive-boundary
+  counterparts); units are `h`/`d`/`w`/`m`, where `m` is a flat 30 days; `=Δ` is rejected as
+  meaningless at second resolution.
+- **Filename glob**: `name:<glob>` / `system:name=<glob>`, case-insensitive, whole basename, `*` is the
+  only metacharacter (no `?` or character classes). Matched against the *representative* location only
+  — the path `listings_for` picks and the UI displays — unlike the any-present-location rule for dates
+  above; multi-location content matches only if its displayed basename does. Evaluated in Rust, never in
+  SQL: `file_locations.path` is a raw-bytes BLOB (ADR 0003). `name:` shadows the `name` tag namespace;
+  `=name:foo` is the escape hatch back to the literal tag. Standalone, like `system:` — cannot join an
+  `or` group.
 - **Sibling/parent expansion at query time**: searches and displayed tags resolve siblings (to the
   canonical tag) and parents (implications) on the fly, per service priority.
 - Designed so the common case (a handful of AND'd tags over a large library) is near-instant. A
@@ -406,7 +424,10 @@ ADR 0001.
 - A user can **drop a service** at any time. By default this **detaches** the repo and keeps
   its pulled tags in the library (data-safe default). Explicitly requesting a purge — via the
   UI checkbox, `naiad repo remove --purge`, or `DELETE /api/repos?purge=true` — removes the
-  pulled tags.
+  pulled tags. A purge changes tag rows for files already on screen, so the UI treats a
+  confirmed purge as an invalidation of every tag surface: open galleries re-run their query
+  and the tag views (inspector, namespace rail) re-read. A detach changes nothing they show,
+  and so refreshes nothing.
 - Submissions can be retracted/superseded; a moderator can delete a mapping and/or ban an abusive
   account, with the deletion propagating to clients via the normal delta stream.
 

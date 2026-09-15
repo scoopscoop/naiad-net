@@ -1,0 +1,17 @@
+---
+source: crates/api/tests/wire_snapshots.rs
+assertion_line: 383
+expression: "PushReq\n{\n    repo: \"ptr\".into(), hashes: vec![\"9\".repeat(64), \"a\".repeat(64)],\n    services: vec![4, 1], whole_library: false,\n}"
+---
+{
+  "repo": "ptr",
+  "hashes": [
+    "9999999999999999999999999999999999999999999999999999999999999999",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  ],
+  "services": [
+    4,
+    1
+  ],
+  "whole_library": false
+}

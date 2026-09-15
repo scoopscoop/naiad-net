@@ -42,6 +42,12 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
 /// assertion and the builder from diverging silently.
 pub(crate) const HASH_UNIQUE_INDEX: &str = "repo_hashes_hash_unique";
 
+/// Progress-tick interval for `replay_submissions`'s per-row apply loop (a
+/// full log replay after `--rebuild`, potentially many millions of rows in
+/// one transaction) — matches the order of magnitude of the seed/sync chunk
+/// sizes elsewhere in this crate.
+const REPLAY_PROGRESS_EVERY: u64 = 100_000;
+
 /// Shared column list + join chain for the submissions-log row shape used by
 /// both `list_submissions` and `file_context`'s history query (the
 /// moderation feed row). Both call sites must stay in sync with
@@ -143,7 +149,7 @@ pub struct InternCaches {
 /// is absent; appends each new hash with `INSERT … RETURNING id` (no
 /// `ON CONFLICT`, no `SELECT`) and carries a single `(hash, id)` across chunk
 /// boundaries so a run of same-hash rows within a chunk avoids repeated inserts.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum HashResolve {
     Indexed,
     DeferredAppend,
@@ -894,6 +900,7 @@ impl RepoStore {
     where
         I: IntoIterator<Item = (Hash, Tag)>,
     {
+        tracing::debug!(target: "db", author = %account.public_hex(), "seed_mappings started");
         let ts = now();
         let pubkey = account.public_hex();
 
@@ -1050,6 +1057,8 @@ impl RepoStore {
     where
         I: IntoIterator<Item = (String, String, bool)>,
     {
+        tracing::debug!(target: "db", mode = ?mode, "apply_mappings_impl started");
+
         // Indexed: clear per-chunk hash cache. DeferredAppend: keep carry intact.
         if matches!(mode, HashResolve::Indexed) {
             caches.hash.clear();
@@ -1864,6 +1873,8 @@ impl RepoStore {
                 .collect::<rusqlite::Result<_>>()?
         }; // stmt dropped here, releasing its borrow on tx
 
+        tracing::info!(target: "db", total = rows.len(), "replay_submissions started");
+
         let mut sel_hash = tx.prepare("SELECT id FROM repo_hashes WHERE hash = ?1")?;
         let mut ins_hash = tx.prepare("INSERT INTO repo_hashes(hash) VALUES(?1) RETURNING id")?;
         let mut sel_tag = tx.prepare("SELECT id FROM repo_tags WHERE tag = ?1")?;
@@ -1929,6 +1940,14 @@ impl RepoStore {
                 next_seq -= 1; // echo: DO UPDATE WHERE was false — reclaim seq
             }
             count += 1;
+            if count % REPLAY_PROGRESS_EVERY == 0 {
+                tracing::info!(
+                    target: "db",
+                    done = count,
+                    total = rows.len(),
+                    "replay_submissions progress"
+                );
+            }
         }
 
         // Drop prepared statements before commit (they borrow the transaction).
@@ -2345,6 +2364,7 @@ impl RepoStore {
         if rows.is_empty() {
             return Ok(0);
         }
+        tracing::debug!(target: "db", rows = rows.len(), "apply_bridge_relations started");
         let ts = now();
         let tx = self.conn.unchecked_transaction()?;
         // Auto-create the (single) bridge author once, outside the row loop.

@@ -1,0 +1,13 @@
+---
+source: crates/api/tests/wire_snapshots.rs
+expression: "PushServiceDto\n{\n    id: 7, name: \"Plugin: wd14-tagger\".into(), origin:\n    Some(\"wd14-tagger\".into()), kind: \"generated\".into(), mappings: 402,\n    pushed: 0, selected: false,\n}"
+---
+{
+  "id": 7,
+  "name": "Plugin: wd14-tagger",
+  "origin": "wd14-tagger",
+  "kind": "generated",
+  "mappings": 402,
+  "pushed": 0,
+  "selected": false
+}

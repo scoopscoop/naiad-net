@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/svelte';
+import { render, screen, fireEvent, waitFor } from '@testing-library/svelte';
 import * as api from '../lib/api';
 import NotesPanel from './NotesPanel.svelte';
 
@@ -135,6 +135,71 @@ describe('NotesPanel', () => {
     await fireEvent.click(await screen.findByRole('button', { name: 'Delete note description' }));
 
     await vi.waitFor(() => expect(onerror).toHaveBeenCalledWith('boom'));
+  });
+
+  it('marks the row busy while an inline edit is saving', async () => {
+    let resolve!: () => void;
+    vi.mocked(api.fileNotes).mockResolvedValue([manualNote]);
+    vi.mocked(api.setFileNote).mockReturnValue(new Promise<void>((r) => (resolve = r)));
+    render(NotesPanel, { hash: 'abc' });
+
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit note description' }));
+    const box = screen.getByLabelText('Edit body of note description');
+    await fireEvent.blur(box);
+
+    expect(screen.getByText('saving note description')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Delete note description' }))
+      .toHaveAttribute('aria-disabled', 'true');
+
+    resolve();
+    await screen.findByText('saved');
+    expect(screen.queryByText('saving note description')).toBeNull();
+  });
+
+  it('a delete marks only its own row busy', async () => {
+    let resolve!: () => void;
+    vi.mocked(api.fileNotes).mockResolvedValue([pluginNote, manualNote]);
+    vi.mocked(api.deleteFileNote).mockReturnValue(new Promise<void>((r) => (resolve = r)));
+    render(NotesPanel, { hash: 'abc' });
+
+    const deleteOcr = await screen.findByRole('button', { name: 'Delete note ocr' });
+    await fireEvent.click(deleteOcr);
+
+    expect(screen.getByText('deleting note ocr')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Delete note description' }))
+      .toHaveAttribute('aria-disabled', 'false');
+
+    // A second click on the same row while the delete is still in flight is a
+    // no-op — the rowBusy guard in deleteNote() must swallow it.
+    await fireEvent.click(deleteOcr);
+    expect(api.deleteFileNote).toHaveBeenCalledTimes(1);
+
+    resolve();
+    await waitFor(() => expect(screen.queryByText('deleting note ocr')).toBeNull());
+  });
+
+  it('a second inline-edit commit while saving leaves setFileNote at one call', async () => {
+    let resolve!: () => void;
+    vi.mocked(api.fileNotes).mockResolvedValue([manualNote]);
+    vi.mocked(api.setFileNote).mockReturnValue(new Promise<void>((r) => (resolve = r)));
+    render(NotesPanel, { hash: 'abc' });
+
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit note description' }));
+    const box = screen.getByLabelText('Edit body of note description');
+    await fireEvent.input(box, { target: { value: 'edited body' } });
+    await fireEvent.blur(box);
+
+    expect(screen.getByText('saving note description')).toBeInTheDocument();
+
+    // A second commit attempt (Ctrl+Enter) while the first save is still
+    // in flight must not issue a second write — the rowBusy guard in
+    // saveEdit() swallows it.
+    await fireEvent.keyDown(box, { key: 'Enter', ctrlKey: true });
+    expect(api.setFileNote).toHaveBeenCalledTimes(1);
+
+    resolve();
+    await screen.findByText('saved');
+    expect(api.setFileNote).toHaveBeenCalledTimes(1);
   });
 
   it('reloads when refreshTick changes', async () => {

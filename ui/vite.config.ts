@@ -29,6 +29,9 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     globals: true,
+    // Restore every vi.stubGlobal after each test so a failing assertion can
+    // never leak a stubbed requestAnimationFrame/matchMedia into later tests.
+    unstubGlobals: true,
     setupFiles: ['./src/test-setup.ts'],
   },
 });

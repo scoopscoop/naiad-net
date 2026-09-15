@@ -596,29 +596,97 @@ pub fn effective_prefix_bits(advertised: u32, ceiling: u32) -> u32 {
     advertised.min(ceiling)
 }
 
+/// A repo's advertised floor (`caps.min_query_bits`) is finer than the client's
+/// privacy ceiling allows, so **no** request may be sent for that domain.
+///
+/// The repo refuses every width the ceiling permits (#175 answers a coarser
+/// bucket query with a 400), and the only width it would answer reveals more of
+/// the hash than the user authorised. Both options are bad; the client takes the
+/// one that leaks nothing and reports this instead. Raising the ceiling —
+/// `[privacy].max_query_bits`, or `max_query_bits` in the repo's `[[repos]]`
+/// entry — is the user's explicit, pre-transmission decision to allow it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FloorAboveCeiling {
+    /// The width the repo advertised it can serve (`mode.prefix_bits`).
+    pub advertised: u32,
+    /// The client's resolved privacy ceiling for this repo.
+    pub ceiling: u32,
+    /// The repo's advertised minimum query width (`caps.min_query_bits`).
+    pub floor: u32,
+}
+
+impl std::fmt::Display for FloorAboveCeiling {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.floor > self.advertised {
+            // Self-contradictory advertisement: it buckets at `advertised` but
+            // refuses anything coarser than `floor`, so no width satisfies both
+            // and raising the ceiling cannot help. Say that instead of handing
+            // out advice that will fail identically (#300).
+            return write!(
+                f,
+                "repo advertises contradictory bucket widths — it buckets at \
+                 {advertised} bits but refuses any query coarser than {floor} — \
+                 so no query was sent. This is a misconfigured repo; raising your \
+                 privacy ceiling will not help.",
+                advertised = self.advertised,
+                floor = self.floor
+            );
+        }
+        write!(
+            f,
+            "repo requires at least {floor}-bit bucket queries but your privacy \
+             ceiling is {ceiling} bits; no query was sent. Raise max_query_bits \
+             for this repo in [[repos]] to at least {floor} to allow it — that \
+             reveals {floor} bits of each hash to this repo.",
+            floor = self.floor,
+            ceiling = self.ceiling
+        )
+    }
+}
+
+impl std::error::Error for FloorAboveCeiling {}
+
 /// The prefix width a client will mask to for a **floored** domain, given what
 /// a repo `advertised`, the client's privacy `ceiling`, and the repo's
 /// advertised `floor` (`caps.min_query_bits`).
 ///
-/// Without a floor this is just [`effective_prefix_bits`] — `min(advertised,
-/// ceiling)`. With a floor it additionally raises the result **up** to the
-/// floor, because querying coarser than the floor is refused by the server
-/// (#175) and the floor is privacy-safe by construction. The final `.min(advertised)`
-/// defends against a nonsensical advertisement (`floor > advertised`): the
-/// client never queries finer than the repo said it can serve. Because the
-/// server guarantees `floor ≤ advertised`, that clamp is normally inert.
+/// The result is `min(advertised, ceiling)` — the same width
+/// [`effective_prefix_bits`] returns — or [`FloorAboveCeiling`] when the repo's
+/// floor is finer than that. **The ceiling is absolute**: no advertised value
+/// and no advertised floor can raise the width above it (ADR 0001 §8).
 ///
-/// Monotonic and one-directional: the result is always in
-/// `[min(min(advertised, ceiling), advertised), advertised]` and only ever
-/// **raises** the effective width relative to `effective_prefix_bits`. The
-/// result never exceeds `advertised`, and reveals no finer precision than
-/// `floor` — the minimum width the server operator judged k-anonymous (#175).
-#[must_use]
-pub fn effective_prefix_bits_floored(advertised: u32, ceiling: u32, floor: Option<u32>) -> u32 {
+/// #179 originally raised the width *up* to the floor here, on the assumption
+/// that an operator's floor is privacy-safe by construction. It is not, for an
+/// untrusted repo: `min_query_bits = 256` made the client mask to the full hash
+/// and send the exact SHA-256 it owns, turning the ceiling into a suggestion the
+/// server could overrule (#300). The raise is gone. Note that the raise only
+/// ever fired when the floor was above the ceiling — a well-formed repo
+/// guarantees `floor ≤ advertised`, so `min(advertised, ceiling) < floor`
+/// implies `ceiling < floor` — which is exactly the case that now refuses. A
+/// floor at or under the ceiling is unaffected: the negotiated width already
+/// clears it, and the pull proceeds as before.
+///
+/// `floor: None` (an old server, or a domain the floor does not apply to) is
+/// always just `min(advertised, ceiling)`.
+///
+/// # Errors
+///
+/// [`FloorAboveCeiling`] when `floor > min(advertised, ceiling)`: every width
+/// the ceiling permits is coarser than the repo will answer. The caller must
+/// abandon that domain's leg rather than send anything.
+pub fn effective_prefix_bits_floored(
+    advertised: u32,
+    ceiling: u32,
+    floor: Option<u32>,
+) -> Result<u32, FloorAboveCeiling> {
     let base = advertised.min(ceiling);
     match floor {
-        Some(f) => base.max(f).min(advertised),
-        None => base,
+        Some(f) if f > base => Err(FloorAboveCeiling {
+            advertised,
+            ceiling,
+            floor: f,
+        }),
+        _ => Ok(base),
     }
 }
 
@@ -1600,29 +1668,125 @@ mod tests {
 
     // ── #179 Wire snapshot tests ───────────────────────────────────────────────
 
-    /// `effective_prefix_bits_floored` decision table — mirrors §6 of the #179
-    /// spec.
+    /// `effective_prefix_bits_floored` decision table. Every accepted row is
+    /// `min(advertised, ceiling)`; every row whose floor is finer than that is
+    /// refused rather than widened (#300 — the ceiling is absolute, ADR 0001 §8).
     #[test]
     fn effective_prefix_bits_floored_decision_table() {
-        // (advertised, ceiling, floor) → expected
+        // (advertised, ceiling, floor) → Ok(width)
         for (advertised, ceiling, floor, expected) in [
-            // Row 1: floor absent → same as effective_prefix_bits
+            // Floor absent → same as effective_prefix_bits.
             (256u32, 24u32, None, 24u32),
-            // Row 2: base ≥ floor → no raise
+            // Floor at or under the negotiated width → served as before (#179
+            // negotiation preserved; the width already clears the floor).
             (256, 24, Some(16), 24),
-            // Row 3: base < floor → clamp up
-            (256, 12, Some(16), 16),
-            // Row 4: floor > advertised (hostile) → .min(advertised) caps it
-            (256, 12, Some(300), 256),
-            // ceiling above advertised: base = advertised, floor inert
+            (256, 24, Some(24), 24),
+            // Ceiling above advertised: base = advertised, floor inert.
             (20, 24, Some(16), 20),
-            // floor > advertised: .min(advertised) caps
-            (8, 24, Some(16), 8),
         ] {
             assert_eq!(
                 effective_prefix_bits_floored(advertised, ceiling, floor),
-                expected,
+                Ok(expected),
                 "advertised={advertised} ceiling={ceiling} floor={floor:?}"
+            );
+        }
+
+        // (advertised, ceiling, floor) → refused. Nothing here may resolve to a
+        // width: each floor is finer than the ceiling permits.
+        for (advertised, ceiling, floor) in [
+            // The #300 reproduction: a hostile 256-bit floor against the default
+            // ceiling used to yield 256 — the exact hash.
+            (256u32, 24u32, 256u32),
+            // Ceiling under an honest operator floor.
+            (256, 12, 16),
+            // Floor above the advertisement (malformed): the old `.min(advertised)`
+            // capped this to `advertised`, which is still over the ceiling.
+            (256, 12, 300),
+            // Floor above the advertisement with the ceiling above it too: the
+            // repo answers nothing we could ask for, so there is no width.
+            (8, 24, 16),
+        ] {
+            assert_eq!(
+                effective_prefix_bits_floored(advertised, ceiling, Some(floor)),
+                Err(FloorAboveCeiling {
+                    advertised,
+                    ceiling,
+                    floor
+                }),
+                "advertised={advertised} ceiling={ceiling} floor={floor}"
+            );
+        }
+    }
+
+    /// The refusal must never resolve to a width above the ceiling, for any
+    /// advertisement or floor a repo can put on the wire. This is the ADR 0001 §8
+    /// invariant stated as an exhaustive-ish property, so a future "just clamp it"
+    /// convenience cannot quietly reintroduce #300.
+    #[test]
+    fn floored_width_never_exceeds_the_ceiling() {
+        for advertised in [0u32, 1, 8, 12, 16, 24, 25, 64, 255, 256, 512] {
+            for ceiling in [1u32, 8, 12, 16, 24, 32, 256] {
+                for floor in [
+                    None,
+                    Some(0),
+                    Some(8),
+                    Some(16),
+                    Some(24),
+                    Some(256),
+                    Some(512),
+                ] {
+                    if let Ok(bits) = effective_prefix_bits_floored(advertised, ceiling, floor) {
+                        assert_eq!(
+                            bits,
+                            advertised.min(ceiling),
+                            "an accepted width is always min(advertised, ceiling): \
+                             advertised={advertised} ceiling={ceiling} floor={floor:?}"
+                        );
+                        assert!(
+                            bits <= ceiling,
+                            "advertised={advertised} ceiling={ceiling} floor={floor:?} \
+                             resolved to {bits}, above the ceiling"
+                        );
+                        assert!(
+                            bits <= advertised,
+                            "advertised={advertised} ceiling={ceiling} floor={floor:?} \
+                             resolved to {bits}, finer than the repo advertised"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A floor above the advertised width is a misconfigured repo, not a ceiling
+    /// the user can raise — no ceiling satisfies `floor > advertised`, so the
+    /// message must not send them to `max_query_bits` (#300).
+    #[test]
+    fn contradictory_advertisement_does_not_advise_raising_the_ceiling() {
+        let err = effective_prefix_bits_floored(8, 24, Some(16))
+            .expect_err("a floor finer than the advertised width must refuse");
+        let msg = err.to_string();
+        assert!(
+            msg.contains('8') && msg.contains("16"),
+            "message must name both contradictory widths; got: {msg}"
+        );
+        assert!(
+            !msg.contains("Raise max_query_bits"),
+            "raising the ceiling cannot help here, so must not be advised; got: {msg}"
+        );
+    }
+
+    /// The refusal carries what the user needs to act on it: both widths and the
+    /// knob that permits it. The daemon surfaces this text verbatim as a notice.
+    #[test]
+    fn floor_above_ceiling_message_names_widths_and_knob() {
+        let err = effective_prefix_bits_floored(256, 24, Some(256))
+            .expect_err("a 256-bit floor under a 24-bit ceiling must refuse");
+        let msg = err.to_string();
+        for needle in ["256", "24", "max_query_bits", "[[repos]]"] {
+            assert!(
+                msg.contains(needle),
+                "refusal message must name {needle}; got: {msg}"
             );
         }
     }

@@ -1,9 +1,31 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { tick } from 'svelte';
 import { render } from '@testing-library/svelte';
 import TagSessionRow from './TagSessionRow.svelte';
 import type { FileDto } from '../lib/types';
 import type { Row } from '../lib/tag-session.svelte';
+
+// Wraps the real createPending so a test can count start()/end() calls — used
+// below to prove the row's pending $effect runs its cleanup/start pair only
+// once across the 150ms delay-timer flip (#291's `untrack` fix).
+let lastPending: { start: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn> } | null = null;
+vi.mock('../lib/pending.svelte', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../lib/pending.svelte')>();
+  return {
+    ...actual,
+    createPending: (...args: Parameters<typeof actual.createPending>) => {
+      const real = actual.createPending(...args);
+      const wrapped = {
+        get busy() { return real.busy; },
+        start: vi.fn(() => real.start()),
+        end: vi.fn(() => real.end()),
+        reset: vi.fn(() => real.reset()),
+      };
+      lastPending = wrapped;
+      return wrapped;
+    },
+  };
+});
 
 const file: FileDto = {
   hash: 'abc123abc123', name: 'pic.png', size: 1, path: 'C:/pic.png',
@@ -24,6 +46,22 @@ describe('TagSessionRow', () => {
     const { container } = render(TagSessionRow, { props: { row: base({ status: 'pending' }), file, ontogglechip: () => {}, onopen: () => {} } });
     // Spinner is NOT shown before the delay elapses.
     expect(container.querySelector('.spinner')).toBeNull();
+  });
+  it('the pending effect runs start()/end() once across the 150ms grace boundary (untrack)', async () => {
+    vi.useFakeTimers();
+    render(TagSessionRow, { props: { row: base({ status: 'pending' }), file, ontogglechip: () => {}, onopen: () => {} } });
+    expect(lastPending?.start).toHaveBeenCalledTimes(1);
+    expect(lastPending?.end).not.toHaveBeenCalled();
+
+    // Cross the delay-timer flip (150ms) that sets `shown`. Before the fix,
+    // start() read `shown` untracked-ly and the effect resubscribed to it,
+    // re-running its cleanup (end()) and body (start()) at the flip.
+    await vi.advanceTimersByTimeAsync(200);
+    await tick();
+
+    expect(lastPending?.start).toHaveBeenCalledTimes(1);
+    expect(lastPending?.end).not.toHaveBeenCalled();
+    vi.useRealTimers();
   });
   it('no-results shows the muted note', () => {
     const { getByText } = render(TagSessionRow, { props: { row: base({ status: 'no-results' }), file, ontogglechip: () => {}, onopen: () => {} } });
@@ -49,9 +87,13 @@ describe('TagSessionRow', () => {
     expect(container.querySelector('.known')).toBeNull();
     expect(container.querySelectorAll('.chip').length).toBe(1);
   });
-  it('error shows the message', () => {
+  it('error maps a known raw cause to plain text', () => {
     const { getByText } = render(TagSessionRow, { props: { row: base({ status: 'error', error: 'sha256 unavailable' }), file, ontogglechip: () => {}, onopen: () => {} } });
-    expect(getByText(/sha256/)).toBeTruthy();
+    expect(getByText("couldn't be matched to a file")).toBeTruthy();
+  });
+  it('error falls back to the raw message when the cause is not a known one', () => {
+    const { getByText } = render(TagSessionRow, { props: { row: base({ status: 'error', error: 'plugin exploded' }), file, ontogglechip: () => {}, onopen: () => {} } });
+    expect(getByText('plugin exploded')).toBeTruthy();
   });
   it('double-click and middle-click the thumbnail both call onopen with the hash', async () => {
     const opened: string[] = [];

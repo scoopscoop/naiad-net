@@ -50,7 +50,15 @@ export function aggregate(items: readonly Pick<Activity, 'status'>[]): Aggregate
 /** What a producer holds after `begin()`. Never mutate the store array directly. */
 export interface JobHandle {
   readonly id: number;
-  progress(patch: { detail?: string; done?: number; total?: number; queued?: boolean }): void;
+  progress(patch: {
+    detail?: string;
+    done?: number;
+    total?: number;
+    queued?: boolean;
+    /** Promote a panel-only job to announced once it has run long enough to
+     *  be worth a toast (the relation rebuild does this past ~1.5s). */
+    announce?: boolean;
+  }): void;
   succeed(patch?: { detail?: string; announce?: boolean }): void;
   warn(message: string, patch?: { detail?: string; announce?: boolean }): void;
   fail(message: string, patch?: { announce?: boolean }): void;

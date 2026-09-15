@@ -26,8 +26,8 @@ pub use lock::LockRecover;
 pub use parity::PairDigest;
 pub use pathenc::{path_from_bytes, path_to_bytes};
 pub use query::{
-    CmpOp, MatchMode, Predicate, Query, SysField, SystemPredicate, TagPattern, parse_query,
-    tokenize,
+    CmpOp, DateField, DateValue, FileCategory, MatchMode, Predicate, Query, SysField,
+    SystemPredicate, TagPattern, glob_matches, parse_query, tokenize,
 };
 pub use record::{FileContent, FileMetadata, FileRecord, Location};
 pub use relations::{

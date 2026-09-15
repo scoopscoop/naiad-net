@@ -1,0 +1,13 @@
+---
+source: crates/api/tests/wire_snapshots.rs
+expression: "TagDetailDto\n{\n    tag: \"character:samus\".into(), presence: \"local\".into(), services: vec![],\n    relations: false, origin: None, pushed: vec![\"ptr\".into()],\n}"
+---
+{
+  "tag": "character:samus",
+  "presence": "local",
+  "services": [],
+  "relations": false,
+  "pushed": [
+    "ptr"
+  ]
+}

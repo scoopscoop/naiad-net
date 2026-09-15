@@ -151,6 +151,63 @@ async fn namespaces_lists_ranked_nonempty_namespaces() {
     );
 }
 
+/// #283 acceptance: the working-set predicates compose over HTTP exactly as the
+/// search bar sends them. Both fixture files are imported at wall-clock time, so
+/// `system:imported_at<1d` holds for both and `system:untagged` does the
+/// discriminating once `a.png` is tagged.
+#[tokio::test]
+async fn untagged_and_recently_imported_composes_over_http() {
+    let (state, _files, _thumbs, _a) = fixture();
+    let hash_a = hash_of(&state, "a.png").await;
+    assert_eq!(
+        post_json(
+            &state,
+            "/api/tags/add",
+            serde_json::json!({ "file": hash_a, "tags": ["character:samus"] }),
+        )
+        .await,
+        StatusCode::OK,
+    );
+
+    let (status, body) = get(
+        &state,
+        "/api/search?q=system:untagged%20system:imported_at%3C1d",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let names: Vec<&str> = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["b.png"]);
+
+    // Negative control for the date half: nothing in the fixture is older than a day.
+    let (status, body) = get(&state, "/api/search?q=system:imported_at%3E1d").await;
+    assert_eq!(status, StatusCode::OK);
+    let items: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(items.as_array().unwrap().len(), 0);
+
+    // The name glob is matched on the basename, never in SQL, and composes the same way.
+    let (status, body) = get(&state, "/api/search?q=name:a*").await;
+    assert_eq!(status, StatusCode::OK);
+    let items: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let names: Vec<&str> = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["a.png"]);
+
+    // A bare integer after a date comparator is neither a calendar day nor a
+    // duration, so it is a parse error, not silently read as unix seconds.
+    let (status, _) = get(&state, "/api/search?q=system:imported_at%3E100").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 /// Fetch the hash of a fixture file via the search endpoint (avoids touching
 /// the moved DB).
 async fn hash_of(state: &AppState, name: &str) -> String {

@@ -106,3 +106,78 @@ async fn tags_detailed_pulled_tag_has_correct_presence_and_services() {
         "pulled tag carries its shared service name"
     );
 }
+
+/// #292: `pushed` is keyed on RAW tag ids in the ledger and must be folded
+/// through the same raw→canonical map `origin` already uses, so a tag pushed
+/// under an alias spelling still shows its chip on the canonical row.
+#[tokio::test(flavor = "multi_thread")]
+async fn tags_detailed_reports_pushed_repos() {
+    let file_bytes: &[u8] = b"pushed-chip-file";
+    let file_hex = hash_bytes(file_bytes).to_hex();
+
+    let db = Db::open_in_memory().unwrap();
+    db.insert_file(
+        &FileRecord::new(
+            hash_bytes(file_bytes),
+            "/lib/p.txt".into(),
+            file_bytes.len() as u64,
+            None,
+        ),
+        1,
+    )
+    .unwrap();
+    let repo_id = db
+        .add_shared_service("ptr", "http://127.0.0.1:1", None)
+        .unwrap();
+    let my_tags = db.local_service_id().unwrap();
+    let file_id = db
+        .file_id_by_hash(&hash_bytes(file_bytes))
+        .unwrap()
+        .unwrap();
+
+    // The point of this test: the file carries the RAW alias spelling, the
+    // ledger row is keyed on that RAW id, and the display row is the
+    // CANONICAL tag. Without the raw→canon fold the chip lands on nothing.
+    let bad = db
+        .intern_tag(&naiad_core::Tag::parse("samus_aran").unwrap())
+        .unwrap();
+    let ideal = db
+        .intern_tag(&naiad_core::Tag::parse("character:samus").unwrap())
+        .unwrap();
+    db.add_sibling(bad, ideal, my_tags).unwrap();
+    db.add_mapping(file_id, bad, my_tags).unwrap();
+    db.record_push(repo_id, file_id, bad, "add", 1).unwrap();
+
+    let key_dir = tempfile::tempdir().unwrap();
+    let store = ThumbStore::open(&key_dir.path().join("thumbs.db")).unwrap();
+    let state = AppState::new(db, store, 64);
+
+    let (s, body) = send(
+        &state,
+        Request::builder()
+            .uri(format!("/api/tags/detailed?file={file_hex}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        body.as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["tag"] != "samus_aran"),
+        "the raw alias spelling never appears as a display row: {body}"
+    );
+    let t = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tag"] == "character:samus")
+        .expect("the canonical display row is present")
+        .clone();
+    assert_eq!(
+        t["pushed"],
+        serde_json::json!(["ptr"]),
+        "a raw-alias ledger row must surface on the CANONICAL display row: {t}"
+    );
+}

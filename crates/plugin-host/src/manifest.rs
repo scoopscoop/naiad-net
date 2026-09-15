@@ -29,6 +29,11 @@ struct RawPlugin {
     /// Optional list of extra data the daemon must supply (e.g. `["md5"]`).
     #[serde(default)]
     needs: Vec<String>,
+    /// True when this plugin's tags are model/inference output rather than a
+    /// lookup (#292). Absent = false = scraped, so no bundled or third-party
+    /// manifest changes.
+    #[serde(default)]
+    generated: bool,
 }
 
 /// Intermediate representation of `[entry]` in `plugin.toml`.
@@ -175,6 +180,12 @@ pub struct Manifest {
     ///
     /// Unknown values are rejected at parse time.
     pub needs: Vec<std::string::String>,
+    /// True when this plugin's tags are model/inference output rather than a
+    /// lookup (ADR 0030 / #292). Applies to **every** origin the plugin
+    /// declares. The daemon uses it to derive a service's `kind`, which in turn
+    /// decides whether the push dialog ticks that service by default.
+    /// Absent in the manifest = `false` = scraped.
+    pub generated: bool,
     /// Directory the manifest was loaded from (set by the caller via
     /// [`Manifest::with_dir`]; empty on a raw parse).
     pub dir: PathBuf,
@@ -328,6 +339,7 @@ impl Manifest {
             origins,
             settings_schema,
             needs,
+            generated: raw.plugin.generated,
             dir: PathBuf::new(),
         })
     }
@@ -702,6 +714,59 @@ description = "Drop tags from posts below this score."
         assert_eq!(m.origin, "danbooru");
         assert_eq!(m.origins, vec!["danbooru"]);
         assert_eq!(m.settings_schema.len(), 4);
+    }
+
+    // ── #292: [plugin].generated ──────────────────────────────────────────
+
+    #[test]
+    fn generated_defaults_to_false() {
+        let m = Manifest::parse(BOORU_TOML).expect("parse failed");
+        assert!(
+            !m.generated,
+            "absent `generated` means scraped — no bundled manifest changes"
+        );
+    }
+
+    #[test]
+    fn generated_parses() {
+        let toml = BOORU_TOML.replace(
+            "origin      = \"danbooru\"",
+            "origin      = \"danbooru\"\ngenerated   = true",
+        );
+        let m = Manifest::parse(&toml).expect("parse failed");
+        assert!(m.generated, "`generated = true` must round-trip");
+    }
+
+    /// D5's claim, made checkable: every bundled plugin is a lookup scraper, so
+    /// none of them needs the new field and none of them may quietly gain it.
+    #[test]
+    fn bundled_manifests_still_parse() {
+        // CARGO_MANIFEST_DIR = crates/plugin-host → parent = crates/ → parent = root
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/")
+            .parent()
+            .expect("workspace root")
+            .join("plugins");
+        let mut seen = 0usize;
+        for entry in std::fs::read_dir(&root).expect("read plugins dir") {
+            let dir = entry.expect("dir entry").path();
+            let toml_path = dir.join("plugin.toml");
+            if !toml_path.is_file() {
+                continue;
+            }
+            let text = std::fs::read_to_string(&toml_path)
+                .unwrap_or_else(|e| panic!("read {toml_path:?}: {e}"));
+            let m = Manifest::parse(&text)
+                .unwrap_or_else(|e| panic!("bundled manifest {toml_path:?} must parse: {e}"));
+            assert!(
+                !m.generated,
+                "bundled plugin {} is a lookup scraper; it must not declare generated",
+                m.id
+            );
+            seen += 1;
+        }
+        assert_eq!(seen, 5, "expected the five bundled plugins");
     }
 
     #[test]

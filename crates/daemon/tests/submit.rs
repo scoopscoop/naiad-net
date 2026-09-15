@@ -152,3 +152,88 @@ async fn a_signed_tag_round_trips_with_its_author_and_remove_retracts_it() {
         "only the local tag remains"
     );
 }
+
+/// #292: an accepted `add` leaves exactly one ledger row so a later bulk push
+/// skips it and the tag list can show the ↑ chip. A `remove` leaves none —
+/// this cut never writes a 'remove' row (D9).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_tag_submit_records_the_ledger() {
+    let repo = naiad_test_support::spawn_test_repo(RepoStore::open_in_memory().unwrap());
+    let repo_url = format!("http://{}", repo.addr);
+
+    let owned_bytes: &[u8] = b"ledger-owned";
+    let files = naiad_test_support::fixture_dir(&[("a.png", owned_bytes)]);
+    let db = Db::open_in_memory().unwrap();
+    naiad_daemon::import_path(&db, files.path(), |_| {}).unwrap();
+
+    let thumbs = tempfile::tempdir().unwrap();
+    let keydir = tempfile::tempdir().unwrap();
+    let state = AppState::new(db, naiad_test_support::test_thumb_store(&thumbs), 64)
+        .with_key_path(keydir.path().join("naiad.key"));
+
+    let (_, body) = get(&state, "/api/files").await;
+    let files_list: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    let hex = files_list[0]["hash"].as_str().unwrap().to_string();
+
+    let (s, _) = post(
+        &state,
+        "/api/repos",
+        json!({ "name": "ptr", "url": repo_url }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = post(
+        &state,
+        "/api/tags/add",
+        json!({ "file": hex, "tags": ["character:samus"] }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, _) = post(
+        &state,
+        "/api/repos/submit",
+        json!({ "name": "ptr", "file": hex, "tag": "character:samus", "op": "add" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    // The ledger is visible through the detailed tag list.
+    let (s, body) = get(&state, &format!("/api/tags/detailed?file={hex}")).await;
+    assert_eq!(s, StatusCode::OK);
+    let rows: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    let t = rows
+        .iter()
+        .find(|t| t["tag"] == "character:samus")
+        .expect("the submitted tag is in the detailed list");
+    assert_eq!(
+        t["pushed"].as_array().map(|a| a.len()).unwrap_or(0),
+        1,
+        "an accepted add records the ledger: {t}"
+    );
+    assert_eq!(t["pushed"][0], "ptr");
+
+    // D9: a `remove` writes NOTHING to the ledger. Re-submitting the SAME
+    // tag with op=remove is what makes this discriminating — without the
+    // `matches!(op, Op::Add)` guard, `record_push` would UPDATE the existing
+    // row's `op` to 'remove', and `pushed_repos_for_file` filters `op='add'`,
+    // so the chip would vanish. It must not.
+    let (s, _) = post(
+        &state,
+        "/api/repos/submit",
+        json!({ "name": "ptr", "file": hex, "tag": "character:samus", "op": "remove" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, body) = get(&state, &format!("/api/tags/detailed?file={hex}")).await;
+    let rows: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    let t = rows
+        .iter()
+        .find(|t| t["tag"] == "character:samus")
+        .expect("the tag is still local");
+    assert_eq!(
+        t["pushed"],
+        serde_json::json!(["ptr"]),
+        "a remove must not touch the ledger row the add created: {t}"
+    );
+}

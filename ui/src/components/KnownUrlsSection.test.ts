@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte';
+import { flushSync } from 'svelte';
 import * as api from '../lib/api';
 import KnownUrlsSection from './KnownUrlsSection.svelte';
 
@@ -21,6 +22,7 @@ describe('KnownUrlsSection', () => {
   });
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('renders nothing when there are no URLs (empty state hidden)', async () => {
@@ -93,5 +95,41 @@ describe('KnownUrlsSection', () => {
 
     await rerender({ hash: 'abc', refreshTick: 1 });
     await vi.waitFor(() => expect(api.fileUrls).toHaveBeenCalledTimes(2));
+  });
+
+  it('shows a loading line while the first fetch outlives the grace period', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.fileUrls).mockImplementation(() => new Promise(() => {}));
+    render(KnownUrlsSection, { hash: 'abc' });
+    await vi.advanceTimersByTimeAsync(200);
+    flushSync();
+    expect(screen.getByText('loading known urls')).toBeInTheDocument();
+    // Regression: pending.start() reads `shown`, so the load $effect must not
+    // pick up a dependency on it — else the 150ms delay-timer flip re-runs the
+    // effect and issues a second identical fetch.
+    expect(api.fileUrls).toHaveBeenCalledTimes(1);
+  });
+
+  it('a warm empty response never paints the loading line', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.fileUrls).mockResolvedValue([]);
+    render(KnownUrlsSection, { hash: 'abc' });
+    await vi.advanceTimersByTimeAsync(200);
+    flushSync();
+    expect(screen.queryByText('loading known urls')).toBeNull();
+  });
+
+  it('stays quiet until the delay elapses, then shows the loading line', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.fileUrls).mockImplementation(() => new Promise(() => {}));
+    render(KnownUrlsSection, { hash: 'abc' });
+
+    await vi.advanceTimersByTimeAsync(100);
+    flushSync();
+    expect(screen.queryByText('loading known urls')).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(100);
+    flushSync();
+    expect(screen.getByText('loading known urls')).toBeInTheDocument();
   });
 });

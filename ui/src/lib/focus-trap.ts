@@ -47,6 +47,10 @@ export function getFocusableElements(container: HTMLElement): HTMLElement[] {
  * - Shift+Tab on the first focusable (or on the container itself) → wrap to last.
  * - All other Tab keypresses are left for the browser to handle natively.
  * - When there are no focusable children, all Tab presses stay on the container.
+ *
+ * A trap that acts also stops the event: traps nest (the folder-removal
+ * confirmation sits inside the Settings modal, #307), and an outer trap must
+ * not get a second look at a Tab the inner one has already resolved.
  */
 export function trapFocus(node: HTMLElement): { destroy(): void } {
   function handleKeydown(e: KeyboardEvent) {
@@ -56,6 +60,7 @@ export function trapFocus(node: HTMLElement): { destroy(): void } {
 
     if (focusables.length === 0) {
       e.preventDefault();
+      e.stopPropagation();
       node.focus();
       return;
     }
@@ -69,12 +74,14 @@ export function trapFocus(node: HTMLElement): { destroy(): void } {
       // outside the trap (defensive guard).
       if (active === first || active === node || !node.contains(active)) {
         e.preventDefault();
+        e.stopPropagation();
         last.focus();
       }
     } else {
       // Tab: wrap forward when on the last focusable, the container, or outside.
       if (active === last || active === node || !node.contains(active)) {
         e.preventDefault();
+        e.stopPropagation();
         first.focus();
       }
     }
@@ -87,4 +94,16 @@ export function trapFocus(node: HTMLElement): { destroy(): void } {
       node.removeEventListener('keydown', handleKeydown);
     },
   };
+}
+
+/**
+ * Svelte action: focus `node` as soon as it mounts.
+ *
+ * The companion to `trapFocus`: a dialog (or an inline confirm row that
+ * replaces its own trigger) must take focus when it appears, or the keyboard
+ * stays behind it. Point it at the safe choice — Cancel, not the destructive
+ * button — so a reflexive Enter does nothing irreversible.
+ */
+export function focusOnMount(node: HTMLElement): void {
+  node.focus();
 }

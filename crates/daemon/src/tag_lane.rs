@@ -212,7 +212,7 @@ mod tests {
     use std::future::Future;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::task::{Context, Poll, Waker};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     struct FakeInterrupt {
         calls: AtomicUsize,
@@ -242,14 +242,32 @@ mod tests {
         }
     }
 
-    async fn wait_until(flag: &AtomicBool) {
+    async fn wait_until(flag: &AtomicBool, what: &str) {
         tokio::time::timeout(Duration::from_secs(2), async {
             while !flag.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("worker did not start");
+        .unwrap_or_else(|_| panic!("{what}: deadline exceeded"));
+    }
+
+    /// Spin on a flag from inside a blocking (non-async) closure, with a
+    /// bounded deadline. A blocking closure running on a `spawn_blocking`
+    /// thread can't `.await` a `tokio::time::timeout`, so it has to
+    /// poll-and-yield instead — but an *unbounded* spin means a regression
+    /// that never sets the flag spins forever, and `Runtime::drop` at the end
+    /// of the test then waits forever for that thread to finish, wedging the
+    /// whole suite (a different-looking hang) instead of failing this one
+    /// test with a clear panic.
+    fn spin_until(flag: &AtomicBool, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !flag.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                panic!("{what}: deadline exceeded");
+            }
+            std::thread::yield_now();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -272,15 +290,20 @@ mod tests {
             task_lane
                 .run(move |_| {
                     task_started.store(true, Ordering::Release);
-                    while !task_release.load(Ordering::Acquire) {
-                        std::thread::yield_now();
-                    }
+                    spin_until(
+                        &task_release,
+                        "dropping_active_request_interrupts_and_releases_lane: task_release",
+                    );
                     Err::<(), _>(anyhow::anyhow!("interrupted"))
                 })
                 .await
         });
 
-        wait_until(&started).await;
+        wait_until(
+            &started,
+            "dropping_active_request_interrupts_and_releases_lane: started",
+        )
+        .await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(interrupt.calls.load(Ordering::SeqCst), 1);
@@ -321,20 +344,33 @@ mod tests {
             owner_lane
                 .run(move |_| {
                     owner_started.store(true, Ordering::Release);
-                    while !owner_finish.load(Ordering::Acquire) {
-                        std::thread::yield_now();
-                    }
+                    spin_until(
+                        &owner_finish,
+                        "winning_canceller_acknowledges_interrupt_before_handoff: owner_finish",
+                    );
                     owner_finished.store(true, Ordering::Release);
                     Ok(())
                 })
                 .await
         });
 
-        wait_until(&started).await;
+        wait_until(
+            &started,
+            "winning_canceller_acknowledges_interrupt_before_handoff: started",
+        )
+        .await;
         owner.abort();
-        wait_until(&interrupt_entered).await;
+        wait_until(
+            &interrupt_entered,
+            "winning_canceller_acknowledges_interrupt_before_handoff: interrupt_entered",
+        )
+        .await;
         finish.store(true, Ordering::Release);
-        wait_until(&finished).await;
+        wait_until(
+            &finished,
+            "winning_canceller_acknowledges_interrupt_before_handoff: finished",
+        )
+        .await;
         assert!(
             lane.db.try_lock().is_err(),
             "lane released before interrupt delivery was acknowledged"
@@ -355,6 +391,7 @@ mod tests {
     async fn panicking_owner_finishes_before_releasing_lane() {
         let next_started = Arc::new(AtomicBool::new(false));
         let next_release = Arc::new(AtomicBool::new(false));
+        let panic_imminent = Arc::new(AtomicBool::new(false));
         let interrupt = Arc::new(FakeInterrupt {
             calls: AtomicUsize::new(0),
             release: Arc::clone(&next_release),
@@ -364,21 +401,41 @@ mod tests {
             interrupt.clone() as Arc<dyn QueryInterrupt>,
         );
 
-        let mut panicking =
-            Box::pin(lane.run(|_| -> anyhow::Result<()> { panic!("tag operation panicked") }));
+        // `run` acquires the lane's `Mutex<Db>` on a fresh blocking-pool thread
+        // before invoking this closure, so setting `panic_imminent` here proves
+        // the mutex is held. Without this handshake, the `next` call below is
+        // spawned onto its own fresh blocking-pool thread that races the one
+        // above for the same std Mutex — with no ordering guarantee between two
+        // just-spawned OS threads, `next` can win under scheduler contention,
+        // acquire the lock, and spin forever on `next_release` (only set after
+        // `panicking.await` below returns), while the panicking closure blocks
+        // forever on the lock `next` is holding: a deadlock. Waiting for this
+        // flag forces `next` to always find the lock already held (and about to
+        // be released by the panic unwind) rather than free.
+        let panic_flag = Arc::clone(&panic_imminent);
+        let mut panicking = Box::pin(lane.run(move |_| -> anyhow::Result<()> {
+            panic_flag.store(true, Ordering::Release);
+            panic!("tag operation panicked")
+        }));
         let mut context = Context::from_waker(Waker::noop());
         assert!(matches!(
             Future::poll(panicking.as_mut(), &mut context),
             Poll::Pending
         ));
+        wait_until(
+            &panic_imminent,
+            "panicking_owner_finishes_before_releasing_lane: panic_imminent",
+        )
+        .await;
 
         let worker_started = Arc::clone(&next_started);
         let worker_release = Arc::clone(&next_release);
         let mut next = Box::pin(lane.run(move |_| {
             worker_started.store(true, Ordering::Release);
-            while !worker_release.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
+            spin_until(
+                &worker_release,
+                "panicking_owner_finishes_before_releasing_lane: worker_release",
+            );
             Ok(())
         }));
         assert!(matches!(
@@ -386,7 +443,11 @@ mod tests {
             Poll::Pending
         ));
 
-        wait_until(&next_started).await;
+        wait_until(
+            &next_started,
+            "panicking_owner_finishes_before_releasing_lane: next_started",
+        )
+        .await;
         let panic = panicking
             .await
             .expect_err("panicking worker returned successfully");
@@ -423,14 +484,19 @@ mod tests {
             owner_lane
                 .run(move |_| {
                     owner_started.store(true, Ordering::Release);
-                    while !owner_release.load(Ordering::Acquire) {
-                        std::thread::yield_now();
-                    }
+                    spin_until(
+                        &owner_release,
+                        "dropping_queued_request_does_not_interrupt_active_owner: owner_release",
+                    );
                     Ok(())
                 })
                 .await
         });
-        wait_until(&started).await;
+        wait_until(
+            &started,
+            "dropping_queued_request_does_not_interrupt_active_owner: started",
+        )
+        .await;
 
         let queued_lane = lane.clone();
         let queued = tokio::spawn(async move { queued_lane.run(|_| Ok(())).await });

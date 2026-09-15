@@ -1,0 +1,9 @@
+---
+source: crates/api/tests/wire_snapshots.rs
+expression: "PushRowError\n{\n    file: \"a\".repeat(64), tag: \"meme:bad\".into(), message:\n    \"repo rejected submission (400): tag too long\".into(),\n}"
+---
+{
+  "file": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "tag": "meme:bad",
+  "message": "repo rejected submission (400): tag too long"
+}

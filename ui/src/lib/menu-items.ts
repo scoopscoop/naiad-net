@@ -24,11 +24,17 @@ export type MenuSeparator = 'separator';
 export type MenuEntry = MenuItem | MenuSeparator;
 export type MenuList = MenuEntry[];
 
+/** Repos beyond this count collapse into a single dialog row (no submenus in
+ *  ContextMenu, and a menu is not a repo list). */
+export const PUSH_MENU_REPO_LIMIT = 3;
+
 /** Callback bundle for the gallery tile menu (spec §6.1). */
 export interface TileActions {
   onOpen: () => void;
   onQuickLook: () => void;
   onPullTags: () => void;
+  /** Opens the selection push dialog (#292 D2b). */
+  onPushTags: () => void;
   onTagFiles: () => void;
   onCopyHashes: () => void;
   onCopyPaths: () => void;
@@ -46,6 +52,10 @@ export interface TagActions {
   onRemove?: () => void;
   /** Opens the relations popover (spec §6); file context only. */
   onRelations?: () => void;
+  /** Push this one tag to the named repo (#292 D2a). */
+  onPush?: (repo: string) => void;
+  /** Open the push dialog scoped to this file, past PUSH_MENU_REPO_LIMIT. */
+  onPushDialog?: () => void;
 }
 
 /** Callback bundle for the empty-background menu (spec §6.4). */
@@ -57,17 +67,31 @@ export interface BackgroundActions {
 /** Tile menu (spec §6.1). `targets` is the already-resolved target set
  *  (Explorer selection semantics live in the surface, §5.3). No reject item.
  *  `targets` must be non-empty (a tile menu only opens from a clicked tile). */
-export function buildTileMenu(targets: FileDto[], actions: TileActions): MenuList {
+export function buildTileMenu(
+  targets: FileDto[],
+  actions: TileActions,
+  repoCount = 0,
+): MenuList {
   const n = targets.length;
-  return [
+  const items: MenuList = [
     { id: 'open', label: 'Open', onselect: actions.onOpen },
     { id: 'quick-look', label: 'Quick Look', onselect: actions.onQuickLook },
     { id: 'pull-tags', label: n === 1 ? 'Pull tags' : `Pull tags — ${n} files`, onselect: actions.onPullTags },
-    { id: 'tag-files', label: `Tag files… (${n})`, onselect: actions.onTagFiles },
-    'separator',
-    { id: 'copy-hash', label: n === 1 ? 'Copy hash' : `Copy ${n} hashes`, onselect: actions.onCopyHashes },
-    { id: 'copy-path', label: n === 1 ? 'Copy path' : `Copy ${n} paths`, onselect: actions.onCopyPaths },
   ];
+  // Pull then push reads as one pair. `(N)` rather than `— N files` because,
+  // like `tag-files`, this opens a dialog instead of acting immediately.
+  if (repoCount > 0) {
+    items.push({
+      id: 'push-tags',
+      label: n === 1 ? 'Push tags…' : `Push tags… (${n})`,
+      onselect: actions.onPushTags,
+    });
+  }
+  items.push({ id: 'tag-files', label: `Tag files… (${n})`, onselect: actions.onTagFiles });
+  items.push('separator');
+  items.push({ id: 'copy-hash', label: n === 1 ? 'Copy hash' : `Copy ${n} hashes`, onselect: actions.onCopyHashes });
+  items.push({ id: 'copy-path', label: n === 1 ? 'Copy path' : `Copy ${n} paths`, onselect: actions.onCopyPaths });
+  return items;
 }
 
 /** Tag menu (spec §6.2 file / §6.3 catalog). `mutating` gates hide/remove in
@@ -79,6 +103,8 @@ export function buildTagMenu(
   context: TagMenuContext,
   mutating: boolean,
   actions: TagActions,
+  repos: string[] = [],
+  pushed: string[] = [],
 ): MenuList {
   const items: MenuList = [
     { id: 'tag-search', label: 'Search with tag', onselect: actions.onSearch },
@@ -89,6 +115,32 @@ export function buildTagMenu(
   if (actions.onRelations) {
     const onRelations = actions.onRelations;
     items.push({ id: 'tag-relations', label: 'Relations…', onselect: onRelations });
+  }
+  // #292 D2a. Only a LOCAL tag can be pushed: a pulled or both tag is already
+  // upstream by definition, and offering to push it is offering a no-op. With
+  // no repos the rows are absent, not greyed — there is nothing to explain.
+  if (presence === 'local' && repos.length > 0) {
+    if (repos.length <= PUSH_MENU_REPO_LIMIT) {
+      for (const repo of repos) {
+        const already = pushed.includes(repo);
+        items.push({
+          id: `tag-push-${repo}`,
+          label: `Push to ${repo} ↑`,
+          // A dead row IS right here: it explains an absence the user would
+          // otherwise wonder about.
+          hint: already ? 'pushed' : undefined,
+          disabled: mutating || already,
+          onselect: () => actions.onPush?.(repo),
+        });
+      }
+    } else {
+      items.push({
+        id: 'tag-push',
+        label: 'Push tags… ↑',
+        disabled: mutating,
+        onselect: () => actions.onPushDialog?.(),
+      });
+    }
   }
   items.push('separator');
   if (presence === 'pulled') {

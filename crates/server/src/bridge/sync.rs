@@ -107,6 +107,10 @@ pub fn sync_once(
         .filter(|e| e.update_index >= since)
         .collect();
     entries.sort_by_key(|e| e.update_index);
+    let pending = entries.len();
+    if pending > 0 {
+        tracing::info!(target: "bridge", cursor = since, pending, "sync: pass start");
+    }
     let mut indexes_applied: u64 = 0;
     let mut mappings_applied: u64 = 0;
     for entry in entries {
@@ -205,8 +209,17 @@ fn apply_index(
         // 10-second busy_timeout, ERRORS with SQLITE_BUSY rather than merely blocking. Operators
         // tuning for low write latency should know this starvation window grows with the size of
         // the index being applied — it is inherent to the chunk-commit approach.
+        let mut chunk_done: u64 = 0;
         for chunk in batch.chunks(50_000) {
             repo.apply_mappings_bulk(chunk.iter().cloned())?;
+            chunk_done += chunk.len() as u64;
+            tracing::info!(
+                target: "bridge",
+                index = entry.update_index,
+                done = chunk_done,
+                total = applied,
+                "sync: apply chunk"
+            );
         }
     }
 

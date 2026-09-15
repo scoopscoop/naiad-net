@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Naiad
+Comment=Local-first media library with community tags
+Exec=__NAIAD_EXEC__ %U
+Icon=app.naiad.desktop
+Terminal=false
+Categories=Graphics;Viewer;
+StartupWMClass=naiad-desktop
+StartupNotify=true

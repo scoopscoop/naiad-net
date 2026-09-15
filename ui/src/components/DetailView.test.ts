@@ -1,11 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte';
-import { tick } from 'svelte';
+import { tick, flushSync } from 'svelte';
 import DetailView from './DetailView.svelte';
 import * as api from '../lib/api';
 import { categories } from '../lib/categories.svelte';
 import { view } from '../lib/settings.svelte';
 import { contextMenu } from '../lib/context-menu.svelte';
+import { tagData } from '../lib/tag-data.svelte';
 import type { MenuItem } from '../lib/menu-items';
 import type { TagDetail } from '../lib/types';
 
@@ -92,6 +93,7 @@ describe('DetailView', () => {
 
   afterEach(() => {
     contextMenu.close();
+    vi.useRealTimers();
   });
 
   it('lists tags with a local and a pulled tag on mount', async () => {
@@ -117,6 +119,20 @@ describe('DetailView', () => {
 
     expect(api.addTags).toHaveBeenCalledWith('abc', ['series:metroid2']);
     expect(await screen.findByText('series:metroid2')).toBeInTheDocument();
+  });
+
+  // #314: a repo purge deletes mappings for the file this tab is showing.
+  it('re-reads its tags when the tag data is invalidated', async () => {
+    vi.mocked(api.tagsDetailed)
+      .mockResolvedValueOnce([localTag, pulledTag])
+      .mockResolvedValueOnce([localTag]);
+    render(DetailView, { file, onerror: () => {}, onsearchtag: () => {} });
+    expect(await screen.findByText('series:metroid')).toBeInTheDocument();
+
+    tagData.invalidate();
+
+    await vi.waitFor(() => expect(screen.queryByText('series:metroid')).toBeNull());
+    expect(screen.getByText('character:samus')).toBeInTheDocument();
   });
 
   it('removes a tag', async () => {
@@ -180,7 +196,9 @@ describe('DetailView', () => {
     vi.mocked(api.tagsDetailed).mockRejectedValue(new Error('boom'));
     const onerror = vi.fn();
     render(DetailView, { file, onerror, onsearchtag: () => {} });
-    await vi.waitFor(() => expect(onerror).toHaveBeenCalledWith('boom'));
+    await vi.waitFor(() =>
+      expect(onerror).toHaveBeenCalledWith("That didn't go through. Check the connection and try again."),
+    );
   });
 
   it('groups tags under category headers with Other last', async () => {
@@ -447,5 +465,27 @@ describe('DetailView', () => {
     await screen.findByText('character:samus');
     await fireEvent.click(screen.getByRole('button', { name: 'toggle raw tags' }));
     expect(await screen.findByText('no stored tags')).toBeInTheDocument();
+  });
+
+  it('shows a spinner beside TAGS when a tag load outlives the grace period', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.tagsDetailed).mockImplementation(() => new Promise<TagDetail[]>(() => {}));
+    render(DetailView, { file, onerror: () => {}, onsearchtag: () => {} });
+    await vi.advanceTimersByTimeAsync(200);
+    flushSync();
+    expect(screen.getByText('loading tags')).toBeInTheDocument();
+    // Regression: pending.start() reads `shown`, so the load $effect must not
+    // pick up a dependency on it — else the 150ms delay-timer flip re-runs the
+    // effect and issues a second identical fetch.
+    expect(api.tagsDetailed).toHaveBeenCalledTimes(1);
+  });
+
+  it('a warm tag load never paints the spinner', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.tagsDetailed).mockResolvedValue([localTag]);
+    render(DetailView, { file, onerror: () => {}, onsearchtag: () => {} });
+    await vi.advanceTimersByTimeAsync(200);
+    flushSync();
+    expect(screen.queryByText('loading tags')).toBeNull();
   });
 });

@@ -22,6 +22,13 @@
     onreject: (tag: string, services: string[]) => void;
     /** Opens a new gallery tab searching for the given tag (spec §6.2). */
     onsearchtag: (tag: string) => void;
+    /** Attached subscribed repo names, in listRepos() order. Empty = no push
+     *  rows in the tag menu (#292 §8.2). */
+    repos?: string[];
+    /** Push one tag to one repo. */
+    onpush?: (tag: string, repo: string) => void;
+    /** Open the push dialog scoped to this file (past PUSH_MENU_REPO_LIMIT). */
+    onpushdialog?: (tag: string) => void;
   }
 
   let {
@@ -32,6 +39,9 @@
     onremove,
     onreject,
     onsearchtag,
+    repos = [],
+    onpush,
+    onpushdialog,
   }: Props = $props();
 
   async function copyTag(tag: string) {
@@ -67,7 +77,9 @@
             openRelations({ x: r.left, y: r.bottom }, t, invoker);
           }
         : undefined,
-    });
+      onPush: (repo) => onpush?.(t.tag, repo),
+      onPushDialog: () => onpushdialog?.(t.tag),
+    }, repos, t.pushed ?? []);
     contextMenu.openAt(anchor, items, invoker);
   }
 
@@ -110,6 +122,9 @@
             <span class="label">{t.tag}</span>
             {#if t.origin}
               <span class="origin-chip" data-testid="origin-chip">{t.origin}</span>
+            {/if}
+            {#if t.pushed?.length}
+              <span class="glyph pushed" role="img" aria-label={`pushed to ${t.pushed.join(', ')}`}>↑</span>
             {/if}
             {#if t.relations}
               <span
@@ -204,5 +219,9 @@
     color: var(--accent);
     outline: 2px solid var(--accent);
     outline-offset: 2px;
+  }
+  .glyph.pushed {
+    cursor: default;
+    color: var(--text-faint);
   }
 </style>

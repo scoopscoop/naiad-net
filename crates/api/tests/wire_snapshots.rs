@@ -332,6 +332,8 @@ fn repo_and_submit_dtos() {
             elapsed_ms: 0,
             window: 0,
             retries: 0,
+            work_done: 0,
+            work_total: 0,
         }
     );
     assert_json_snapshot!(
@@ -350,6 +352,8 @@ fn repo_and_submit_dtos() {
             elapsed_ms: 0,
             window: 0,
             retries: 0,
+            work_done: 0,
+            work_total: 0,
         }
     );
     assert_json_snapshot!(
@@ -375,6 +379,119 @@ fn repo_and_submit_dtos() {
             key_path: "/lib/naiad.key".into()
         }
     );
+    // ── #292 push wire ────────────────────────────────────────────────
+    assert_json_snapshot!(
+        "push_req",
+        PushReq {
+            repo: "ptr".into(),
+            hashes: vec!["9".repeat(64), "a".repeat(64)],
+            services: vec![4, 1],
+            whole_library: false,
+        }
+    );
+    assert_json_snapshot!(
+        "push_service_dto_manual",
+        PushServiceDto {
+            id: 1,
+            name: "my tags".into(),
+            origin: None,
+            kind: "manual".into(),
+            mappings: 27,
+            pushed: 12,
+            selected: true,
+        }
+    );
+    assert_json_snapshot!(
+        "push_service_dto_generated",
+        PushServiceDto {
+            id: 7,
+            name: "Plugin: wd14-tagger".into(),
+            origin: Some("wd14-tagger".into()),
+            kind: "generated".into(),
+            mappings: 402,
+            pushed: 0,
+            selected: false,
+        }
+    );
+    assert_json_snapshot!(
+        "push_preview_dto",
+        PushPreviewDto {
+            repo: "ptr".into(),
+            files: 3,
+            skipped_files: 0,
+            services: vec![PushServiceDto {
+                id: 4,
+                name: "Plugin: booru (danbooru)".into(),
+                origin: Some("danbooru".into()),
+                kind: "scraped".into(),
+                mappings: 118,
+                pushed: 0,
+                selected: true,
+            }],
+        }
+    );
+    assert_json_snapshot!(
+        "push_connecting",
+        PushConnecting {
+            repo: "ptr".into(),
+            files: 3,
+            services: 2,
+            rows_total: 133,
+            skipped: 12,
+        }
+    );
+    assert_json_snapshot!(
+        "push_progress",
+        PushProgress {
+            repo: "ptr".into(),
+            done: 64,
+            total: 133,
+            pushed: 64,
+            failed: 0,
+        }
+    );
+    assert_json_snapshot!(
+        "push_row_error",
+        PushRowError {
+            file: "a".repeat(64),
+            tag: "meme:bad".into(),
+            message: "repo rejected submission (400): tag too long".into(),
+        }
+    );
+    assert_json_snapshot!(
+        "push_summary",
+        PushSummary {
+            repo: "ptr".into(),
+            pushed: 132,
+            failed: 1,
+            skipped: 12,
+            errors: vec![PushRowError {
+                file: "a".repeat(64),
+                tag: "meme:bad".into(),
+                message: "repo rejected submission (400): tag too long".into(),
+            }],
+            errors_truncated: 0,
+            aborted: false,
+        }
+    );
+    assert_json_snapshot!(
+        "push_summary_aborted",
+        PushSummary {
+            repo: "ptr".into(),
+            pushed: 128,
+            failed: 10,
+            skipped: 0,
+            errors: vec![],
+            errors_truncated: 0,
+            aborted: true,
+        }
+    );
+    assert_json_snapshot!(
+        "push_error",
+        PushError {
+            message: "Couldn't reach ptr. Check its address in Settings, then try again.".into(),
+        }
+    );
 }
 
 #[test]
@@ -390,6 +507,7 @@ fn tag_detail_and_block_dtos() {
             services: vec!["ptr".into()],
             relations: true,
             origin: None,
+            pushed: Vec::new(),
         }
     );
     // Raw provenance row (/api/tags/raw): one per literal stored mapping.
@@ -410,6 +528,19 @@ fn tag_detail_and_block_dtos() {
             services: vec!["ptr".into()],
             relations: false,
             origin: Some("wd14-tagger".into()),
+            pushed: Vec::new(),
+        }
+    );
+    // With a non-empty pushed list (#292): the field appears in the wire JSON.
+    assert_json_snapshot!(
+        "tag_detail_dto_pushed",
+        TagDetailDto {
+            tag: "character:samus".into(),
+            presence: "local".into(),
+            services: vec![],
+            relations: false,
+            origin: None,
+            pushed: vec!["ptr".into()],
         }
     );
     assert_json_snapshot!(
@@ -538,9 +669,23 @@ fn plugin_and_import_dtos() {
     assert_json_snapshot!(
         "import_progress",
         ImportProgress {
+            phase: "library".into(),
             files: 10,
             total: 100,
-            mappings: 55
+            mappings: 55,
+            siblings: 0,
+            parents: 0,
+        }
+    );
+    assert_json_snapshot!(
+        "import_progress_full",
+        ImportProgress {
+            phase: "mappings".into(),
+            files: 0,
+            total: 0,
+            mappings: 4096,
+            siblings: 12,
+            parents: 3,
         }
     );
     assert_json_snapshot!(
@@ -597,6 +742,8 @@ fn pull_stage_enriched_fields() {
             elapsed_ms: 3_456,
             window: 8,
             retries: 0,
+            work_done: 0,
+            work_total: 0,
         }
     );
     // 2. Merging/done phase: new fields all zero (pinning the default shape).
@@ -616,10 +763,14 @@ fn pull_stage_enriched_fields() {
             elapsed_ms: 0,
             window: 0,
             retries: 0,
+            work_done: 0,
+            work_total: 0,
         }
     );
     // 3. Old-frame compat: a hand-written #172-shape JSON (new fields absent)
-    //    must deserialise with the new fields defaulting to zero.
+    //    must deserialise with the new fields defaulting to zero. This also
+    //    covers #284's `work_done`/`work_total`, which an old daemon (pre-#284)
+    //    omits the same way.
     let old_frame = r#"{
         "repo": "ptr",
         "index": 1,
@@ -638,6 +789,14 @@ fn pull_stage_enriched_fields() {
         "elapsed_ms must default to 0 for old frames"
     );
     assert_eq!(stage.window, 0, "window must default to 0 for old frames");
+    assert_eq!(
+        stage.work_done, 0,
+        "work_done must default to 0 for old frames (#284)"
+    );
+    assert_eq!(
+        stage.work_total, 0,
+        "work_total must default to 0 for old frames (#284)"
+    );
 }
 
 /// Test 13 (applying case, #270): pin the `applying` phase wire shape so any
@@ -660,6 +819,11 @@ fn pull_stage_applying() {
             elapsed_ms: 5_000,
             window: 0,
             retries: 0,
+            // Non-zero, distinct from chunk/chunk_total (#284): work_total is
+            // the summed per-leg apply work (2x a distinct-file total in the
+            // dual-domain full-overlap case), not the distinct-file union.
+            work_done: 1_536,
+            work_total: 2_048,
         }
     );
 }

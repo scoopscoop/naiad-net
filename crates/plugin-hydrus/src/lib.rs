@@ -25,6 +25,22 @@ pub use schema::HydrusDb;
 
 use schema::DEFAULT_FILE_SERVICE;
 
+/// Emit an `import_relations`/`import_mappings` progress tick every this many
+/// rows. Matches `RELATIONS_PROGRESS_EVERY` in the daemon's
+/// `run_relations_import_with_progress`, which drives the same cadence one
+/// layer up for the streamed-edges SSE progress bar.
+const IMPORT_PROGRESS_EVERY: u64 = 4096;
+
+/// True when `done` lands on a progress-log boundary for a per-row read loop:
+/// every `every` rows, never on `0`. Pure so the boundary cadence is
+/// unit-testable without a Hydrus DB fixture. Mirrors
+/// `is_session_write_progress_tick` in `crates/daemon/src/plugins.rs`.
+/// `pub(crate)` so `schema.rs`'s PTR streaming reads reuse the same cadence
+/// helper rather than duplicating it.
+pub(crate) fn is_import_progress_tick(done: u64, every: u64) -> bool {
+    every > 0 && done > 0 && done % every == 0
+}
+
 /// The Hydrus importer plugin.
 pub struct HydrusPlugin {
     dir: PathBuf,
@@ -223,6 +239,12 @@ fn import_relations(
         RelationKind::Sibling => ("tag_siblings", "bad_tag_id", "good_tag_id"),
         RelationKind::Parent => ("tag_parents", "child_tag_id", "parent_tag_id"),
     };
+    tracing::debug!(
+        target: "hydrus",
+        svc,
+        kind = kind_str,
+        "hydrus import: relations for service started"
+    );
     let mut count = 0;
     for (prefix, status) in [
         ("current", RecordStatus::Current),
@@ -249,6 +271,16 @@ fn import_relations(
                 status,
             })?;
             count += 1;
+            if is_import_progress_tick(count, IMPORT_PROGRESS_EVERY) {
+                tracing::debug!(
+                    target: "hydrus",
+                    svc,
+                    kind = kind_str,
+                    done = count,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "hydrus import: relations for service progress"
+                );
+            }
         }
     }
     tracing::debug!(
@@ -264,6 +296,12 @@ fn import_relations(
 
 fn import_mappings(db: &HydrusDb, tag_svc: i64, file_svc: i64, sink: &mut dyn Sink) -> Result<u64> {
     let started = std::time::Instant::now();
+    tracing::debug!(
+        target: "hydrus",
+        tag_svc,
+        file_svc,
+        "hydrus import: mappings for service started"
+    );
     let mut count = 0;
     for (prefix, status) in [
         ("current", RecordStatus::Current),
@@ -294,6 +332,16 @@ fn import_mappings(db: &HydrusDb, tag_svc: i64, file_svc: i64, sink: &mut dyn Si
                 status,
             })?;
             count += 1;
+            if is_import_progress_tick(count, IMPORT_PROGRESS_EVERY) {
+                tracing::debug!(
+                    target: "hydrus",
+                    tag_svc,
+                    file_svc,
+                    done = count,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "hydrus import: mappings for service progress"
+                );
+            }
         }
     }
     tracing::debug!(
@@ -311,6 +359,39 @@ fn import_mappings(db: &HydrusDb, tag_svc: i64, file_svc: i64, sink: &mut dyn Si
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    // ── import progress-tick cadence ───────────────────────────────────────
+
+    #[test]
+    fn import_progress_tick_fires_on_every_batch_boundary() {
+        assert!(is_import_progress_tick(4096, 4096));
+        assert!(is_import_progress_tick(8192, 4096));
+        assert!(is_import_progress_tick(
+            IMPORT_PROGRESS_EVERY,
+            IMPORT_PROGRESS_EVERY
+        ));
+    }
+
+    #[test]
+    fn import_progress_tick_silent_between_boundaries() {
+        for done in [1, 2, 100, 4095, 4097, 8191] {
+            assert!(
+                !is_import_progress_tick(done, 4096),
+                "done={done} should not tick"
+            );
+        }
+    }
+
+    #[test]
+    fn import_progress_tick_silent_at_zero_done() {
+        assert!(!is_import_progress_tick(0, 4096));
+    }
+
+    #[test]
+    fn import_progress_tick_disabled_when_batch_is_zero() {
+        assert!(!is_import_progress_tick(4096, 0));
+        assert!(!is_import_progress_tick(0, 0));
+    }
 
     const SHA_A: &str = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
 

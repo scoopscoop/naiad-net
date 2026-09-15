@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Naiad",
-  "version": "0.3.101",
+  "version": "0.3.149",
   "identifier": "app.naiad.desktop",
   "build": {
     "frontendDist": "../dist",
@@ -12,7 +12,8 @@
     "windows": [],
     "security": {
       "csp": null
-    }
+    },
+    "enableGTKAppId": true
   },
   "bundle": {
     "active": false,

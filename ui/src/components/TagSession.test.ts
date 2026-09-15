@@ -29,6 +29,27 @@ const stubDeps: TagSessionDeps = {
   knownTags: async () => [],
 };
 
+describe('manual tagging in a session', () => {
+  it('adds one tag to every session file without installed taggers', async () => {
+    vi.mocked(api.taggerMethods).mockResolvedValue([]);
+    vi.mocked(api.hydrusConfig).mockResolvedValue({ dir: null, tag_services: [] });
+    vi.mocked(api.listRepos).mockResolvedValue([]);
+    const requests: unknown[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url !== '/api/tags/add-batch') throw new Error(`Unexpected request: ${url}`);
+      requests.push(JSON.parse(init!.body as string));
+      return Response.json({ files: 2, added: 2, tag: 'character:samus' });
+    }));
+    const files = [file, { ...file, hash: 'def456', name: 'b.png' }];
+    const session = createTagSession(files, stubDeps);
+    render(TagSession, { session, files, onclose: () => {}, onerror: () => {} });
+    await fireEvent.input(screen.getByLabelText('Manual tag'), { target: { value: 'character:samus' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Add to all 2 files' }));
+    expect(requests).toEqual([{ hashes: ['abc123', 'def456'], tag: 'character:samus' }]);
+    expect(await screen.findByText(/Added character:samus to 2 files/)).toBeInTheDocument();
+  });
+});
+
 describe('TagSession methods-load failure (B14)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -41,14 +62,17 @@ describe('TagSession methods-load failure (B14)', () => {
     const onerror = vi.fn();
     const session = createTagSession([file], stubDeps);
     render(TagSession, { props: { session, files: [file], onclose: () => {}, onerror } });
-    // The error panel surfaces the reason and a Retry action…
+    // The error panel surfaces a plain reason (not the raw daemon text) and a
+    // Retry action (copy audit, 2026-09)…
     expect(await screen.findByText(/Couldn't load taggers/)).toBeTruthy();
-    expect(screen.getByText(/daemon offline/)).toBeTruthy();
+    expect(screen.getByText(/Couldn't reach the daemon to list taggers/)).toBeTruthy();
+    expect(screen.queryByText('daemon offline')).toBeNull();
     expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
     // …and the misleading empty state must NOT appear on a load error.
     expect(screen.queryByText(/No tagger plugins installed/)).toBeNull();
-    // The failure is also bubbled to the app-level error surface.
-    expect(onerror).toHaveBeenCalledWith('daemon offline');
+    // The failure is also bubbled to the app-level error surface, in the same
+    // plain words shown in the panel.
+    expect(onerror).toHaveBeenCalledWith("Couldn't reach the daemon to list taggers. Check it's running, then retry.");
   });
 
   it('Retry re-fetches and recovers into the normal session on success', async () => {
@@ -74,7 +98,7 @@ describe('TagSession per-method source caption', () => {
       { id: 'repo', name: 'Repo lookup' },
     ]);
     vi.mocked(api.hydrusConfig).mockResolvedValue({
-      dir: 'T:\\projects\\hydrustests\\hydrusdb',
+      dir: 'C:\\test-data\\hydrusdb',
       tag_services: [],
     });
     vi.mocked(api.listRepos).mockResolvedValue([
@@ -142,7 +166,7 @@ describe('TagSession empty state — no tagger plugins installed', () => {
     const session = createTagSession([file], stubDeps);
     render(TagSession, { props: { session, files: [file], onclose: () => {}, onerror: () => {} } });
     expect(await screen.findByText(/No tagger plugins installed/)).toBeTruthy();
-    expect(screen.getByText(/enable a plugin with the/i)).toBeTruthy();
+    expect(screen.getByText(/enable a tagger plugin/i)).toBeTruthy();
   });
 
   it('does not show the empty state while methods are still loading', async () => {
@@ -339,8 +363,10 @@ describe('TagSession apply confirmation (review B3)', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
 
     // While the unapply is in flight the button reflects the write instead of
-    // looking idle, and can't be clicked again (no duplicate unapply).
-    const busyBtn = await screen.findByRole('button', { name: 'Undoing…' });
+    // looking idle (a "N/M files" count, not a bare label — audit: tagger
+    // unapply was silent for its whole duration), and can't be clicked again
+    // (no duplicate unapply).
+    const busyBtn = await screen.findByRole('button', { name: 'Undoing… 0/1 files' });
     expect((busyBtn as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByRole('button', { name: 'Close' })).toHaveProperty('disabled', true);
 
@@ -407,9 +433,13 @@ describe('TagSession end-of-run summary (review B10)', () => {
     session.setMethod('hydrus');
     render(TagSession, { props: { session, files, onclose: () => {}, onerror: () => {} } });
     await session.run();
-    // The error is surfaced in the error bar, and no run-complete summary lies
-    // about resolved rows (nothing resolved).
-    expect(await screen.findByText(/stream died/)).toBeTruthy();
+    // The error bar leads with a plain summary, not the raw stream text, and
+    // no run-complete summary lies about resolved rows (nothing resolved).
+    expect(await screen.findByText(/The tagger run failed/)).toBeTruthy();
+    expect(screen.queryByText('stream died')).toBeNull();
+    // The raw detail is still reachable behind the "Details" toggle.
+    await fireEvent.click(screen.getByRole('button', { name: 'Details' }));
+    expect(screen.getByText('stream died')).toBeTruthy();
     expect(screen.queryByText(/Run complete/)).toBeNull();
   });
 });
@@ -470,7 +500,7 @@ describe('TagSession aborted-run reporting (review B16)', () => {
     session.setMethod('hydrus');
     render(TagSession, { props: { session, files, onclose: () => {}, onerror: () => {} } });
     await session.run();
-    expect(await screen.findByText(/stream died/)).toBeTruthy();
+    expect(await screen.findByText(/The tagger run failed/)).toBeTruthy();
     expect(session.completed).toBe(false);
     expect(screen.queryByText(/Run complete/)).toBeNull();
   });
@@ -1039,10 +1069,12 @@ describe('TagSession status filter (large-session review)', () => {
     const summary = await screen.findByLabelText('Error causes');
     expect(summary.textContent).toContain('4 errored');
     const causes = summary.querySelectorAll('.err-cause');
-    // Ranked by count desc: 'network timeout' (3) before 'source 404' (1).
+    // Ranked by count desc: 'network timeout' (3) before 'source 404' (1). The
+    // raw 'source 404' cause displays as plain text, not the HTTP status code
+    // (copy audit, 2026-09); 'network timeout' is already plain and unmapped.
     expect(causes[0].textContent).toContain('3');
     expect(causes[0].textContent).toContain('network timeout');
-    expect(causes[1].textContent).toContain('source 404');
+    expect(causes[1].textContent).toContain('file not found at source');
   });
 
   it('narrows the Errors sheet to a single cause when its breakdown row is clicked, and clears it', async () => {
@@ -1074,8 +1106,9 @@ describe('TagSession status filter (large-session review)', () => {
     expect(screen.getByText('e1.png')).toBeTruthy();
     expect(screen.getByText('e4.png')).toBeTruthy();
 
-    // Click the 'source 404' cause → only its single row survives.
-    await fireEvent.click(screen.getByRole('button', { name: /source 404/ }));
+    // Click the 'source 404' cause (shown as "file not found at source") →
+    // only its single row survives.
+    await fireEvent.click(screen.getByRole('button', { name: /file not found at source/ }));
     await tick();
     expect(screen.getByText('e4.png')).toBeTruthy();
     expect(screen.queryByText('e1.png')).toBeNull();

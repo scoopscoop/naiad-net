@@ -4,23 +4,23 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use naiad_api::{PullKeyFingerprint, PullResumeLeg, PullResumeToken};
+use naiad_api::{PullKeyFingerprint, PullResumeLeg, PullResumeToken, PushRowError};
 use naiad_core::{FileMetadata, FileRecord, Hash, Tag};
 use naiad_db::{
-    BlockKind, BlockRule, Db, DeltaEdgeInput, EdgeKind, Expansion, FileListing, MergeProgress,
-    MergeStats, MergeSub, ReadScope, RelationEdgeRow, RelationMergeStats, ServiceRelationStatus,
-    SharedService,
+    BlockKind, BlockRule, Db, DeltaEdgeInput, EdgeKind, Expansion, FileListing, LocalService,
+    MergeProgress, MergeStats, MergeSub, PushRow, ReadScope, RelationEdgeRow, RelationMergeStats,
+    ServiceRelationStatus, SharedService,
 };
 use naiad_indexer::{ScanError, extract_metadata, fingerprint, hash_file, walk};
 use naiad_netproto::{
     Account, ApplySub, AuthoredEdge, Caps, DeltaEdge, DeltaMapping, EdgeStatus, HashDomain,
-    MappingStatus, Op, PullMode, RelKind, RepoClient, Report, bucket_key, bucket_upper,
-    effective_prefix_bits_floored,
+    MappingStatus, Op, PullMode, RelKind, RepoClient, Report, SubmitFailure, bucket_key,
+    bucket_upper, effective_prefix_bits, effective_prefix_bits_floored,
 };
 use rayon::iter::{ParallelBridge, ParallelIterator};
 
@@ -51,7 +51,7 @@ pub struct CapsCache {
     /// disconnected SMB share). Resets to empty on process restart or when a
     /// new `CapsCache` is created for tests.
     pub(crate) sha256_backfill_skip: Mutex<HashSet<i64>>,
-    /// (service_id, domain) pairs already warned about a floor clamp-up this
+    /// (service_id, domain) pairs already warned about an out-of-reach floor this
     /// session (#179). Gates the one-shot sync-log line and toast so a repeated
     /// pull does not re-warn. Session lifetime (cleared on process restart / a
     /// fresh CapsCache), same as sha256_backfill_skip.
@@ -113,8 +113,8 @@ impl CapsCache {
     }
 
     /// Drain the first pending notice for `service_id` (#179). Returns `None`
-    /// when the queue is empty (the common case) or no clamp-up has been noted
-    /// for this service yet this session.
+    /// when the queue is empty (the common case) or no floor notice has been
+    /// raised for this service yet this session.
     ///
     /// Used by pull handlers to surface the advisory in their response DTO, and
     /// by integration tests to verify warn-once behaviour. At most one notice
@@ -546,6 +546,7 @@ pub fn rescan_roots(
 ) -> naiad_db::Result<ImportSummary> {
     let roots = db.lock_recover().list_roots()?;
     let roots_total = roots.len();
+    tracing::info!(target: "scan", roots = roots_total, "catch-up scan started");
     let mut total = ImportSummary::default();
     let mut roots_done = 0usize;
     for root in roots {
@@ -1189,11 +1190,20 @@ pub fn list_repos(db: &Db) -> Result<Vec<SharedService>> {
 pub fn remove_repo(db: &Db, name: &str, purge: bool) -> Result<bool> {
     match db.shared_service_by_name(name)? {
         Some(svc) => {
+            tracing::info!(target: "sync", repo = %name, purge, "repo remove requested");
+            let started = std::time::Instant::now();
             if purge {
                 db.drop_service(svc.id)?;
             } else {
                 db.detach_service(svc.id)?;
             }
+            tracing::info!(
+                target: "sync",
+                repo = %name,
+                purge,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "repo remove finished"
+            );
             Ok(true)
         }
         None => Ok(false),
@@ -1321,6 +1331,7 @@ pub fn pull_repo(
     };
 
     let started = Instant::now();
+    tracing::info!(target: "sync", repo = %name, "pull started");
     let client = caps_cache.client(&svc.url);
 
     // Off-lock: handshake the repo's pull mode via the caps cache (one network
@@ -1480,9 +1491,9 @@ pub fn pull_repo(
         d.dedup();
         d
     };
-    // §5.3 / §5.4: detect a floor clamp-up before starting the pull, so the
-    // notice is generated exactly once and the #169 doom warn is suppressed for
-    // legs that the floor raises to a serveable width.
+    // §5.3 / §5.4: detect a floor the ceiling cannot reach before starting the
+    // pull, so the notice is generated exactly once. The leg below refuses on
+    // its own; this is what the user actually reads (#300).
     if let (
         PullMode::Bucketed {
             prefix_bits: advertised,
@@ -1495,19 +1506,7 @@ pub fn pull_repo(
             // #195: the floor applies to sha256 regardless of whether it is
             // native (mirror) or added (snapshot), so notify on sha256.
             if domain == HashDomain::Sha256 && base < floor {
-                // Compute the actual effective width (caps `.min(advertised)` to
-                // defend against a hostile floor > advertised) so the notice
-                // message agrees with what the client will actually query at.
-                let effective = base.max(floor).min(*advertised);
-                note_floor_clamp_up(
-                    caps_cache,
-                    svc.id,
-                    name,
-                    domain,
-                    max_query_bits,
-                    floor,
-                    effective,
-                );
+                note_floor_above_ceiling(caps_cache, svc.id, name, domain, max_query_bits, floor);
             }
         }
     }
@@ -1794,6 +1793,12 @@ struct LegFetch {
     resume_from: usize,
     /// Give-up error, `None` on full success.
     error: Option<anyhow::Error>,
+    /// This leg pulled the whole repo rather than a bucket list, so a success
+    /// covers every requested hash. Stated explicitly rather than inferred from
+    /// `keys.is_empty()`: a refused negotiation (#300) also has no keys, and
+    /// reading that as "covered everything" would let a merge delete mappings
+    /// for files this leg never fetched.
+    whole_repo: bool,
 }
 
 /// Resumable variant of [`fetch_scoped_snapshot`] (#270 §5.4).
@@ -1832,6 +1837,7 @@ fn fetch_scoped_resumable(
                     prefix_bits: 0,
                     resume_from: 0,
                     error: None,
+                    whole_repo: true,
                 },
                 Err(e) => LegFetch {
                     entries: vec![],
@@ -1841,6 +1847,7 @@ fn fetch_scoped_resumable(
                     prefix_bits: 0,
                     resume_from: 0,
                     error: Some(e),
+                    whole_repo: true,
                 },
             }
         }
@@ -1848,7 +1855,33 @@ fn fetch_scoped_resumable(
             prefix_bits: advertised,
         } => {
             let floor = caps.min_query_bits.filter(|_| domain == HashDomain::Sha256);
-            let prefix_bits = effective_prefix_bits_floored(advertised, max_query_bits, floor);
+            // A floor finer than the ceiling permits refuses this leg outright
+            // (#300): there is no width we may send, so the leg gives up here
+            // with the explanation rather than emitting an over-ceiling key.
+            let prefix_bits = match effective_prefix_bits_floored(advertised, max_query_bits, floor)
+            {
+                Ok(bits) => bits,
+                Err(refused) => {
+                    tracing::warn!(
+                        target: "sync",
+                        domain = domain.as_str(),
+                        advertised,
+                        ceiling = max_query_bits,
+                        floor = refused.floor,
+                        "scoped pull: repo floor above the privacy ceiling; leg refused"
+                    );
+                    return LegFetch {
+                        entries: TaggedEntries::default(),
+                        buckets_done: resume_from,
+                        total: 0,
+                        keys: vec![],
+                        prefix_bits: 0,
+                        resume_from,
+                        error: Some(anyhow::Error::new(refused)),
+                        whole_repo: false,
+                    };
+                }
+            };
             if prefix_bits != advertised {
                 tracing::debug!(
                     target: "sync",
@@ -1885,6 +1918,7 @@ fn fetch_scoped_resumable(
                     prefix_bits,
                     resume_from: n,
                     error: None,
+                    whole_repo: false,
                 };
             }
 
@@ -1927,6 +1961,7 @@ fn fetch_scoped_resumable(
                 prefix_bits,
                 resume_from,
                 error,
+                whole_repo: false,
             }
         }
     }
@@ -1961,7 +1996,11 @@ fn fetch_scoped_snapshot(
             // #195: apply the floor to the sha256 domain whether it is native
             // (mirror mode) or added (snapshot mode). Blake3 domain: never floored.
             let floor = caps.min_query_bits.filter(|_| domain == HashDomain::Sha256);
-            let prefix_bits = effective_prefix_bits_floored(advertised, max_query_bits, floor);
+            // Refused when the repo's floor is finer than the ceiling permits
+            // (#300): the pull fails here with the explanation, before any
+            // over-ceiling bucket key exists.
+            let prefix_bits = effective_prefix_bits_floored(advertised, max_query_bits, floor)
+                .with_context(|| format!("pulling from {url}"))?;
             // Full pulls warn via clamped_prefix_bits when the ceiling fires;
             // scoped pulls log at debug to avoid spam (per-file pulls are
             // high-frequency, so a warn here would flood the log).
@@ -2273,7 +2312,7 @@ pub fn pull_repo_for_hashes(
             .ok_or_else(|| anyhow!("no such repo: {name}"))?
     };
     let started = Instant::now();
-    tracing::debug!(target: "sync", repo = %name, hashes = hashes.len(), "per-file pull starting");
+    tracing::info!(target: "sync", repo = %name, hashes = hashes.len(), "per-file pull starting");
     let client = caps_cache.client(&svc.url);
     let caps = caps_cache
         .get_or_fetch(svc.id, &svc.url)
@@ -2283,7 +2322,7 @@ pub fn pull_repo_for_hashes(
     // also advances service_domain_pull_state cursors, so it must check too.
     reconcile_store_generation(db, svc.id, &caps, name)?;
 
-    // §5.3: detect a floor clamp-up before starting the per-file pull.
+    // §5.3: detect a floor the ceiling cannot reach before the per-file pull (#300).
     if let (
         PullMode::Bucketed {
             prefix_bits: advertised,
@@ -2295,16 +2334,7 @@ pub fn pull_repo_for_hashes(
         for domain in caps.domains() {
             // #195: notify on sha256 regardless of native/added (mirror or snapshot).
             if domain == HashDomain::Sha256 && base < floor {
-                let effective = base.max(floor).min(*advertised);
-                note_floor_clamp_up(
-                    caps_cache,
-                    svc.id,
-                    name,
-                    domain,
-                    max_query_bits,
-                    floor,
-                    effective,
-                );
+                note_floor_above_ceiling(caps_cache, svc.id, name, domain, max_query_bits, floor);
             }
         }
     }
@@ -2322,7 +2352,8 @@ pub fn pull_repo_for_hashes(
     let blake3_resume_from = if let (Some(token), PullMode::Bucketed { .. }) = (resume, &caps.mode)
     {
         // Recompute blake3 keys at the token's prefix_bits.
-        let b3_bits = effective_prefix_bits_floored(token.prefix_bits, max_query_bits, None);
+        // No floor on the blake3 leg (#195), so this is the plain ceiling clamp.
+        let b3_bits = effective_prefix_bits(token.prefix_bits, max_query_bits);
         let mut b3_keys: Vec<String> = hashes.iter().map(|h| bucket_key(h, b3_bits)).collect();
         b3_keys.sort();
         b3_keys.dedup();
@@ -2461,28 +2492,36 @@ pub fn pull_repo_for_hashes(
         if sha256_resume_from > 0 {
             if let Some(token) = resume {
                 if let Some(s2_leg) = token.legs.iter().find(|l| l.domain == "sha256") {
-                    let s2_bits = effective_prefix_bits_floored(
+                    // A refused negotiation (#300) means the sha256 leg sends
+                    // nothing this attempt, so there is no cursor to resume from
+                    // and no key list to fingerprint — drop the cursor and let
+                    // the leg itself report the refusal.
+                    match effective_prefix_bits_floored(
                         token.prefix_bits,
                         max_query_bits,
                         caps.min_query_bits,
-                    );
-                    let mut s2_key_strs: Vec<String> =
-                        sha_keys.iter().map(|h| bucket_key(h, s2_bits)).collect();
-                    s2_key_strs.sort();
-                    s2_key_strs.dedup();
-                    let got_s2 = fnv1a64_keys(&s2_key_strs);
-                    if got_s2 != s2_leg.fingerprint {
-                        tracing::debug!(
-                            target: "sync",
-                            repo = %name,
-                            expected = ?s2_leg.fingerprint,
-                            got = ?got_s2,
-                            "sha256 leg fingerprint mismatch; resuming sha256 from zero"
-                        );
-                        sha256_resume_from = 0;
-                    } else if s2_leg.total > 0 && s2_leg.buckets_done >= s2_leg.total {
-                        // SHA-256 leg fully done — skip the fetch entirely.
-                        sha256_resume_from = s2_leg.total;
+                    ) {
+                        Err(_) => sha256_resume_from = 0,
+                        Ok(s2_bits) => {
+                            let mut s2_key_strs: Vec<String> =
+                                sha_keys.iter().map(|h| bucket_key(h, s2_bits)).collect();
+                            s2_key_strs.sort();
+                            s2_key_strs.dedup();
+                            let got_s2 = fnv1a64_keys(&s2_key_strs);
+                            if got_s2 != s2_leg.fingerprint {
+                                tracing::debug!(
+                                    target: "sync",
+                                    repo = %name,
+                                    expected = ?s2_leg.fingerprint,
+                                    got = ?got_s2,
+                                    "sha256 leg fingerprint mismatch; resuming sha256 from zero"
+                                );
+                                sha256_resume_from = 0;
+                            } else if s2_leg.total > 0 && s2_leg.buckets_done >= s2_leg.total {
+                                // SHA-256 leg fully done — skip the fetch entirely.
+                                sha256_resume_from = s2_leg.total;
+                            }
+                        }
                     }
                 }
             }
@@ -2520,6 +2559,7 @@ pub fn pull_repo_for_hashes(
                 prefix_bits: raw_leg.prefix_bits,
                 resume_from: raw_leg.resume_from,
                 error: raw_leg.error,
+                whole_repo: raw_leg.whole_repo,
             });
         }
     } else {
@@ -2593,6 +2633,8 @@ pub fn pull_repo_for_hashes(
                 let done = (p.files_done as usize).min(union_total);
                 let total = union_total;
                 let mappings = p.mappings;
+                let (work_done, work_total) =
+                    apply_work(ApplyLeg::Blake3, p.files_done, blake3_n, sha256_n);
                 let sub = match p.sub {
                     MergeSub::Interning => "interning",
                     MergeSub::Writing => "writing",
@@ -2603,6 +2645,8 @@ pub fn pull_repo_for_hashes(
                     domain,
                     done,
                     total,
+                    work_done,
+                    work_total,
                     mappings,
                     sub,
                     elapsed_ms = apply_started.elapsed().as_millis() as u64,
@@ -2615,6 +2659,8 @@ pub fn pull_repo_for_hashes(
                 obs.on_phase(naiad_netproto::PullPhase::Applying {
                     done,
                     total,
+                    work_done,
+                    work_total,
                     mappings,
                     sub: apply_sub,
                 });
@@ -2644,6 +2690,8 @@ pub fn pull_repo_for_hashes(
                     sha256_apply_done(p.files_done as usize, sha256_n, blake3_n, union_total);
                 let total = union_total;
                 let mappings = p.mappings;
+                let (work_done, work_total) =
+                    apply_work(ApplyLeg::Sha256, p.files_done, blake3_n, sha256_n);
                 let sub = match p.sub {
                     MergeSub::Interning => "interning",
                     MergeSub::Writing => "writing",
@@ -2654,6 +2702,8 @@ pub fn pull_repo_for_hashes(
                     domain,
                     done,
                     total,
+                    work_done,
+                    work_total,
                     mappings,
                     sub,
                     elapsed_ms = apply_started.elapsed().as_millis() as u64,
@@ -2666,6 +2716,8 @@ pub fn pull_repo_for_hashes(
                 obs.on_phase(naiad_netproto::PullPhase::Applying {
                     done,
                     total,
+                    work_done,
+                    work_total,
                     mappings,
                     sub: apply_sub,
                 });
@@ -2726,7 +2778,7 @@ pub fn pull_repo_for_hashes(
             "per-file pull failed after partial apply"
         );
     } else {
-        tracing::debug!(
+        tracing::info!(
             target: "sync",
             repo = %name,
             matched = stats.matched_files,
@@ -2760,7 +2812,7 @@ fn covered_hashes_for_leg(hashes: &[Hash], leg: Option<&LegFetch>) -> Vec<Hash> 
         Some(l) => l,
         None => return vec![],
     };
-    if leg.keys.is_empty() {
+    if leg.whole_repo {
         // WholeRepo: resume_from is always 0, fetch covers everything or nothing.
         return if leg.error.is_none() {
             hashes.to_vec()
@@ -2805,7 +2857,7 @@ fn covered_blake3_for_sha256_leg(
         Some(l) => l,
         None => return vec![],
     };
-    if leg.keys.is_empty() {
+    if leg.whole_repo {
         // WholeRepo: resume_from is always 0; covers all sha_keys on success.
         return if leg.error.is_none() {
             sha_to_blake3.values().copied().collect()
@@ -3055,7 +3107,7 @@ fn pull_domain_delta(
     // #195: apply the floor to the sha256 domain whether it is native (mirror
     // mode) or added (snapshot mode). Blake3 domain: never floored.
     let floor = caps.min_query_bits.filter(|_| domain == HashDomain::Sha256);
-    let prefix_bits = clamped_prefix_bits(caps, domain, name, advertised, max_query_bits, floor);
+    let prefix_bits = clamped_prefix_bits(caps, domain, name, advertised, max_query_bits, floor)?;
 
     // One brief lock reads everything that must be mutually consistent: owned
     // keys, the stored cursor+marker, the CURRENT marker, and the new-keys set —
@@ -3160,34 +3212,36 @@ fn pull_domain_delta(
     Ok(stats)
 }
 
-/// Detect and record a floor clamp-up for `(svc_id, domain)` the first time it
-/// fires this session. Emits one `warn!(target: "sync", …)` line and pushes a
-/// UI-toast notice into `caps_cache.pending_notices` (#179 §5.3).
+/// Record, once per `(svc_id, domain)` per session, that this repo's advertised
+/// floor is finer than the user's privacy ceiling permits, so that domain's leg
+/// sends nothing. Emits one `warn!(target: "sync", …)` line and pushes a
+/// UI-toast notice into `caps_cache.pending_notices` (#179 §5.3, #300).
 /// Subsequent calls for the same `(svc_id, domain)` are silent (warn-once).
-fn note_floor_clamp_up(
+///
+/// The notice names the width the repo demands and the knob that permits it,
+/// because raising the per-repo ceiling is the user's decision to make — the
+/// client will not make it for them by widening the query (ADR 0001 §8).
+fn note_floor_above_ceiling(
     caps_cache: &CapsCache,
     svc_id: i64,
     name: &str,
     domain: HashDomain,
     ceiling: u32,
     floor: u32,
-    effective: u32,
 ) {
     let first = caps_cache
         .floor_clamp_warned
         .lock_recover()
         .insert((svc_id, domain));
     if !first {
-        return; // already warned this session
+        return; // already reported this session
     }
-    // `effective` is the actual query width (`base.max(floor).min(advertised)`),
-    // which agrees with the floor when the server caps are well-formed but caps
-    // at `advertised` on a hostile floor > advertised advertisement.
     let msg = format!(
-        "repo {name}: your privacy ceiling for the {domain} domain \
-         (max_query_bits = {ceiling}) is below this repo's minimum query width \
-         ({floor}); querying at {effective} bits (still k-anonymous) so the pull \
-         can proceed. Raise max_query_bits for this repo in [[repos]] to silence this.",
+        "repo {name}: this repo answers no {domain} query coarser than {floor} bits, \
+         and your privacy ceiling for it is {ceiling} bits — so no {domain} query was \
+         sent. Querying at {floor} bits would reveal that much of each file's hash to \
+         this repo; if you trust it, set max_query_bits = {floor} for it in [[repos]] \
+         (or pick that width in Settings).",
         domain = domain.as_str()
     );
     tracing::warn!(
@@ -3196,8 +3250,7 @@ fn note_floor_clamp_up(
         domain = domain.as_str(),
         ceiling,
         floor,
-        effective,
-        "privacy ceiling below repo floor; clamping up"
+        "repo floor above the privacy ceiling; leg refused, no query sent"
     );
     caps_cache
         .pending_notices
@@ -3230,19 +3283,15 @@ fn clamped_prefix_bits(
     advertised: u32,
     max_query_bits: u32,
     floor: Option<u32>,
-) -> u32 {
-    let prefix_bits = effective_prefix_bits_floored(advertised, max_query_bits, floor);
-    // §5.4: only fire the #169 clamp-down warn when the result was NOT produced
-    // by the floor raise. When the floor raised the width, the §5.3
-    // note_floor_clamp_up path (called by pull_repo / pull_repo_for_hashes) owns
-    // the advisory — the "coarse buckets will time out" prophecy does not apply
-    // when the server has explicitly declared the floor serveable.
-    // §5.4: fire the #169 clamp-down warn only when the result was NOT produced
-    // by the floor raise. Gate: `prefix_bits < advertised` (any clamp happened)
-    // AND `floor.is_none_or(|f| prefix_bits > f)` (the clamp-down result is
-    // above the floor, i.e. not floor-raised). When base == floor (ceiling ==
-    // floor), prefix_bits == f, so `prefix_bits > f` is false → no warn, which
-    // is correct: the width is already at the floor, not a doomed coarse scan.
+) -> Result<u32> {
+    // A floor finer than the ceiling permits has no width to clamp to at all —
+    // the caller must abandon the leg (#300). The refusal carries its own
+    // explanation, so nothing is logged here beyond what the caller reports.
+    let prefix_bits = effective_prefix_bits_floored(advertised, max_query_bits, floor)?;
+    // §5.4: fire the #169 clamp-down warn only when the clamp was the ceiling's
+    // doing and the result still clears the floor. When the width sits exactly
+    // at the floor (ceiling == floor), `prefix_bits > f` is false → no warn,
+    // which is correct: the width is serveable, not a doomed coarse scan.
     if prefix_bits < advertised && floor.is_none_or(|f| prefix_bits > f) {
         if caps.snapshot_inferred() {
             tracing::warn!(
@@ -3269,7 +3318,7 @@ fn clamped_prefix_bits(
             );
         }
     }
-    prefix_bits
+    Ok(prefix_bits)
 }
 
 /// Pessimistic first-window seed (ms/bucket) for a coarse pull with no measured
@@ -3372,7 +3421,7 @@ fn fetch_blake3_entries(
                 advertised,
                 max_query_bits,
                 None,
-            );
+            )?;
             // Read max_file_id in the SAME lock as owned_hashes so no file
             // imported between the two reads can fall inside the marker while
             // missing from the queried buckets.
@@ -3477,7 +3526,7 @@ fn fetch_sha256_entries(
                 advertised,
                 max_query_bits,
                 floor,
-            );
+            )?;
             let mut keys: Vec<String> = sha_owned
                 .iter()
                 .map(|h| bucket_key(h, prefix_bits))
@@ -3712,6 +3761,17 @@ fn contributor_account_for(
     Ok(crate::account::derive_contributor(&master, &anchor))
 }
 
+/// Unix seconds, the same clock `mappings.created_at` is written from. The
+/// push ledger's `pushed_at` never has to correlate with a repo-side
+/// timestamp; it only has to be consistent between the two client write paths
+/// (`submit_to_repo` and `push_to_repo`), so both call this.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// Sign one tag operation for an owned file and submit it to a subscribed repo.
 ///
 /// The HTTP submit runs **off** the DB lock (same discipline as [`pull_repo`]):
@@ -3737,7 +3797,7 @@ pub fn submit_to_repo(
     // the SOURCE local service's `services.origin`. Promoting a tag into manual
     // "my tags" (origin NULL) publishes it as manual — deliberately, even if it
     // was autotagged elsewhere. Origin is asserted, not proven.
-    let (svc_id, url, hash, tag, origin) = (|| -> anyhow::Result<_> {
+    let (svc_id, url, file_id, hash, tag_id, tag, origin) = (|| -> anyhow::Result<_> {
         let db = db.lock_recover();
         let svc = db
             .shared_service_by_name(name)?
@@ -3749,7 +3809,7 @@ pub fn submit_to_repo(
         let tag = Tag::parse(tag).with_context(|| format!("parsing tag {tag:?}"))?;
         let tag_id = db.intern_tag(&tag)?;
         let origin = db.origin_of_local_mapping(file_id, tag_id)?;
-        Ok((svc.id, svc.url, hash, tag, origin))
+        Ok((svc.id, svc.url, file_id, hash, tag_id, tag, origin))
     })()
     .map_err(SubmitError::BadRequest)?;
 
@@ -3763,8 +3823,675 @@ pub fn submit_to_repo(
         .submit(&account, &submission)
         .with_context(|| format!("submitting to {url}"))
         .map_err(SubmitError::Upstream)?;
+    // #292: record the push so a later bulk push skips this row and the tag
+    // list can show it as already upstream. A ledger write failing must not
+    // turn an accepted submission into a client error — the tag IS upstream.
+    if matches!(op, Op::Add) {
+        let db = db.lock_recover();
+        if let Err(e) = db.record_push(svc_id, file_id, tag_id, "add", unix_now()) {
+            tracing::warn!(target: "sync", repo = %name, error = %e,
+                           "submitted, but could not record the push");
+        }
+    }
     tracing::info!(target: "sync", repo = %name, file = %file, tag = %tag, op = ?op, "submitted tag op to repo");
     Ok(())
+}
+
+// ── Push to repo (#292) ──────────────────────────────────────────────────
+
+/// In-flight signed submissions. Not a setting: pull has no concurrency
+/// setting either, and PRODUCT.md principle 5 is "one calm way to do a thing".
+/// Latches to 1 for the rest of the job on the first HTTP 429.
+const PUSH_CONCURRENCY: usize = 4;
+/// Minimum rows between `obs.progress` ticks / `sync` log lines. The real
+/// stride scales with the job (see [`push_progress_stride`]).
+const PUSH_PROGRESS_STRIDE_MIN: u64 = 64;
+
+/// Rows between progress ticks for a job of `total` rows (#295).
+///
+/// A fixed 64 was right for a selection push of a few thousand rows. A
+/// whole-library push is ~2.8 M rows, where it would emit ~44 000 SSE frames
+/// and log lines — noise that costs more than the progress is worth. Scaling to
+/// a thousandth of the job keeps the tick count near 1000 whatever the size,
+/// and the floor keeps small pushes exactly as responsive as before.
+fn push_progress_stride(total: u64) -> u64 {
+    PUSH_PROGRESS_STRIDE_MIN.max(total / 1000)
+}
+/// Successes buffered before one `record_pushes` transaction.
+const PUSH_LEDGER_BATCH: usize = 128;
+/// File ids per `push_rows_for_files` call (the `IN (…)` list is inlined).
+/// `pub` because the preview handler shares this job's chunk size, so both
+/// read the ledger the same way.
+pub const PUSH_FILE_CHUNK: usize = 1000;
+/// Per-row failures sampled into the summary and into the log.
+const PUSH_ERROR_SAMPLE: usize = 20;
+/// Consecutive non-429 failures that abandon the job.
+const PUSH_CONSECUTIVE_FAILURE_LIMIT: u32 = 10;
+/// Consecutive 429s on ONE row before giving up on it.
+const PUSH_RATE_RETRY_LIMIT: u32 = 20;
+const PUSH_RATE_BACKOFF_BASE: Duration = Duration::from_secs(2);
+/// Cap for the FALLBACK exponential backoff only. The server's own
+/// `Retry-After` is never clamped by this — see `PUSH_RATE_RETRY_AFTER_CEILING`.
+const PUSH_RATE_BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Sanity ceiling on the server's own `Retry-After` (spec §6.5 amendment,
+/// 2026-09-03). A value at or below it is slept VERBATIM — capping an
+/// explicit instruction would mean sending faster than the operator asked,
+/// which INTENT.md:20 forbids. A value above it is not slept on at all: the
+/// row fails immediately and, unlike an ordinary rate limit, counts toward
+/// the consecutive-failure breaker, because a repo asking for more than five
+/// minutes is effectively down.
+const PUSH_RATE_RETRY_AFTER_CEILING: Duration = Duration::from_secs(300);
+
+/// Progress sink for a push job. Mirrors `PullObserver`'s role: the ops layer
+/// knows nothing about SSE, the handler knows nothing about the DB.
+pub trait PushObserver: Sync {
+    fn connecting(&self, files: u64, services: u64, rows_total: u64, skipped: u64);
+    fn progress(&self, done: u64, total: u64, pushed: u64, failed: u64);
+}
+
+/// What a finished push did. Everything here is non-fatal to the client: no
+/// local state changed except the ledger, which only ever gained rows for
+/// submissions the repo accepted.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PushOutcome {
+    pub pushed: u64,
+    pub failed: u64,
+    pub skipped: u64,
+    pub errors: Vec<PushRowError>,
+    pub errors_truncated: u64,
+    pub aborted: bool,
+}
+
+/// One resolved unit of push work. Built under a brief read lock in phase 3
+/// and then owned entirely by the workers — nothing here needs the DB.
+struct PushWork {
+    file_id: i64,
+    tag_id: i64,
+    hash: Hash,
+    tag: Tag,
+    origin: Option<String>,
+}
+
+/// The rate-limit wait for `attempt` (1-based), capped.
+fn push_rate_backoff(attempt: u32) -> Duration {
+    PUSH_RATE_BACKOFF_BASE
+        .saturating_mul(1u32 << attempt.min(5))
+        .min(PUSH_RATE_BACKOFF_MAX)
+}
+
+/// Which files a push covers.
+#[derive(Debug, Clone, Copy)]
+pub enum PushScope<'a> {
+    /// The files the user selected (the grid, detail and inspector routes).
+    Files(&'a [Hash]),
+    /// Every file in the library (#295). The file set is resolved daemon-side
+    /// so the UI never has to send ~95 k hashes over HTTP.
+    WholeLibrary,
+}
+
+/// Sign and submit every not-yet-pushed (file, tag) pair in `scope` that is
+/// supplied by one of `services`, to the subscribed repo `repo`.
+///
+/// Lock discipline mirrors [`submit_to_repo`]: brief read locks build the work
+/// list and brief write locks flush ledger batches; **no lock is held across
+/// any HTTP call**.
+///
+/// Memory (#295): the work list is built and pushed one batch of
+/// [`PUSH_WORK_BATCH_FILES`] files at a time, so its size is bounded by that
+/// batch rather than by the library. A `PushWork` is ~120 bytes plus its tag
+/// text; materialising a whole-library list at ~2.8 M rows would cost roughly
+/// 450 MB, which is why the loop exists even though a selection push would
+/// never need it.
+///
+/// # Errors
+/// [`SubmitError::BadRequest`] — unknown repo, no hashes, no services, no file
+/// in the library. **Zero pushable rows is not an error**: the desired state
+/// already holds, so the job reports `connecting` with `rows_total: 0` and a
+/// zero outcome.
+/// [`SubmitError::Upstream`] — key IO, or the repo unreachable at handshake.
+pub fn push_to_repo(
+    db: &Mutex<Db>,
+    caps_cache: &CapsCache,
+    key_path: &Path,
+    repo: &str,
+    scope: PushScope<'_>,
+    services: &[i64],
+    obs: &dyn PushObserver,
+) -> Result<PushOutcome, SubmitError> {
+    let started = Instant::now();
+    if let PushScope::Files(hashes) = scope
+        && hashes.is_empty()
+    {
+        return Err(SubmitError::BadRequest(anyhow!("nothing selected to push")));
+    }
+    if services.is_empty() {
+        return Err(SubmitError::BadRequest(anyhow!(
+            "no tag sources selected to push from"
+        )));
+    }
+
+    // ── 1. Resolve (brief lock, fail-fast) ───────────────────────────────
+    let (svc_id, url, file_ids) = (|| -> anyhow::Result<_> {
+        let db = db.lock_recover();
+        let svc = db
+            .shared_service_by_name(repo)?
+            .ok_or_else(|| anyhow!("no such repo: {repo}"))?;
+        let file_ids = match scope {
+            PushScope::Files(hashes) => {
+                let mut ids = Vec::with_capacity(hashes.len());
+                for h in hashes {
+                    // Hashes that resolve to nothing (deleted, never imported)
+                    // are dropped: PushConnecting has no field for them, and
+                    // the dialog already warned about them from the preview's
+                    // skipped_files.
+                    if let Some(id) = db.file_id_by_hash(h)? {
+                        ids.push(id);
+                    }
+                }
+                ids
+            }
+            PushScope::WholeLibrary => db.every_file_id()?,
+        };
+        Ok((svc.id, svc.url, file_ids))
+    })()
+    .map_err(SubmitError::BadRequest)?;
+    if file_ids.is_empty() {
+        return Err(SubmitError::BadRequest(anyhow!(match scope {
+            PushScope::Files(_) => "none of the selected files are in the library any more",
+            PushScope::WholeLibrary => "there are no files in the library to push",
+        })));
+    }
+
+    // ── 2. Handshake (off-lock, fail-fast) ────────────────────────────────
+    let account = contributor_account_for(db, caps_cache, key_path, svc_id, &url)
+        .with_context(|| format!("resolving contributor account for {url}"))
+        .map_err(SubmitError::Upstream)?;
+    // `contributor_account_for` makes NO network call once the anchor is
+    // frozen, so probe the repo explicitly: a dead repo must fail here, not
+    // on row 1 of 4000.
+    //
+    // Deliberately NOT `caps_cache.get_or_fetch(..)` (spec §6.4 amendment,
+    // 2026-09-03): the cache is fetch-once with no TTL, so a service whose
+    // caps were cached earlier this session would pass the probe while down.
+    // A direct fetch on a fresh client is one round-trip against a job about
+    // to make thousands, and it leaves the cache untouched.
+    RepoClient::new(&url)
+        .fetch_caps()
+        .with_context(|| format!("reaching repo {repo} at {url}"))
+        .map_err(SubmitError::Upstream)?;
+
+    // ── 3. Count, then push in bounded batches ────────────────────────────
+    //
+    // The work list is built one batch of files at a time and pushed before the
+    // next is built, so peak memory is set by PUSH_WORK_BATCH_FILES and not by
+    // the library size (#295). `connecting` still wants a row total up front,
+    // so the rows are counted first — a cheap COUNT per file chunk, versus
+    // holding ~450 MB of PushWork for a whole-library job.
+    let want: HashSet<i64> = services.iter().copied().collect();
+    let origins: HashMap<i64, Option<String>> = {
+        let db = db.lock_recover();
+        db.local_services()
+            .map_err(|e| SubmitError::BadRequest(e.into()))?
+            .into_iter()
+            .map(|s: LocalService| (s.id, s.origin))
+            .collect()
+    };
+
+    let (rows_total, skipped) =
+        count_push_rows(db, svc_id, &file_ids, &want).map_err(SubmitError::BadRequest)?;
+
+    // ── 4. connecting — from here on nothing is fatal ─────────────────────
+    obs.connecting(
+        file_ids.len() as u64,
+        want.len() as u64,
+        rows_total,
+        skipped,
+    );
+    tracing::info!(
+        target: "sync", repo = %repo, files = file_ids.len(),
+        services = want.len(), rows = rows_total, skipped,
+        "push started"
+    );
+    if rows_total == 0 {
+        obs.progress(0, 0, 0, 0);
+        tracing::info!(
+            target: "sync", repo = %repo, pushed = 0u64, failed = 0u64, skipped,
+            aborted = false, elapsed_ms = started.elapsed().as_millis() as u64,
+            "push finished"
+        );
+        return Ok(PushOutcome {
+            skipped,
+            ..PushOutcome::default()
+        });
+    }
+
+    // ── 5. Push, batch by batch ───────────────────────────────────────────
+    // State that must survive across batches: the 429 latch (a repo that
+    // rate-limited once will again — re-parallelising each batch would be the
+    // worst of both), the breaker's consecutive-failure count, and the running
+    // totals the progress ticks are computed from.
+    let shared = PushShared {
+        serialised: AtomicBool::new(false),
+        stop: AtomicBool::new(false),
+        stride: push_progress_stride(rows_total),
+    };
+    let mut out = PushOutcome {
+        skipped,
+        ..PushOutcome::default()
+    };
+    let mut progress = PushProgressState {
+        done: 0,
+        total: rows_total,
+        consecutive_failures: 0,
+    };
+    let client = RepoClient::new(&url);
+
+    for batch in file_ids.chunks(PUSH_WORK_BATCH_FILES) {
+        if shared.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let work = match build_push_work(db, svc_id, batch, &want, &origins) {
+            Ok(w) => w,
+            Err(e) => {
+                // A read failure mid-job is not fatal to what already shipped;
+                // record it and stop, like the breaker does.
+                tracing::warn!(target: "sync", repo = %repo, error = %format!("{e:#}"),
+                               "push could not read the next batch");
+                out.aborted = true;
+                break;
+            }
+        };
+        if work.is_empty() {
+            continue;
+        }
+        push_rows(
+            db,
+            repo,
+            svc_id,
+            &client,
+            &account,
+            &work,
+            obs,
+            &shared,
+            &mut out,
+            &mut progress,
+        );
+    }
+
+    // ── 6. Done ───────────────────────────────────────────────────────────
+    // One final tick so the UI lands on the true total rather than the last
+    // stride boundary (a strided job rarely ends on one).
+    obs.progress(progress.done, progress.total, out.pushed, out.failed);
+    tracing::info!(
+        target: "sync", repo = %repo, pushed = out.pushed, failed = out.failed,
+        skipped = out.skipped, aborted = out.aborted,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "push finished"
+    );
+    Ok(out)
+}
+
+/// Files per work-list batch (#295). The batch is built, pushed and dropped
+/// before the next is built, so peak memory is this many files' worth of rows
+/// rather than the whole library's. A multiple of [`PUSH_FILE_CHUNK`] so each
+/// batch is a whole number of `push_rows_for_files` reads.
+const PUSH_WORK_BATCH_FILES: usize = PUSH_FILE_CHUNK * 4;
+
+/// Job-wide flags shared by every batch's worker pool.
+struct PushShared {
+    /// Latched on the first 429; never resets. A repo that rate-limited once
+    /// will again, and flapping between 1 and 4 workers is the worst of both.
+    serialised: AtomicBool,
+    /// Set when the breaker trips; workers stop taking rows and the batch loop
+    /// stops building more.
+    stop: AtomicBool,
+    /// Rows between progress ticks, computed once from the job's row total.
+    stride: u64,
+}
+
+/// Progress carried across batches so ticks and the breaker see one job, not a
+/// series of unrelated ones.
+struct PushProgressState {
+    done: u64,
+    total: u64,
+    consecutive_failures: u32,
+}
+
+/// Rows this job will push, and rows already in the ledger, without building
+/// the work list. Counted per file chunk so the memory stays flat (#295).
+fn count_push_rows(
+    db: &Mutex<Db>,
+    svc_id: i64,
+    file_ids: &[i64],
+    want: &HashSet<i64>,
+) -> anyhow::Result<(u64, u64)> {
+    let mut rows = 0u64;
+    let mut skipped = 0u64;
+    for chunk in file_ids.chunks(PUSH_FILE_CHUNK) {
+        let db = db.lock_recover();
+        for r in db.push_rows_for_files(svc_id, chunk)? {
+            if !want.contains(&r.service_id) {
+                continue;
+            }
+            if r.pushed {
+                skipped += 1;
+            } else {
+                rows += 1;
+            }
+        }
+    }
+    Ok((rows, skipped))
+}
+
+/// Build the work list for one batch of files: the not-yet-pushed rows from the
+/// wanted services, with their hashes and tag text resolved.
+fn build_push_work(
+    db: &Mutex<Db>,
+    svc_id: i64,
+    file_ids: &[i64],
+    want: &HashSet<i64>,
+    origins: &HashMap<i64, Option<String>>,
+) -> anyhow::Result<Vec<PushWork>> {
+    let mut work: Vec<PushWork> = Vec::new();
+    for chunk in file_ids.chunks(PUSH_FILE_CHUNK) {
+        let db = db.lock_recover();
+        let rows = db.push_rows_for_files(svc_id, chunk)?;
+        let keep: Vec<PushRow> = rows
+            .into_iter()
+            .filter(|r| want.contains(&r.service_id))
+            .filter(|r| !r.pushed)
+            .collect();
+        // Resolve hashes and tag text for this chunk in two batched reads
+        // rather than two queries per row.
+        let tag_ids: Vec<i64> = keep.iter().map(|r| r.tag_id).collect();
+        let tags = db.tags_by_ids(&tag_ids)?;
+        let mut hash_of: HashMap<i64, Hash> = HashMap::new();
+        for r in &keep {
+            if let std::collections::hash_map::Entry::Vacant(e) = hash_of.entry(r.file_id)
+                && let Some(h) = db.file_hash(r.file_id)?
+            {
+                e.insert(h);
+            }
+        }
+        for r in keep {
+            let (Some(hash), Some(tag)) = (
+                hash_of.get(&r.file_id).copied(),
+                tags.get(&r.tag_id).cloned(),
+            ) else {
+                // A file with no content hash or a tag id with no row is not
+                // pushable; it is also not a user error.
+                continue;
+            };
+            work.push(PushWork {
+                file_id: r.file_id,
+                tag_id: r.tag_id,
+                hash,
+                tag,
+                // Origin is read once PER SERVICE, not once per row.
+                origin: origins.get(&r.service_id).cloned().flatten(),
+            });
+        }
+    }
+    Ok(work)
+}
+
+/// What a worker reports to the driver. Two variants because a row can
+/// produce log-worthy news (a rate-limit wait) *before* it produces a result.
+enum PushWorkerMsg {
+    /// The worker is about to sleep out a 429 on this row. Sent so the DRIVER
+    /// can emit spec §10's `429 rate-limited; waiting before retry` with the
+    /// real delay and attempt — workers never touch `tracing`.
+    RateLimitWait { retry_after_ms: u64, attempt: u32 },
+    /// Terminal for the row at `index`.
+    Done {
+        index: usize,
+        result: Result<(), SubmitFailure>,
+    },
+}
+
+/// N workers, one driver. Workers take rows off a shared cursor, submit, and
+/// send `PushWorkerMsg` down an `mpsc`; the driver — and only the driver —
+/// writes the ledger, counts, ticks `obs.progress`, and emits log lines. One
+/// writer means no lock ordering to reason about and no `tracing` call inside
+/// a worker's per-item loop.
+#[allow(clippy::too_many_arguments)]
+fn push_rows(
+    db: &Mutex<Db>,
+    repo: &str,
+    svc_id: i64,
+    client: &RepoClient,
+    account: &Account,
+    work: &[PushWork],
+    obs: &dyn PushObserver,
+    shared: &PushShared,
+    out: &mut PushOutcome,
+    progress: &mut PushProgressState,
+) {
+    let cursor = AtomicUsize::new(0);
+    // The 429 latch and the breaker's stop flag live on `shared` so they hold
+    // for the whole job, not just this batch (#295).
+    let serialised = &shared.serialised;
+    let stop = &shared.stop;
+    let stride = shared.stride;
+    let (tx, rx) = mpsc::channel::<PushWorkerMsg>();
+
+    let mut pending: Vec<(i64, i64)> = Vec::with_capacity(PUSH_LEDGER_BATCH);
+    let started = Instant::now();
+
+    std::thread::scope(|scope| {
+        for worker in 0..PUSH_CONCURRENCY {
+            let tx = tx.clone();
+            let cursor = &cursor;
+            let client = &client;
+            scope.spawn(move || {
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    // The 429 latch: every worker but the first parks after
+                    // finishing the row it is on.
+                    if worker > 0 && serialised.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let i = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(row) = work.get(i) else { return };
+
+                    // Signed ONCE per row: the input never changes across
+                    // retries, and re-signing up to PUSH_RATE_RETRY_LIMIT
+                    // times per row is pure waste.
+                    let submission = account.sign_with_origin(
+                        Op::Add,
+                        &row.hash,
+                        &row.tag,
+                        row.origin.as_deref(),
+                    );
+
+                    let mut attempt: u32 = 0;
+                    let result = loop {
+                        match client.submit_typed(account, &submission) {
+                            Ok(()) => break Ok(()),
+                            Err(SubmitFailure::RateLimited {
+                                retry_after,
+                                reason,
+                            }) => {
+                                serialised.store(true, Ordering::Relaxed);
+                                // A Retry-After past the ceiling means the
+                                // repo is effectively down. Fail the row now,
+                                // as a Rejected so it counts toward the
+                                // breaker, rather than parking a worker.
+                                if let Some(d) = retry_after
+                                    && d > PUSH_RATE_RETRY_AFTER_CEILING
+                                {
+                                    break Err(SubmitFailure::Rejected {
+                                        code: 429,
+                                        reason: format!("repo asked us to wait {}s", d.as_secs()),
+                                    });
+                                }
+                                attempt += 1;
+                                if attempt >= PUSH_RATE_RETRY_LIMIT {
+                                    break Err(SubmitFailure::RateLimited {
+                                        retry_after,
+                                        reason,
+                                    });
+                                }
+                                // The server's value VERBATIM; only the
+                                // fallback backoff is capped (§6.5).
+                                let wait =
+                                    retry_after.unwrap_or_else(|| push_rate_backoff(attempt));
+                                let _ = tx.send(PushWorkerMsg::RateLimitWait {
+                                    retry_after_ms: wait.as_millis() as u64,
+                                    attempt,
+                                });
+                                std::thread::sleep(wait);
+                            }
+                            Err(other) => break Err(other),
+                        }
+                    };
+                    if tx.send(PushWorkerMsg::Done { index: i, result }).is_err() {
+                        return; // driver gone
+                    }
+                }
+            });
+        }
+        // Drop the driver's own sender so `rx` ends when the last worker exits.
+        drop(tx);
+
+        for msg in rx {
+            let (i, result) = match msg {
+                PushWorkerMsg::RateLimitWait {
+                    retry_after_ms,
+                    attempt,
+                } => {
+                    // Spec §10, one line per wait, reusing the pull's exact
+                    // message text so one grep finds both paths.
+                    tracing::debug!(
+                        target: "sync", repo = %repo, retry_after_ms, attempt,
+                        "429 rate-limited; waiting before retry"
+                    );
+                    continue;
+                }
+                PushWorkerMsg::Done { index, result } => (index, result),
+            };
+            progress.done += 1;
+            match result {
+                Ok(()) => {
+                    out.pushed += 1;
+                    progress.consecutive_failures = 0;
+                    pending.push((work[i].file_id, work[i].tag_id));
+                    if pending.len() >= PUSH_LEDGER_BATCH {
+                        flush_push_ledger(db, repo, svc_id, &mut pending);
+                    }
+                }
+                Err(failure) => {
+                    out.failed += 1;
+                    // A rate limit is not a failure; only an exhausted retry
+                    // budget is, and even then it must not trip the breaker
+                    // (the repo is alive, just slow). A Retry-After past the
+                    // ceiling arrives here as `Rejected`, so it DOES count.
+                    if !matches!(failure, SubmitFailure::RateLimited { .. }) {
+                        progress.consecutive_failures += 1;
+                    }
+                    // One counter, not two: `out.errors` is both the summary
+                    // sample and the log budget.
+                    if out.errors.len() < PUSH_ERROR_SAMPLE {
+                        tracing::warn!(
+                            target: "sync", repo = %repo, file = %work[i].hash.to_hex(),
+                            tag = %work[i].tag, reason = %failure,
+                            "repo refused a submission"
+                        );
+                        out.errors.push(PushRowError {
+                            file: work[i].hash.to_hex(),
+                            tag: work[i].tag.to_string(),
+                            message: failure.to_string(),
+                        });
+                        if out.errors.len() == PUSH_ERROR_SAMPLE {
+                            tracing::warn!(
+                                target: "sync", repo = %repo,
+                                "further refusals not logged"
+                            );
+                        }
+                    } else {
+                        out.errors_truncated += 1;
+                    }
+                    // `!out.aborted` guards the log AND the flag: without it
+                    // the counter stays above the limit for every remaining
+                    // drained failure and emits an unbounded run of identical
+                    // lines, which docs/logging.md forbids.
+                    if !out.aborted
+                        && progress.consecutive_failures >= PUSH_CONSECUTIVE_FAILURE_LIMIT
+                    {
+                        out.aborted = true;
+                        stop.store(true, Ordering::Relaxed);
+                        tracing::warn!(
+                            target: "sync", repo = %repo,
+                            done = progress.done, total = progress.total,
+                            failures = progress.consecutive_failures,
+                            "push abandoned after consecutive failures"
+                        );
+                    }
+                }
+            }
+            if progress.done % stride == 0 {
+                obs.progress(progress.done, progress.total, out.pushed, out.failed);
+                tracing::debug!(
+                    target: "sync", repo = %repo,
+                    done = progress.done, total = progress.total,
+                    pushed = out.pushed, failed = out.failed,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "push progress"
+                );
+            }
+        }
+    });
+
+    flush_push_ledger(db, repo, svc_id, &mut pending);
+}
+
+/// Write one batch of accepted rows and clear it. A ledger failure is logged
+/// and swallowed: the submissions really were accepted, and the only cost of
+/// a lost row is a redundant re-send that #180 makes a no-op.
+///
+/// The message is deliberately NOT `submit_to_repo`'s
+/// `submitted, but could not record the push` (§10): one grep should tell a
+/// one-row miss from a 128-row one, so this path carries `rows` and its own
+/// text.
+fn flush_push_ledger(db: &Mutex<Db>, repo: &str, svc_id: i64, pending: &mut Vec<(i64, i64)>) {
+    if pending.is_empty() {
+        return;
+    }
+    let at = unix_now();
+    let rows = pending.len();
+    let db = db.lock_recover();
+    if let Err(e) = db.record_pushes(svc_id, pending, "add", at) {
+        tracing::warn!(target: "sync", repo = %repo, rows, error = %e,
+                       "could not record pushed rows");
+    }
+    pending.clear();
+}
+
+/// A local service's kind, derived from its `origin` and the live plugin
+/// registry's generated-origin set (§5.2). Pure so it is unit-testable
+/// without a registry.
+///
+/// - `None` origin ⇒ `"manual"` (the "my tags" case).
+/// - An origin no plugin declares ⇒ `"scraped"`: that covers the Hydrus
+///   bridge's `'hydrus'`, a hand-set origin, and a plugin the user removed.
+///   ADR 0026 rule 3 — unknown is unattested, never a data defect.
+#[must_use]
+pub fn push_service_kind(origin: Option<&str>, generated: &HashSet<String>) -> &'static str {
+    match origin {
+        None => "manual",
+        Some(o) if generated.contains(o) => "generated",
+        Some(_) => "scraped",
+    }
+}
+
+/// `app_settings` key for one repo's remembered tick set (§9). Keyed on the
+/// service id, not the display name, so renaming a repo does not orphan the
+/// choice.
+#[must_use]
+pub fn push_services_setting_key(repo_service_id: i64) -> String {
+    format!("push.services.{repo_service_id}")
 }
 
 /// Convert pulled authored edges to `(from, to, author)` tag triples, skipping
@@ -3971,6 +4698,90 @@ fn civil_from_days_utc(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// Exclusive ownership of a backup destination, held for the length of one
+/// [`do_backup`] attempt (#302).
+///
+/// The claim is the zero-byte file created by `create_new`, which is atomic:
+/// of two concurrent attempts on one path exactly one wins, and the loser
+/// never touches the winner's output. An `exists()` check cannot give that —
+/// both callers can observe "absent", and the loser's cleanup then deletes the
+/// winner's finished backup.
+///
+/// Dropping an uncommitted claim removes the file, so every failure path
+/// cleans up exactly what this attempt created and nothing else. A
+/// pre-existing destination is never claimed in the first place, so it is
+/// never removed.
+struct DestClaim {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl DestClaim {
+    /// Atomically claim `path`, or fail if anything is already there.
+    ///
+    /// # Errors
+    /// [`BackupError::BadRequest`] if the destination already exists (the
+    /// caller's problem, and the same 400 the pre-claim check returned);
+    /// [`BackupError::Internal`] for any other I/O failure.
+    fn acquire(path: PathBuf) -> std::result::Result<Self, BackupError> {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            // The handle is dropped immediately: the file itself is the claim,
+            // and Windows will not let us rename over a path we hold open.
+            Ok(_) => Ok(Self {
+                path,
+                committed: false,
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(BackupError::BadRequest(anyhow::anyhow!(
+                    "backup destination already exists: {}",
+                    path.display()
+                )))
+            }
+            Err(e) => Err(BackupError::Internal(
+                anyhow::Error::from(e)
+                    .context(format!("claiming backup destination {}", path.display())),
+            )),
+        }
+    }
+
+    /// The backup is published at this path; stop cleaning it up on drop.
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for DestClaim {
+    fn drop(&mut self) {
+        if !self.committed {
+            // Best-effort: this file is ours by construction (we created it
+            // with create_new and nothing else may claim it while we hold it).
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// A unique sibling of `dest` to write the snapshot into before publishing it.
+///
+/// `VACUUM INTO` refuses to write to a path that exists, so the temporary
+/// cannot be reserved the way the destination is; uniqueness comes from the
+/// name instead. The process id is unique among live processes and the counter
+/// is unique within this one, which together cannot collide with a concurrent
+/// attempt. A sibling keeps the publish rename on one filesystem.
+fn backup_temp_path(dest: &Path) -> PathBuf {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "naiad-backup".to_string());
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".{stem}.{}.{n}.part", std::process::id()))
+}
+
 /// Why a [`do_backup`] call failed, so the HTTP layer can pick 4xx vs 5xx.
 #[derive(Debug)]
 pub enum BackupError {
@@ -4007,8 +4818,12 @@ pub struct BackupResult {
 /// [`BackupError::BadRequest`] if the computed path already exists (e.g. two
 /// backups within the same UTC second).
 ///
-/// On any SQLite failure only a file **newly created by this call** is
-/// removed; a pre-existing file at `dest_path` is never touched.
+/// **Concurrency (#302):** the destination is claimed with an atomic
+/// `create_new`, the snapshot is written to a uniquely-named sibling, and the
+/// claim is then replaced by that file. Of two attempts racing for one path
+/// exactly one wins; the loser gets a 400 and never removes, replaces or
+/// truncates the winner's output. A pre-existing destination is never claimed,
+/// so it is never touched on any failure path.
 ///
 /// # Errors
 /// Returns [`BackupError::BadRequest`] for validation failures (map to 400)
@@ -4031,6 +4846,9 @@ pub fn do_backup(
                     parent.display()
                 )));
             }
+            // Existence is re-checked atomically by the claim below; this
+            // early check only turns the common case into a 400 before the
+            // read-only connection is opened.
             if p.exists() {
                 return Err(BackupError::BadRequest(anyhow::anyhow!(
                     "backup destination already exists: {}",
@@ -4061,6 +4879,12 @@ pub fn do_backup(
         }
     };
 
+    // Take exclusive ownership of the destination BEFORE doing any work. This
+    // is the ordering that fixes #302: after this returns Ok, no other attempt
+    // can claim this path, and every cleanup below removes only files this
+    // attempt created.
+    let mut claim = DestClaim::acquire(dest_path.clone())?;
+
     // Open a fresh read-only connection for VACUUM INTO. SQLite's WAL mode
     // lets a read-only connection take a consistent snapshot while the writer
     // continues, so the Db mutex never needs to be held here.
@@ -4073,18 +4897,17 @@ pub fn do_backup(
         })
         .map_err(BackupError::Internal)?;
 
-    // Record whether the destination existed before this call. If vacuum_into
-    // fails we only clean up a file *we* created; a pre-existing file (e.g.
-    // from a concurrent backup that just finished) must be left untouched.
-    let dest_existed_before = dest_path.exists();
+    // VACUUM INTO refuses an existing path, and the claim occupies `dest_path`,
+    // so the snapshot is written to a uniquely-named sibling and published over
+    // the claim afterwards.
+    let temp_path = backup_temp_path(&dest_path);
 
     let started = std::time::Instant::now();
-    if let Err(e) = src_db.vacuum_into(&dest_path) {
-        if !dest_existed_before {
-            // Best-effort removal of any partial file we may have written.
-            let _ = std::fs::remove_file(&dest_path);
-        }
-        // Error::Invalid means the destination already existed (client error);
+    if let Err(e) = src_db.vacuum_into(&temp_path) {
+        // Drop of `claim` removes our zero-byte reservation; the partial
+        // snapshot is ours too.
+        let _ = std::fs::remove_file(&temp_path);
+        // Error::Invalid means the temp path already existed or was not UTF-8;
         // everything else is a server-side I/O or SQLite failure.
         return Err(match e {
             naiad_db::Error::Invalid(_) => BackupError::BadRequest(anyhow::Error::from(e)),
@@ -4092,6 +4915,16 @@ pub fn do_backup(
         });
     }
     let duration_ms = started.elapsed().as_millis() as u64;
+
+    // Publish. The rename overwrites our own reservation, never anyone else's
+    // output — the claim is what guarantees nothing else owns this path.
+    if let Err(e) = std::fs::rename(&temp_path, &dest_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(BackupError::Internal(
+            anyhow::Error::from(e).context(format!("publishing backup to {}", dest_path.display())),
+        ));
+    }
+    claim.commit();
 
     let bytes = std::fs::metadata(&dest_path)
         .with_context(|| format!("stat-ing backup file {}", dest_path.display()))
@@ -4135,11 +4968,70 @@ fn sha256_apply_done(
     blake3_n + (files_done as u64 * new_files as u64 / sha256_total as u64) as usize
 }
 
+/// Which apply leg a progress tick belongs to (#284).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApplyLeg {
+    Blake3,
+    Sha256,
+}
+
+/// Bar-only apply-work fraction (#284), independent of the label's
+/// distinct-file union (`sha256_apply_done`, above). `work_total` is the
+/// *summed* per-leg size — `blake3_n + sha256_n` — constant across both legs,
+/// so the bar has 2x the work to walk on a dual-domain pull even when every
+/// file overlaps. The blake3 leg's `work_done` counts only its own progress;
+/// the sha256 leg's `work_done` starts from the fixed blake3 leg total so the
+/// bar never rewinds at the leg boundary. Pure: no I/O, no observer access —
+/// just arithmetic the closures call and forward.
+fn apply_work(leg: ApplyLeg, files_done: u64, blake3_n: usize, sha256_n: usize) -> (u64, u64) {
+    let work_total = blake3_n as u64 + sha256_n as u64;
+    let work_done = match leg {
+        ApplyLeg::Blake3 => files_done.min(blake3_n as u64),
+        ApplyLeg::Sha256 => blake3_n as u64 + files_done.min(sha256_n as u64),
+    };
+    (work_done, work_total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use naiad_core::{FileRecord, hash_bytes};
     use naiad_netproto::{Op, RepoClient};
+
+    #[test]
+    fn push_service_kind_covers_all_three_arms() {
+        let generated: HashSet<String> = ["wd14-tagger".to_string()].into_iter().collect();
+        // A NULL origin is manual — the "my tags" case.
+        assert_eq!(push_service_kind(None, &generated), "manual");
+        // A declared generated origin.
+        assert_eq!(
+            push_service_kind(Some("wd14-tagger"), &generated),
+            "generated"
+        );
+        // An origin no plugin declares is scraped, not unknown: ADR 0026 rule 3
+        // covers the Hydrus bridge's 'hydrus', a hand-set origin, and a plugin
+        // the user has since removed.
+        assert_eq!(push_service_kind(Some("danbooru"), &generated), "scraped");
+        assert_eq!(push_service_kind(Some("hydrus"), &generated), "scraped");
+        // Empty set: everything with an origin is scraped.
+        assert_eq!(
+            push_service_kind(Some("wd14-tagger"), &HashSet::new()),
+            "scraped"
+        );
+    }
+
+    /// §5.2: two plugins claiming one origin with different flags — generated
+    /// wins, because generated is the unticked default and an ambiguous origin
+    /// must err toward not leaving the machine. `generated_origins` is a union,
+    /// so this is a property of the set, asserted here at the seam that uses it.
+    #[test]
+    fn push_service_kind_lets_generated_win_an_ambiguous_origin() {
+        let generated: HashSet<String> = ["shared-origin".to_string()].into_iter().collect();
+        assert_eq!(
+            push_service_kind(Some("shared-origin"), &generated),
+            "generated"
+        );
+    }
 
     /// #279: full overlap — the sha256 leg re-covers the same files the blake3
     /// leg already counted, so its progress pins at the union total.
@@ -4180,6 +5072,255 @@ mod tests {
         assert_eq!(sha256_apply_done(0, 0, 40, 40), 40);
     }
 
+    /// #284 regression: the whole point of this change. Full overlap,
+    /// `blake3_n = sha256_n = union = N` — the exact shape that pinned
+    /// `sha256_apply_done` at `N` for the entire sha256 leg (see
+    /// `sha256_apply_done_full_overlap_pins_at_union` above). Over that same
+    /// leg's ticks, `apply_work`'s fraction must strictly increase from 0.5
+    /// and reach 1.0 only on the final tick, while the label (`done`, via
+    /// `sha256_apply_done`) stays pinned at `N` throughout. This is the label
+    /// vs. bar divergence the fix introduces: label honest, bar ramping.
+    #[test]
+    fn apply_work_284_full_overlap_bar_ramps_while_label_pins() {
+        let n: usize = 100;
+        let blake3_n = n;
+        let sha256_n = n;
+        let union_total = n;
+
+        // Sanity: label pins at N for every sha256 tick (unchanged by #284).
+        for files_done in 0..=n {
+            assert_eq!(
+                sha256_apply_done(files_done, sha256_n, blake3_n, union_total),
+                n,
+                "label must stay pinned at the union for files_done={files_done}"
+            );
+        }
+
+        // Bar: strictly increasing fraction across the sha256 leg's ticks,
+        // starting at 0.5 (blake3 leg fully done) and reaching 1.0 only on
+        // the last tick.
+        let mut prev_frac = -1.0f64;
+        for files_done in 0..=n {
+            let (work_done, work_total) =
+                apply_work(ApplyLeg::Sha256, files_done as u64, blake3_n, sha256_n);
+            assert_eq!(work_total, (blake3_n + sha256_n) as u64);
+            let frac = work_done as f64 / work_total as f64;
+            if files_done == 0 {
+                assert_eq!(frac, 0.5, "sha256 leg must start at 50% (blake3 done)");
+            }
+            assert!(
+                frac > prev_frac,
+                "bar fraction not strictly increasing at files_done={files_done}: {prev_frac} → {frac}"
+            );
+            if files_done == n {
+                assert_eq!(frac, 1.0, "bar must reach 100% only on the final tick");
+            } else {
+                assert!(
+                    frac < 1.0,
+                    "bar must not reach 100% before the final tick (files_done={files_done})"
+                );
+            }
+            prev_frac = frac;
+        }
+    }
+
+    /// #284: monotonicity across the leg boundary — the blake3 leg's last
+    /// `work_done` must be ≤ the sha256 leg's first `work_done`, so the bar
+    /// never rewinds when the apply phase switches legs.
+    #[test]
+    fn apply_work_monotonic_across_leg_boundary() {
+        let blake3_n = 40;
+        let sha256_n = 60;
+        let (blake3_last, _) = apply_work(ApplyLeg::Blake3, blake3_n as u64, blake3_n, sha256_n);
+        let (sha256_first, _) = apply_work(ApplyLeg::Sha256, 0, blake3_n, sha256_n);
+        assert!(
+            blake3_last <= sha256_first,
+            "leg boundary rewound: blake3 last {blake3_last} > sha256 first {sha256_first}"
+        );
+    }
+
+    /// #284: `work_done <= work_total` for every input, including
+    /// `files_done` overshooting the leg's own size (`apply_work` clamps via
+    /// `.min`, mirroring `sha256_apply_done`'s saturating math).
+    #[test]
+    fn apply_work_done_never_exceeds_total() {
+        for blake3_n in [0usize, 1, 40, 100] {
+            for sha256_n in [0usize, 1, 60, 100] {
+                let work_total = (blake3_n + sha256_n) as u64;
+                for files_done in [0u64, 1, 50, 100, 1000] {
+                    let (wd_b, wt_b) = apply_work(ApplyLeg::Blake3, files_done, blake3_n, sha256_n);
+                    assert_eq!(wt_b, work_total);
+                    assert!(
+                        wd_b <= wt_b,
+                        "blake3 leg overshot: {wd_b} > {wt_b} (blake3_n={blake3_n}, sha256_n={sha256_n}, files_done={files_done})"
+                    );
+                    let (wd_s, wt_s) = apply_work(ApplyLeg::Sha256, files_done, blake3_n, sha256_n);
+                    assert_eq!(wt_s, work_total);
+                    assert!(
+                        wd_s <= wt_s,
+                        "sha256 leg overshot: {wd_s} > {wt_s} (blake3_n={blake3_n}, sha256_n={sha256_n}, files_done={files_done})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #284: empty-leg cases. An empty blake3 leg means the sha256 leg starts
+    /// its work_done at 0 (no offset to carry); an empty sha256 leg means the
+    /// blake3 leg's work_total equals its own size, so it alone reaches 1.0.
+    #[test]
+    fn apply_work_empty_leg_cases() {
+        // blake3_n == 0: sha256 leg has no offset to carry.
+        let (wd, wt) = apply_work(ApplyLeg::Sha256, 0, 0, 100);
+        assert_eq!((wd, wt), (0, 100));
+        let (wd, wt) = apply_work(ApplyLeg::Sha256, 100, 0, 100);
+        assert_eq!((wd, wt), (100, 100));
+
+        // sha256_n == 0: blake3 leg alone owns the whole work_total.
+        let (wd, wt) = apply_work(ApplyLeg::Blake3, 0, 100, 0);
+        assert_eq!((wd, wt), (0, 100));
+        let (wd, wt) = apply_work(ApplyLeg::Blake3, 100, 100, 0);
+        assert_eq!((wd, wt), (100, 100));
+    }
+
+    /// #284: `work_total == 0` must never be produced while a closure is
+    /// running — a closure only runs when its own leg is non-empty (guarded
+    /// by `if !blake3_covered.is_empty()` / `if !sha256_covered.is_empty()`
+    /// in `pull_repo_for_hashes`), so at least one of `blake3_n`/`sha256_n`
+    /// is >= 1 whenever `apply_work` is actually called from a live leg.
+    #[test]
+    fn apply_work_total_nonzero_when_leg_active() {
+        // Blake3 leg active (non-empty) — work_total >= 1 regardless of the
+        // other leg's size.
+        for sha256_n in [0usize, 5] {
+            let (_, wt) = apply_work(ApplyLeg::Blake3, 0, 1, sha256_n);
+            assert!(wt >= 1);
+        }
+        // Sha256 leg active (non-empty) — work_total >= 1 regardless of the
+        // other leg's size.
+        for blake3_n in [0usize, 5] {
+            let (_, wt) = apply_work(ApplyLeg::Sha256, 0, blake3_n, 1);
+            assert!(wt >= 1);
+        }
+    }
+
+    // ── #295: whole-library push ──
+
+    /// The progress stride scales with the job so a whole-library push does not
+    /// emit tens of thousands of SSE frames, and small pushes keep the old
+    /// 64-row responsiveness.
+    #[test]
+    fn progress_stride_scales_with_the_job() {
+        // Small jobs: unchanged.
+        assert_eq!(push_progress_stride(0), 64);
+        assert_eq!(push_progress_stride(1), 64);
+        assert_eq!(push_progress_stride(64_000), 64);
+        // Past the floor it tracks a thousandth of the job.
+        assert_eq!(push_progress_stride(100_000), 100);
+        assert_eq!(push_progress_stride(2_800_000), 2_800);
+        // Whatever the size, the tick count stays near a thousand.
+        for total in [70_000u64, 500_000, 2_800_000, 10_000_000] {
+            let ticks = total / push_progress_stride(total);
+            assert!(
+                (900..=1100).contains(&ticks),
+                "total {total} gives {ticks} ticks"
+            );
+        }
+    }
+
+    /// The reason the batch loop exists (#295). A whole-library work list is
+    /// ~2.8 M rows; this pins the per-row cost so a field added to `PushWork`
+    /// cannot quietly turn a bounded job back into a 450 MB one.
+    #[test]
+    fn push_work_row_footprint_is_bounded() {
+        let per_row = std::mem::size_of::<PushWork>();
+        assert!(
+            per_row <= 128,
+            "PushWork grew to {per_row} bytes; at 2.8M rows that is \
+             {} MB of work list per batch-free push",
+            per_row * 2_800_000 / 1_048_576
+        );
+        // A batch is bounded by files, not by the library.
+        let batch_rows_bound = PUSH_WORK_BATCH_FILES * 64; // ~64 tags/file is generous
+        let batch_bytes = per_row * batch_rows_bound;
+        assert!(
+            batch_bytes < 64 * 1_048_576,
+            "one batch could reach {} MB",
+            batch_bytes / 1_048_576
+        );
+    }
+
+    /// A batch is a whole number of `push_rows_for_files` reads, so no chunk is
+    /// split across two database round-trips.
+    #[test]
+    fn work_batch_is_a_multiple_of_the_file_chunk() {
+        assert_eq!(PUSH_WORK_BATCH_FILES % PUSH_FILE_CHUNK, 0);
+    }
+
+    /// `every_file_id` is the whole-library file set: every file, ascending,
+    /// and empty on an empty library (which the push reports as a bad request
+    /// rather than a zero-row success).
+    #[test]
+    fn every_file_id_lists_the_library() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(db.every_file_id().unwrap().is_empty(), "empty library");
+
+        for (i, bytes) in [b"one".as_slice(), b"two", b"three"].iter().enumerate() {
+            db.insert_file(
+                &naiad_core::FileRecord::new(
+                    naiad_core::hash_bytes(bytes),
+                    std::path::PathBuf::from(format!("/lib/{i}.png")),
+                    1,
+                    Some(1),
+                ),
+                10,
+            )
+            .unwrap();
+        }
+        let ids = db.every_file_id().unwrap();
+        assert_eq!(ids.len(), 3);
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ids, sorted, "ids come back ascending");
+    }
+
+    /// An empty selection is still a bad request, but an empty *library* is
+    /// reported in its own words rather than "none of the selected files".
+    #[test]
+    fn whole_library_push_on_an_empty_library_says_so() {
+        let db = Mutex::new(Db::open_in_memory().unwrap());
+        {
+            let g = db.lock_recover();
+            g.add_shared_service("ptr", "http://ptr.invalid", None)
+                .unwrap();
+        }
+        let caps = CapsCache::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let key = tmp.path().join("key");
+
+        struct Silent;
+        impl PushObserver for Silent {
+            fn connecting(&self, _: u64, _: u64, _: u64, _: u64) {}
+            fn progress(&self, _: u64, _: u64, _: u64, _: u64) {}
+        }
+
+        let err = push_to_repo(
+            &db,
+            &caps,
+            &key,
+            "ptr",
+            PushScope::WholeLibrary,
+            &[1],
+            &Silent,
+        )
+        .expect_err("an empty library has nothing to push");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("no files in the library"),
+            "expected the whole-library wording, got: {msg}"
+        );
+    }
+
     #[test]
     fn backup_filename_utc_epoch() {
         // 2023-11-14 22:13:20 UTC = 1_700_000_000 secs
@@ -4189,6 +5330,196 @@ mod tests {
         );
         // Epoch itself
         assert_eq!(backup_filename_utc(0), "naiad-19700101-000000.db");
+    }
+
+    // ── #302: concurrent backups must not touch each other's output ──
+
+    /// A source database on disk, ready to be backed up.
+    fn backup_source() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("naiad.db");
+        let db = Db::open(&src).unwrap();
+        db.add_root(Path::new("/x")).unwrap();
+        drop(db);
+        (tmp, src)
+    }
+
+    /// Does `path` open as a SQLite database that passes `integrity_check`?
+    fn integrity_ok(path: &Path) -> bool {
+        let Ok(conn) = rusqlite::Connection::open(path) else {
+            return false;
+        };
+        conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+            .map(|s| s == "ok")
+            .unwrap_or(false)
+    }
+
+    /// The claim is atomic: the second attempt on one path loses, and loses
+    /// with a 400 rather than by taking the file away from the first.
+    #[test]
+    fn dest_claim_is_exclusive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("out.db");
+
+        let first = DestClaim::acquire(dest.clone()).expect("first claim wins");
+        let second = DestClaim::acquire(dest.clone());
+        assert!(
+            matches!(second, Err(BackupError::BadRequest(_))),
+            "a second claim on a held path must be refused, not granted"
+        );
+
+        // The refused attempt must not have removed the winner's claim...
+        drop(second);
+        assert!(
+            dest.exists(),
+            "the loser must leave the winner's file alone"
+        );
+        // ...and the winner still owns it.
+        drop(first);
+        assert!(!dest.exists(), "an uncommitted claim cleans itself up");
+    }
+
+    /// A committed claim survives the guard's drop — that is what "published"
+    /// means.
+    #[test]
+    fn committed_claim_is_not_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("out.db");
+        {
+            let mut claim = DestClaim::acquire(dest.clone()).unwrap();
+            std::fs::write(&dest, b"published bytes").unwrap();
+            claim.commit();
+        }
+        assert_eq!(std::fs::read(&dest).unwrap(), b"published bytes");
+    }
+
+    /// Temp paths are siblings of the destination (same filesystem, so the
+    /// publish rename is atomic) and never collide within a process.
+    #[test]
+    fn backup_temp_paths_are_unique_siblings() {
+        let dest = Path::new("/backups/out.db");
+        let a = backup_temp_path(dest);
+        let b = backup_temp_path(dest);
+        assert_ne!(a, b, "two attempts must not share a temp path");
+        assert_eq!(a.parent(), dest.parent(), "temp must sit beside the dest");
+        assert_ne!(a, dest);
+    }
+
+    /// The failing interleaving from #302, made deterministic: the destination
+    /// is already occupied by another attempt's finished output when this one
+    /// runs. It must fail without removing, replacing or truncating that file.
+    #[test]
+    fn backup_never_disturbs_an_existing_destination() {
+        let (_tmp, src) = backup_source();
+        let out = tempfile::tempdir().unwrap();
+        let dest = out.path().join("taken.db");
+        std::fs::write(&dest, b"another attempt's finished backup").unwrap();
+
+        let err = do_backup(&src, out.path(), Some(dest.to_str().unwrap()))
+            .expect_err("a taken destination must be refused");
+        assert!(matches!(err, BackupError::BadRequest(_)));
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"another attempt's finished backup",
+            "the existing file must be byte-identical afterwards"
+        );
+    }
+
+    /// A failed snapshot leaves nothing behind: not the claim, not a partial
+    /// temp file. Forced deterministically with an unreadable source path.
+    #[test]
+    fn failed_backup_leaves_no_claim_or_temp_behind() {
+        let out = tempfile::tempdir().unwrap();
+        let dest = out.path().join("out.db");
+        let missing_src = out.path().join("does-not-exist.db");
+
+        let err = do_backup(&missing_src, out.path(), Some(dest.to_str().unwrap()))
+            .expect_err("an unopenable source must fail");
+        assert!(matches!(err, BackupError::Internal(_)));
+
+        assert!(!dest.exists(), "the claim must be cleaned up on failure");
+        let leftovers: Vec<_> = std::fs::read_dir(out.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".part"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+    }
+
+    /// Two attempts racing for one explicit destination: exactly one succeeds,
+    /// and the survivor is a complete database. Synchronised with a `Barrier`
+    /// so both threads enter `do_backup` together — no timing sleeps.
+    #[test]
+    fn concurrent_backups_to_one_destination_leave_one_intact_output() {
+        let (_tmp, src) = backup_source();
+        let out = tempfile::tempdir().unwrap();
+
+        // Repeat so the threads interleave at different points; the assertion
+        // holds for every interleaving, which is the property under test.
+        for round in 0..8 {
+            let dest = out.path().join(format!("round{round}.db"));
+            let barrier = std::sync::Barrier::new(2);
+            let (a, b) = std::thread::scope(|scope| {
+                let ta = scope.spawn(|| {
+                    barrier.wait();
+                    do_backup(&src, out.path(), Some(dest.to_str().unwrap()))
+                });
+                let tb = scope.spawn(|| {
+                    barrier.wait();
+                    do_backup(&src, out.path(), Some(dest.to_str().unwrap()))
+                });
+                (ta.join().unwrap(), tb.join().unwrap())
+            });
+
+            assert_eq!(
+                a.is_ok() as u8 + b.is_ok() as u8,
+                1,
+                "exactly one attempt may own the destination (round {round})"
+            );
+            assert!(dest.exists(), "the winner's backup must survive");
+            assert!(
+                integrity_ok(&dest),
+                "the surviving backup must be a complete database"
+            );
+        }
+    }
+
+    /// Same-second default filenames collide by design (one-second
+    /// resolution). The collision must resolve to one intact backup, not a
+    /// deleted one.
+    #[test]
+    fn concurrent_default_name_backups_leave_one_intact_output() {
+        let (tmp, src) = backup_source();
+        let barrier = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|scope| {
+            let ta = scope.spawn(|| {
+                barrier.wait();
+                do_backup(&src, tmp.path(), None)
+            });
+            let tb = scope.spawn(|| {
+                barrier.wait();
+                do_backup(&src, tmp.path(), None)
+            });
+            (ta.join().unwrap(), tb.join().unwrap())
+        });
+
+        // Different UTC seconds give two distinct names and both succeed; the
+        // same second gives one winner. Either way every reported backup must
+        // still be on disk and complete.
+        for r in [&a, &b].into_iter().flatten() {
+            assert!(
+                r.dest.exists(),
+                "a reported backup must exist: {:?}",
+                r.dest
+            );
+            assert!(integrity_ok(&r.dest), "reported backup must be complete");
+            assert!(r.bytes > 0);
+        }
+        assert!(a.is_ok() || b.is_ok(), "at least one attempt must succeed");
     }
 
     #[test]
@@ -5898,16 +7229,17 @@ mod tests {
     /// #195: for a mirror-mode repo (native sha256, min_query_bits = Some(floor)),
     /// the floor must be applied when pulling the sha256 domain.
     ///
-    /// `effective_prefix_bits_floored(advertised, max_query_bits, floor)` raises
-    /// `base = advertised.min(max_query_bits)` to `floor` when `base < floor`.
-    /// The key scenario: server advertises 256, client ceiling < floor → raise.
+    /// `effective_prefix_bits_floored(advertised, max_query_bits, floor)` refuses
+    /// when the floor is finer than the ceiling permits: mirror mode is exactly
+    /// where a hostile repo would set `min_query_bits` high, and the sha256 gate
+    /// means the floor reaches this leg. Nothing may be emitted (#300).
     ///
-    /// With the OLD gate (`filter(|_| domain != caps.hash_domain)`):
-    ///   domain == caps.hash_domain → filter returns None → floor not applied.
-    /// With the NEW gate (`filter(|_| domain == HashDomain::Sha256)`):
-    ///   domain == Sha256 → filter returns Some(floor) → floor applied.
+    /// The gate itself is #195's: `filter(|_| domain == HashDomain::Sha256)`
+    /// applies the floor to sha256 whether it is native (mirror) or added
+    /// (snapshot); the old `domain != caps.hash_domain` gate skipped native
+    /// sha256 entirely.
     #[test]
-    fn mirror_sha256_floor_applied_to_sha256_domain() {
+    fn mirror_sha256_floor_above_ceiling_refuses_the_leg() {
         let floor = 16u32;
         let caps = mirror_caps(floor);
         let domain = naiad_netproto::HashDomain::Sha256;
@@ -5915,33 +7247,28 @@ mod tests {
         let advertised = 256u32;
         let client_ceiling = 8u32; // client max_query_bits below the floor of 16
 
-        // The NEW gate produces Some(floor) for the sha256 domain.
-        let new_floor: Option<u32> = caps.min_query_bits.filter(|_| domain == HashDomain::Sha256);
+        // #195's gate produces Some(floor) for the sha256 domain in mirror mode.
+        let floor_here: Option<u32> = caps.min_query_bits.filter(|_| domain == HashDomain::Sha256);
         assert_eq!(
-            new_floor,
+            floor_here,
             Some(floor),
-            "new gate must yield Some(floor) for sha256 domain in mirror mode"
+            "the sha256 gate must yield Some(floor) for native sha256 (mirror mode)"
         );
 
-        // effective_prefix_bits_floored(advertised, max_query_bits, floor):
-        //   base = advertised.min(client_ceiling) = 256.min(8) = 8
-        //   floor = Some(16): 8.max(16).min(256) = 16
-        let prefix_bits = effective_prefix_bits_floored(advertised, client_ceiling, new_floor);
-        assert_eq!(
-            prefix_bits, floor,
-            "floor must raise client_ceiling={client_ceiling} to floor={floor}"
-        );
+        // base = advertised.min(client_ceiling) = 8, which is under the floor of
+        // 16. #179 raised that to 16 — above the user's ceiling, and with a
+        // hostile floor of 256 it would have been the whole hash. Now refused.
+        let refused = effective_prefix_bits_floored(advertised, client_ceiling, floor_here)
+            .expect_err("floor above the ceiling must refuse, not raise");
+        assert_eq!(refused.ceiling, client_ceiling);
+        assert_eq!(refused.floor, floor);
 
-        // Confirm the OLD gate would have returned None (the bug this fixes).
-        let old_floor: Option<u32> = caps.min_query_bits.filter(|_| domain != caps.hash_domain);
+        // A ceiling at or above the floor is unaffected: the negotiated width
+        // already clears it, and the pull proceeds exactly as before (#179).
         assert_eq!(
-            old_floor, None,
-            "old gate incorrectly returns None for native sha256 (mirror mode)"
-        );
-        let old_prefix_bits = effective_prefix_bits_floored(advertised, client_ceiling, old_floor);
-        assert_eq!(
-            old_prefix_bits, client_ceiling,
-            "old code would have sent client_ceiling={client_ceiling} unraised (the bug)"
+            effective_prefix_bits_floored(advertised, 24, floor_here),
+            Ok(24),
+            "a floor under the ceiling must still negotiate normally"
         );
     }
 
@@ -5989,8 +7316,9 @@ mod tests {
         );
         let prefix_bits = effective_prefix_bits_floored(advertised, client_ceiling, new_floor);
         assert_eq!(
-            prefix_bits, client_ceiling,
-            "blake3 query uses raw client_ceiling={client_ceiling} — not raised by sha256 floor"
+            prefix_bits,
+            Ok(client_ceiling),
+            "blake3 query uses raw client_ceiling={client_ceiling} — untouched by the sha256 floor"
         );
     }
 }

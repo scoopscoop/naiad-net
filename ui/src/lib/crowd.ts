@@ -21,14 +21,36 @@ export function bitsForCrowd(count: number, desiredCrowd: number): number {
 export function crowdForBits(count: number, bits: number): number {
   return Math.max(1, Math.round(count / 2 ** bits));
 }
-export function effectiveBits(
+/**
+ * The width the client will actually emit, in prefix bits. The ceiling is a
+ * bound on the client's *own* emitted precision that no repo can influence
+ * (ADR 0001 §8) — a repo advertising a finer bucket than the ceiling allows
+ * still only ever gets the ceiling's width. There used to be a third
+ * `floor` parameter here (the repo's advertised `min_query_bits`) that could
+ * push the result *above* the ceiling when the repo demanded a finer query
+ * than the ceiling permits; that let a malicious repo advertise a 256-bit
+ * floor and force the client to hand over the exact hash (#300). The floor
+ * no longer has any say over the emitted width — see `pullBlockedByFloor`
+ * for what happens when a repo's floor is finer than the ceiling allows.
+ */
+export function effectiveBits(advertised: number | null | undefined, ceiling: number): number {
+  return advertised == null ? ceiling : Math.min(advertised, ceiling);
+}
+
+/**
+ * True when a repo's floor refuses every width the ceiling would allow us to
+ * send — i.e. the repo requires a query finer than we're willing to reveal,
+ * so no request can go out at all. Per ADR 0001 §8 the ceiling is absolute:
+ * when this is true the fix is not to widen the request but for the user to
+ * explicitly raise the per-repo ceiling (accepting more exposure to this one
+ * repo), never to let the floor do it silently (#300).
+ */
+export function pullBlockedByFloor(
   advertised: number | null | undefined,
   ceiling: number,
   floor?: number | null,
-): number {
-  const capped = advertised == null ? ceiling : Math.min(advertised, ceiling);
-  const floored = floor == null ? capped : Math.max(capped, floor);
-  return advertised == null ? floored : Math.min(advertised, floored);
+): boolean {
+  return floor != null && floor > effectiveBits(advertised, ceiling);
 }
 export function softCapBits(count: number): number {
   return bitsForCrowd(count, CROWD_FLOOR);

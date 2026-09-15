@@ -92,6 +92,23 @@ describe('api client', () => {
     await expect(api.search('*bad')).rejects.toThrow('bad query: unexpected token');
   });
 
+  it('carries the HTTP status on the thrown error (#311)', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('unsupported system predicate: bogus', { status: 400 }),
+    );
+    const err = await api.search('system:bogus').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(api.ApiError);
+    expect((err as InstanceType<typeof api.ApiError>).status).toBe(400);
+    expect((err as Error).message).toBe('unsupported system predicate: bogus');
+  });
+
+  it('falls back to generic text when the error body is empty, keeping the status', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 500 }));
+    const err = await api.search('x').catch((e: unknown) => e);
+    expect((err as InstanceType<typeof api.ApiError>).status).toBe(500);
+    expect((err as Error).message).toBe("The daemon didn't respond as expected. Try again.");
+  });
+
   it('builds thumb and file URLs from a hash', () => {
     expect(api.thumbUrl('abc')).toBe('/thumb/abc');
     expect(api.fileUrl('abc')).toBe('/file/abc');
@@ -227,6 +244,71 @@ describe('api client', () => {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ key: 'size', direction: 'desc' }),
+    });
+  });
+
+  it('getRailView GETs the persisted rail view', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(jsonResponse({ width: 220, collapsed: { saved: false, browse: true, namespaces: false } }));
+    const view = await api.getRailView();
+    expect(fetchMock).toHaveBeenCalledWith('/api/view/rail');
+    expect(view).toEqual({ width: 220, collapsed: { saved: false, browse: true, namespaces: false } });
+  });
+
+  it('setRailView POSTs the rail view', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    await api.setRailView({ width: 200, collapsed: { saved: true, browse: false, namespaces: false } });
+    expect(fetchMock).toHaveBeenCalledWith('/api/view/rail', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ width: 200, collapsed: { saved: true, browse: false, namespaces: false } }),
+    });
+  });
+
+  it('listSavedSearches GETs /api/saved-searches', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(jsonResponse([{ id: 1, name: 'Samus', query: 'character:samus' }]));
+    const list = await api.listSavedSearches();
+    expect(fetchMock).toHaveBeenCalledWith('/api/saved-searches');
+    expect(list).toHaveLength(1);
+    expect(list[0].name).toBe('Samus');
+    expect(list[0].id).toBe(1);
+  });
+
+  it('createSavedSearch POSTs to /api/saved-searches', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(jsonResponse({ id: 2, name: 'Link', query: 'character:link' }));
+    const created = await api.createSavedSearch('Link', 'character:link');
+    expect(fetchMock).toHaveBeenCalledWith('/api/saved-searches', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Link', query: 'character:link' }),
+    });
+    expect(created.id).toBe(2);
+  });
+
+  it('deleteSavedSearch DELETEs /api/saved-searches?id=<n>', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    await api.deleteSavedSearch(3);
+    expect(fetchMock).toHaveBeenCalledWith('/api/saved-searches?id=3', { method: 'DELETE' });
+  });
+
+  it('reorderSavedSearches POSTs ids to /api/saved-searches/reorder', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    await api.reorderSavedSearches([3, 1, 2]);
+    expect(fetchMock).toHaveBeenCalledWith('/api/saved-searches/reorder', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids: [3, 1, 2] }),
     });
   });
 
@@ -471,8 +553,43 @@ describe('scanStream', () => {
     api.scanStream('/x', { onSummary: vi.fn(), onError });
     const es = FakeEventSource.last!;
     es.emit('error', '');
-    expect(onError).toHaveBeenCalledWith('scan connection lost');
+    expect(onError).toHaveBeenCalledWith('Lost the connection to the daemon. Try again.');
     expect(es.closed).toBe(true);
+  });
+});
+
+describe('sourceImportStream', () => {
+  class FakeEventSource {
+    static last: FakeEventSource | undefined;
+    url: string;
+    listeners: Record<string, (e: MessageEvent) => void> = {};
+    closed = false;
+    constructor(url: string) {
+      this.url = url;
+      FakeEventSource.last = this;
+    }
+    addEventListener(type: string, fn: (e: MessageEvent) => void) {
+      this.listeners[type] = fn;
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  beforeEach(() => {
+    (globalThis as unknown as Record<string, unknown>).EventSource = FakeEventSource;
+  });
+
+  it('opens the full-import URL (library_only=false) when told libraryOnly is false', () => {
+    api.sourceImportStream('hydrus', { onSummary: vi.fn(), onError: vi.fn() }, false);
+    const es = FakeEventSource.last!;
+    expect(es.url).toContain('library_only=false');
+  });
+
+  it('defaults to the library-scoped import (library_only=true) when libraryOnly is omitted', () => {
+    api.sourceImportStream('hydrus', { onSummary: vi.fn(), onError: vi.fn() });
+    const es = FakeEventSource.last!;
+    expect(es.url).toContain('library_only=true');
   });
 });
 
@@ -1098,5 +1215,57 @@ describe('tagSessionStream', () => {
     const body2 = (fetchMock.mock.calls[1][1] as RequestInit).body;
     expect(body1).toBe(JSON.stringify({ plugin_id: 'plug-1', session_id: 9 }));
     expect(body2).toBe(body1); // identical string reused, not re-serialized differently
+  });
+});
+
+describe('getFacetCounts', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('GETs /api/facets/counts without year parameter', async () => {
+    const payload = {
+      type: { image: 42, animation: 7, video: 0 },
+      imported: { last_7_days: 10, last_30_days: 25, this_year: 100 },
+      created: { last_7_days: 8, last_30_days: 20, this_year: 90 },
+      modified: { last_7_days: 5, last_30_days: 15, this_year: 80 },
+    };
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    const counts = await api.getFacetCounts();
+    expect(fetchMock).toHaveBeenCalledWith('/api/facets/counts');
+    expect(counts.type.image).toBe(42);
+    expect(counts.type.animation).toBe(7);
+    expect(counts.type.video).toBe(0);
+    expect(counts.imported.last_7_days).toBe(10);
+    expect(counts.imported.this_year).toBe(100);
+    expect(counts.created.last_30_days).toBe(20);
+    expect(counts.modified.last_7_days).toBe(5);
+  });
+
+  it('GETs /api/facets/counts?year=YYYY when year is provided', async () => {
+    const payload = {
+      type: { image: 1, animation: 0, video: 0 },
+      imported: { last_7_days: 1, last_30_days: 1, this_year: 1 },
+      created: { last_7_days: 0, last_30_days: 0, this_year: 0 },
+      modified: { last_7_days: 0, last_30_days: 0, this_year: 0 },
+    };
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    const counts = await api.getFacetCounts(2026);
+    expect(fetchMock).toHaveBeenCalledWith('/api/facets/counts?year=2026');
+    expect(counts.imported.this_year).toBe(1);
   });
 });

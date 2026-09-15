@@ -4,7 +4,16 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/svelte';
 import ActivityIndicator from './ActivityIndicator.svelte';
 import { activity } from '../lib/activity.svelte';
 import { catchup } from '../lib/catchup.svelte';
+import { sendTaskbarProgress } from '../lib/taskbar';
 import * as api from '../lib/api';
+
+// Only `sendTaskbarProgress` (the Tauri IPC leg) is mocked — `createTaskbarSink`
+// and `taskbarProgress` stay real so the test exercises the actual throttling
+// and derivation, matching how #281's other unit tests treat this module.
+vi.mock('../lib/taskbar', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../lib/taskbar')>();
+  return { ...actual, sendTaskbarProgress: vi.fn() };
+});
 
 vi.mock('../lib/api', () => ({
   health: vi.fn(),
@@ -24,7 +33,7 @@ vi.mock('../lib/api', () => ({
 }));
 
 beforeEach(() => {
-  vi.mocked(api.health).mockResolvedValue({ ok: true, watch: null, scan: null, warmup: null });
+  vi.mocked(api.health).mockResolvedValue({ ok: true, watch: null, scan: null, warmup: null, relations: null });
   // jsdom lacks matchMedia. Stub it so reduceMotion=true → fadeMs=0. Svelte's
   // transition animate() fast-paths for 0-duration by calling on_finish()
   // synchronously without touching element.animate (also absent in jsdom).
@@ -42,7 +51,10 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const dot = () => screen.getByRole('button', { name: /daemon/i });
+// The dot's accessible name (aria-label) says "daemon" for the offline/idle
+// states but "background service" for error/warning (copy audit, 2026-09) —
+// match either so the locator works across every health state.
+const dot = () => screen.getByRole('button', { name: /daemon|background service/i });
 
 describe('ActivityIndicator', () => {
   it('reports idle when the daemon is healthy and nothing is running', async () => {
@@ -51,7 +63,7 @@ describe('ActivityIndicator', () => {
   });
 
   it('offline outranks a store error', async () => {
-    vi.mocked(api.health).mockResolvedValue({ ok: false, watch: null, scan: null, warmup: null });
+    vi.mocked(api.health).mockResolvedValue({ ok: false, watch: null, scan: null, warmup: null, relations: null });
     activity.begin({ label: 'Scan', kind: 'scan' }).fail('bad');
     render(ActivityIndicator);
     await waitFor(() => expect(dot().getAttribute('data-state')).toBe('offline'));
@@ -67,7 +79,7 @@ describe('ActivityIndicator', () => {
     // The channels are independent (#133): the failure does not hide the fact
     // that the import is still running.
     expect(dot().hasAttribute('data-busy')).toBe(true);
-    expect(dot().getAttribute('aria-label')).toMatch(/failed, working/i);
+    expect(dot().getAttribute('aria-label')).toMatch(/failed.*still working/i);
   });
 
   it('a terminal status decays to idle after the linger window', async () => {
@@ -94,15 +106,18 @@ describe('ActivityIndicator', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(dot().getAttribute('data-state')).toBe('error');
 
+    // Errors do not linger out (#291) — past the old 6s window the dot is
+    // still red.
     await vi.advanceTimersByTimeAsync(6000);
     await tick();
-    expect(dot().getAttribute('data-state')).toBe('idle');
+    expect(dot().getAttribute('data-state')).toBe('error');
 
     // The errored entry is still in the store — a different kind does not evict
-    // it. The new run shows on the ring; the dot stays at its lingered-out idle.
+    // it. The new run shows on the ring; the dot stays red for the still-latched
+    // error.
     activity.begin({ label: 'Import', kind: 'import' });
     await tick();
-    expect(dot().getAttribute('data-state')).toBe('idle');
+    expect(dot().getAttribute('data-state')).toBe('error');
     expect(dot().hasAttribute('data-busy')).toBe(true);
   });
 
@@ -111,13 +126,45 @@ describe('ActivityIndicator', () => {
     activity.begin({ label: 'Scan', kind: 'scan' }).fail('bad');
     render(ActivityIndicator);
 
+    // Errors do not linger out (#291) — still red past the old 6s window.
     await vi.advanceTimersByTimeAsync(6000);
     await tick();
-    expect(dot().getAttribute('data-state')).toBe('idle');
+    expect(dot().getAttribute('data-state')).toBe('error');
 
     activity.begin({ label: 'Import', kind: 'import' }).fail('worse');
     await tick();
     expect(dot().getAttribute('data-state')).toBe('error');
+  });
+
+  it('an error keeps the dot red past the linger window until it is dismissed', async () => {
+    vi.useFakeTimers();
+    const job = activity.begin({ label: 'Scan', kind: 'scan' });
+    job.fail('bad');
+    render(ActivityIndicator);
+
+    await vi.advanceTimersByTimeAsync(6000);
+    await tick();
+    expect(dot().getAttribute('data-state')).toBe('error');
+
+    activity.dismiss(job.id);
+    await tick();
+    expect(dot().getAttribute('data-state')).toBe('idle');
+  });
+
+  it('re-running the failed kind clears the error dot', async () => {
+    vi.useFakeTimers();
+    activity.begin({ label: 'Scan', kind: 'scan' }).fail('bad');
+    render(ActivityIndicator);
+
+    await vi.advanceTimersByTimeAsync(6000);
+    await tick();
+    expect(dot().getAttribute('data-state')).toBe('error');
+
+    // Terminal-replacement: begin() of the same kind evicts the failed entry.
+    activity.begin({ label: 'Scan', kind: 'scan' });
+    await tick();
+    expect(dot().getAttribute('data-state')).toBe('idle');
+    expect(dot().hasAttribute('data-busy')).toBe(true);
   });
 
   // The two-channel pip (#133): the dot's color is health, the ring is
@@ -144,11 +191,13 @@ describe('ActivityIndicator', () => {
     render(ActivityIndicator);
     await waitFor(() => expect(dot().getAttribute('data-state')).toBe('warning'));
     expect(dot().hasAttribute('data-busy')).toBe(true);
-    expect(dot().getAttribute('aria-label')).toBe('daemon ok, an activity warned, working');
+    expect(dot().getAttribute('aria-label')).toBe(
+      'background service ok, something needs attention. Open the panel for details. Still working.',
+    );
   });
 
   it('never rings while offline, even with a running entry in the store', async () => {
-    vi.mocked(api.health).mockResolvedValue({ ok: false, watch: null, scan: null, warmup: null });
+    vi.mocked(api.health).mockResolvedValue({ ok: false, watch: null, scan: null, warmup: null, relations: null });
     activity.begin({ label: 'Import', kind: 'import' });
     render(ActivityIndicator);
     await waitFor(() => expect(dot().getAttribute('data-state')).toBe('offline'));
@@ -240,8 +289,10 @@ describe('ActivityIndicator', () => {
     render(ActivityIndicator);
     await fireEvent.click(dot());
     const dismissBtn = screen.getByLabelText('dismiss Library scan');
+    dismissBtn.focus();
     await fireEvent.keyDown(dismissBtn, { key: 'Escape' });
     expect(screen.queryByRole('region', { name: /activity/i })).toBeNull();
+    expect(document.activeElement).toBe(dot());
   });
 
   it('opens a watch-register job from health and completes it on success', async () => {
@@ -252,19 +303,21 @@ describe('ActivityIndicator', () => {
         watch: { total: 2, done: 1, current: 'D:/img/newstuff', failed: [], complete: false },
         scan: null,
         warmup: null,
+        relations: null,
       })
       .mockResolvedValue({
         ok: true,
         watch: { total: 2, done: 2, current: null, failed: [], complete: true },
         scan: null,
         warmup: null,
+        relations: null,
       });
 
     render(ActivityIndicator);
     await vi.advanceTimersByTimeAsync(0); // first poll → job begins
     const running = activity.activities.find((a) => a.kind === 'watch-register');
     expect(running?.status).toBe('running');
-    expect(running?.detail).toContain('root 1/2');
+    expect(running?.detail).toContain('folder 1/2');
     expect(running?.announce).toBeUndefined(); // panel-only
 
     await vi.advanceTimersByTimeAsync(5000); // second poll → complete
@@ -280,6 +333,7 @@ describe('ActivityIndicator', () => {
         watch: { total: 1, done: 0, current: 'E:/gone', failed: [], complete: false },
         scan: null,
         warmup: null,
+        relations: null,
       })
       .mockResolvedValue({
         ok: true,
@@ -292,6 +346,7 @@ describe('ActivityIndicator', () => {
         },
         scan: null,
         warmup: null,
+        relations: null,
       });
 
     render(ActivityIndicator);
@@ -300,6 +355,76 @@ describe('ActivityIndicator', () => {
     const job = activity.activities.find((a) => a.kind === 'watch-register');
     expect(job?.status).toBe('warning');
     expect(job?.message).toContain('gone');
+  });
+
+  // #313: a missing drive fails registration in well under one poll interval, so
+  // the very first health poll can carry `complete: true` with failures already
+  // in it. The early "already finished, nothing to show" return used to swallow
+  // that permanently — the warning could never appear on any later poll either,
+  // because the settled latch was set on the way out.
+  it('surfaces a watch registration that failed before the first poll', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.health).mockResolvedValue({
+      ok: true,
+      watch: {
+        total: 1,
+        done: 0,
+        current: null,
+        failed: [{ path: 'E:/gone', error: 'path not found' }],
+        complete: true,
+      },
+      scan: null,
+      warmup: null,
+      relations: null,
+    });
+
+    render(ActivityIndicator);
+    await vi.advanceTimersByTimeAsync(0);
+    const job = activity.activities.find((a) => a.kind === 'watch-register');
+    expect(job?.status).toBe('warning');
+    expect(job?.message).toContain('gone');
+    expect(job?.detail).toContain('0/1');
+    await waitFor(() => expect(dot().getAttribute('data-state')).toBe('warning'));
+  });
+
+  it('does not repeat a first-poll watch failure on later polls', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.health).mockResolvedValue({
+      ok: true,
+      watch: {
+        total: 2,
+        done: 1,
+        current: null,
+        failed: [{ path: 'E:/gone', error: 'path not found' }],
+        complete: true,
+      },
+      scan: null,
+      warmup: null,
+      relations: null,
+    });
+
+    render(ActivityIndicator);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(5000);
+    await vi.advanceTimersByTimeAsync(5000);
+    const jobs = activity.activities.filter((a) => a.kind === 'watch-register');
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0].status).toBe('warning');
+  });
+
+  it('stays quiet for a watch registration that succeeded before the first poll', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.health).mockResolvedValue({
+      ok: true,
+      watch: { total: 2, done: 2, current: null, failed: [], complete: true },
+      scan: null,
+      warmup: null,
+      relations: null,
+    });
+    render(ActivityIndicator);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(activity.activities.find((a) => a.kind === 'watch-register')).toBeUndefined();
   });
 
   it('shows a toast for an announced running job', async () => {
@@ -344,6 +469,7 @@ describe('ActivityIndicator', () => {
         watch: { total: 1, done: 0, current: 'D:/a', failed: [], complete: false },
         scan: null,
         warmup: null,
+        relations: null,
       })
       // Poll 2: watch run completes; latch is set.
       .mockResolvedValueOnce({
@@ -351,15 +477,17 @@ describe('ActivityIndicator', () => {
         watch: { total: 1, done: 1, current: null, failed: [], complete: true },
         scan: null,
         warmup: null,
+        relations: null,
       })
       // Poll 3: daemon offline; latch must be cleared.
-      .mockResolvedValueOnce({ ok: false, watch: null, scan: null, warmup: null })
+      .mockResolvedValueOnce({ ok: false, watch: null, scan: null, warmup: null, relations: null })
       // Poll 4: daemon back with a fresh in-progress watch run.
       .mockResolvedValue({
         ok: true,
         watch: { total: 1, done: 0, current: 'D:/b', failed: [], complete: false },
         scan: null,
         warmup: null,
+        relations: null,
       });
 
     render(ActivityIndicator);
@@ -415,6 +543,7 @@ describe('ActivityIndicator', () => {
           complete: false,
         },
         warmup: null,
+        relations: null,
       })
       .mockResolvedValue({
         ok: true,
@@ -429,6 +558,7 @@ describe('ActivityIndicator', () => {
           complete: true,
         },
         warmup: null,
+        relations: null,
       });
 
     render(ActivityIndicator);
@@ -466,6 +596,7 @@ describe('ActivityIndicator', () => {
           complete: false,
         },
         warmup: null,
+        relations: null,
       })
       .mockResolvedValue({
         ok: true,
@@ -480,6 +611,7 @@ describe('ActivityIndicator', () => {
           complete: true,
         },
         warmup: null,
+        relations: null,
       });
 
     render(ActivityIndicator);
@@ -505,10 +637,69 @@ describe('ActivityIndicator', () => {
         complete: true,
       },
       warmup: null,
+      relations: null,
     });
     render(ActivityIndicator);
     await vi.advanceTimersByTimeAsync(0);
     expect(activity.activities.find((a) => a.kind === 'catchup-scan')).toBeUndefined();
+  });
+
+  // #313: the success counterpart above stays quiet, but a scan that finished
+  // with errors before the first poll must still be reported — it is the only
+  // notice the user gets that part of the library did not make it in.
+  it('surfaces scan errors that completed before the first poll', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.health).mockResolvedValue({
+      ok: true,
+      watch: null,
+      scan: {
+        running: false,
+        imported: 95000,
+        errors: 17,
+        roots_total: 1,
+        roots_done: 1,
+        current: null,
+        complete: true,
+      },
+      warmup: null,
+      relations: null,
+    });
+
+    render(ActivityIndicator);
+    await vi.advanceTimersByTimeAsync(0);
+    const job = activity.activities.find((a) => a.kind === 'catchup-scan');
+    expect(job?.status).toBe('warning');
+    expect(job?.message).toContain('17');
+    expect(job?.detail).toContain('95,000 files');
+    expect(job?.announce).toBe(true);
+    await waitFor(() => expect(dot().getAttribute('data-state')).toBe('warning'));
+  });
+
+  it('does not repeat a first-poll scan error on later polls', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.health).mockResolvedValue({
+      ok: true,
+      watch: null,
+      scan: {
+        running: false,
+        imported: 95000,
+        errors: 17,
+        roots_total: 1,
+        roots_done: 1,
+        current: null,
+        complete: true,
+      },
+      warmup: null,
+      relations: null,
+    });
+
+    render(ActivityIndicator);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(5000);
+    await vi.advanceTimersByTimeAsync(5000);
+    const jobs = activity.activities.filter((a) => a.kind === 'catchup-scan');
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0].status).toBe('warning');
   });
 
   it('shows nothing for a default never-run scan', async () => {
@@ -518,6 +709,7 @@ describe('ActivityIndicator', () => {
       watch: null,
       scan: idleScan,
       warmup: null,
+      relations: null,
     });
     render(ActivityIndicator);
     await vi.advanceTimersByTimeAsync(0);
@@ -536,8 +728,8 @@ describe('ActivityIndicator', () => {
       complete: false,
     };
     vi.mocked(api.health)
-      .mockResolvedValueOnce({ ok: true, watch: null, scan: runningScan, warmup: null })
-      .mockResolvedValue({ ok: false, watch: null, scan: null, warmup: null });
+      .mockResolvedValueOnce({ ok: true, watch: null, scan: runningScan, warmup: null, relations: null })
+      .mockResolvedValue({ ok: false, watch: null, scan: null, warmup: null, relations: null });
 
     render(ActivityIndicator);
     await vi.advanceTimersByTimeAsync(0);
@@ -555,19 +747,22 @@ describe('ActivityIndicator', () => {
         watch: null,
         scan: { running: true, imported: 10, errors: 0, roots_total: 1, roots_done: 0, current: 'D:/a', complete: false },
         warmup: null,
+        relations: null,
       })
       .mockResolvedValueOnce({
         ok: true,
         watch: null,
         scan: { running: false, imported: 20, errors: 0, roots_total: 1, roots_done: 1, current: null, complete: true },
         warmup: null,
+        relations: null,
       })
-      .mockResolvedValueOnce({ ok: false, watch: null, scan: null, warmup: null })
+      .mockResolvedValueOnce({ ok: false, watch: null, scan: null, warmup: null, relations: null })
       .mockResolvedValue({
         ok: true,
         watch: null,
         scan: { running: true, imported: 5, errors: 0, roots_total: 1, roots_done: 0, current: 'D:/b', complete: false },
         warmup: null,
+        relations: null,
       });
 
     render(ActivityIndicator);
@@ -607,6 +802,7 @@ describe('ActivityIndicator', () => {
       watch: null,
       scan: deferredScan,
       warmup: warming('graph'),
+      relations: null,
     });
 
     render(ActivityIndicator);
@@ -621,7 +817,7 @@ describe('ActivityIndicator', () => {
     // no progress bar — it has not started yet.
     const scan = activity.activities.find((a) => a.kind === 'catchup-scan');
     expect(scan?.status).toBe('running');
-    expect(scan?.detail).toBe('waiting for cache warmup');
+    expect(scan?.detail).toBe('waiting for the library to finish loading');
     expect(scan?.queued).toBe(true);
 
     // Both running → the ring spins around a healthy dot instead of sitting
@@ -639,14 +835,16 @@ describe('ActivityIndicator', () => {
         watch: null,
         scan: deferredScan,
         warmup: warming('graph'),
+        relations: null,
       })
       .mockResolvedValueOnce({
         ok: true,
         watch: null,
         scan: deferredScan,
         warmup: warming('completion'),
+        relations: null,
       })
-      .mockResolvedValue({ ok: true, watch: null, scan: deferredScan, warmup: warm });
+      .mockResolvedValue({ ok: true, watch: null, scan: deferredScan, warmup: warm, relations: null });
 
     render(ActivityIndicator);
     await vi.advanceTimersByTimeAsync(0);
@@ -657,7 +855,7 @@ describe('ActivityIndicator', () => {
     // While warming the poll runs at the startup cadence, not the 5s one.
     await vi.advanceTimersByTimeAsync(2000);
     expect(activity.activities.find((a) => a.kind === 'warmup')?.detail).toBe(
-      'warming tag completion',
+      'preparing tag suggestions',
     );
 
     await vi.advanceTimersByTimeAsync(2000);
@@ -673,6 +871,7 @@ describe('ActivityIndicator', () => {
       watch: null,
       scan: idleScan,
       warmup: warm,
+      relations: null,
     });
     render(ActivityIndicator);
     await vi.advanceTimersByTimeAsync(0);
@@ -686,6 +885,7 @@ describe('ActivityIndicator', () => {
       watch: null,
       scan: idleScan,
       warmup: { phase: 'idle', complete: true },
+      relations: null,
     });
     render(ActivityIndicator);
     await vi.advanceTimersByTimeAsync(0);
@@ -700,18 +900,21 @@ describe('ActivityIndicator', () => {
         watch: null,
         scan: deferredScan,
         warmup: warming('graph'),
+        relations: null,
       })
       .mockResolvedValueOnce({
         ok: true,
         watch: null,
         scan: { ...deferredScan, imported: 1000, roots_total: 1, current: 'D:/img/newstuff' },
         warmup: warm,
+        relations: null,
       })
       .mockResolvedValue({
         ok: true,
         watch: null,
         scan: { ...deferredScan, imported: 6000, roots_total: 1, current: 'D:/img/newstuff' },
         warmup: warm,
+        relations: null,
       });
 
     render(ActivityIndicator);
@@ -739,7 +942,7 @@ describe('ActivityIndicator', () => {
     // test asserts the threshold, not a particular number of polls.
     vi.mocked(api.health).mockImplementation(async () =>
       Date.now() - t0 < 11_000
-        ? { ok: true, watch: null, scan: deferredScan, warmup: warming('graph') }
+        ? { ok: true, watch: null, scan: deferredScan, warmup: warming('graph'), relations: null }
         : {
             ok: true,
             watch: null,
@@ -753,6 +956,7 @@ describe('ActivityIndicator', () => {
               complete: true,
             },
             warmup: warm,
+            relations: null,
           },
     );
 
@@ -772,7 +976,7 @@ describe('ActivityIndicator', () => {
     const t0 = Date.now();
     vi.mocked(api.health).mockImplementation(async () =>
       Date.now() - t0 < 2000
-        ? { ok: true, watch: null, scan: deferredScan, warmup: warming('graph') }
+        ? { ok: true, watch: null, scan: deferredScan, warmup: warming('graph'), relations: null }
         : {
             ok: true,
             watch: null,
@@ -786,6 +990,7 @@ describe('ActivityIndicator', () => {
               complete: true,
             },
             warmup: warm,
+            relations: null,
           },
     );
 
@@ -808,12 +1013,14 @@ describe('ActivityIndicator', () => {
         watch: null,
         scan: deferredScan,
         warmup: { phase: 'queued', complete: false },
+        relations: null,
       })
       .mockResolvedValue({
         ok: true,
         watch: null,
         scan: deferredScan,
         warmup: warming('graph'),
+        relations: null,
       });
 
     render(ActivityIndicator);
@@ -836,6 +1043,7 @@ describe('ActivityIndicator', () => {
       watch: null,
       scan: { ...deferredScan, roots_total: 1, current: 'D:/img/newstuff' },
       warmup: warming('completion'),
+      relations: null,
     });
 
     render(ActivityIndicator);
@@ -851,7 +1059,7 @@ describe('ActivityIndicator', () => {
     const t0 = Date.now();
     vi.mocked(api.health).mockImplementation(async () =>
       Date.now() - t0 < 11_000
-        ? { ok: true, watch: null, scan: deferredScan, warmup: warming('graph') }
+        ? { ok: true, watch: null, scan: deferredScan, warmup: warming('graph'), relations: null }
         : {
             ok: true,
             watch: null,
@@ -865,6 +1073,7 @@ describe('ActivityIndicator', () => {
               complete: true,
             },
             warmup: warm,
+            relations: null,
           },
     );
 
@@ -907,6 +1116,7 @@ describe('ActivityIndicator', () => {
         watch: null,
         scan: { ...deferredScan, imported: 10, roots_total: 1 },
         warmup: warm,
+        relations: null,
       })
       .mockResolvedValue({
         ok: true,
@@ -921,6 +1131,7 @@ describe('ActivityIndicator', () => {
           complete: true,
         },
         warmup: warm,
+        relations: null,
       });
 
     render(ActivityIndicator);
@@ -962,5 +1173,327 @@ describe('ActivityIndicator', () => {
 
     // The old catchup job should NOT re-show its toast — its grace already ran.
     expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  // ---- mid-session relation rebuild visibility ----------------------------
+  // See the `relationJob` comment in ActivityIndicator.svelte: an inline graph
+  // rebuild after a tag write is reported via /api/health and shown as an
+  // announced job (toast + panel row).
+
+  const rebuilding = (phase: 'graph' | 'completion', elapsed_ms = 0) =>
+    ({ rebuilding: true, phase, elapsed_ms }) as const;
+  const relationsIdle = { rebuilding: false, phase: 'idle', elapsed_ms: 0 } as const;
+
+  it('announces a relation rebuild while it runs, then settles it', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.health)
+      .mockResolvedValueOnce({
+        ok: true,
+        watch: null,
+        scan: null,
+        warmup: warm,
+        relations: rebuilding('graph', 12_000),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        watch: null,
+        scan: null,
+        warmup: warm,
+        relations: rebuilding('completion', 94_000),
+      })
+      .mockResolvedValue({ ok: true, watch: null, scan: null, warmup: warm, relations: relationsIdle });
+
+    render(ActivityIndicator);
+    await vi.advanceTimersByTimeAsync(0);
+    const job = activity.activities.find((a) => a.kind === 'relation-rebuild');
+    expect(job?.status).toBe('running');
+    expect(job?.label).toBe('Rebuilding tag relations');
+    expect(job?.detail).toBe('building tag relations · 12s');
+    expect(job?.announce).toBe(true);
+    await tick();
+    expect(screen.getByRole('status')).toBeTruthy();
+    expect(screen.getByText('Rebuilding tag relations')).toBeTruthy();
+
+    // A rebuild polls at the fast cadence, like the warmup.
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(activity.activities.find((a) => a.kind === 'relation-rebuild')?.detail).toBe(
+      'preparing tag suggestions · 1m 34s',
+    );
+
+    await vi.advanceTimersByTimeAsync(2000);
+    const done = activity.activities.find((a) => a.kind === 'relation-rebuild');
+    expect(done?.status).toBe('success');
+    expect(done?.detail).toBe('ready');
+  });
+
+  it('keeps a running rebuild job when the warmup row appears mid-build', async () => {
+    vi.useFakeTimers();
+    // Cold start: the first search enters the inline build while the warmup is
+    // still parked; ~10s later the warmup task wakes, reports `graph`, and
+    // blocks on the same store lock. The job must ride it out — not settle as
+    // "ready" with a minute to go and then re-announce as a second toast.
+    vi.mocked(api.health)
+      .mockResolvedValueOnce({
+        ok: true,
+        watch: null,
+        scan: null,
+        warmup: { phase: 'queued', complete: false },
+        relations: rebuilding('graph', 5_000),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        watch: null,
+        scan: null,
+        warmup: warming('graph'),
+        relations: rebuilding('graph', 7_000),
+      })
+      .mockResolvedValue({ ok: true, watch: null, scan: null, warmup: warm, relations: relationsIdle });
+    render(ActivityIndicator);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(activity.activities.find((a) => a.kind === 'relation-rebuild')?.status).toBe('running');
+
+    await vi.advanceTimersByTimeAsync(2000);
+    const jobs = activity.activities.filter((a) => a.kind === 'relation-rebuild');
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0].status).toBe('running');
+    expect(jobs[0].detail).toBe('building tag relations · 7s');
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(activity.activities.filter((a) => a.kind === 'relation-rebuild')).toHaveLength(1);
+    expect(activity.activities.find((a) => a.kind === 'relation-rebuild')?.status).toBe('success');
+  });
+
+  it('starts panel-only under the announce threshold and promotes to a toast later', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.health)
+      .mockResolvedValueOnce({
+        ok: true,
+        watch: null,
+        scan: null,
+        warmup: warm,
+        relations: rebuilding('graph', 200),
+      })
+      .mockResolvedValue({
+        ok: true,
+        watch: null,
+        scan: null,
+        warmup: warm,
+        relations: rebuilding('graph', 2_200),
+      });
+    render(ActivityIndicator);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(activity.activities.find((a) => a.kind === 'relation-rebuild')?.announce).toBe(false);
+    await tick();
+    expect(screen.queryByRole('status')).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(activity.activities.find((a) => a.kind === 'relation-rebuild')?.announce).toBe(true);
+    await tick();
+    expect(screen.getByRole('status')).toBeTruthy();
+  });
+
+  it('shows no rebuild job while the startup warmup still owns the graph build', async () => {
+    vi.useFakeTimers();
+    // The warmup's own build sets the same rebuild flag; "Preparing library"
+    // already covers it, so a second job would be a duplicate.
+    vi.mocked(api.health).mockResolvedValue({
+      ok: true,
+      watch: null,
+      scan: null,
+      warmup: warming('graph'),
+      relations: rebuilding('graph'),
+    });
+    render(ActivityIndicator);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(activity.activities.find((a) => a.kind === 'warmup')).toBeTruthy();
+    expect(activity.activities.find((a) => a.kind === 'relation-rebuild')).toBeUndefined();
+  });
+
+  it('shows the rebuild job while the warmup is merely parked (queued)', async () => {
+    vi.useFakeTimers();
+    // A queued warmup renders no row of its own, so nothing else covers the
+    // rebuild — suppressing here would recreate the hung-search blind spot.
+    vi.mocked(api.health).mockResolvedValue({
+      ok: true,
+      watch: null,
+      scan: null,
+      warmup: { phase: 'queued', complete: false },
+      relations: rebuilding('graph', 3_000),
+    });
+    render(ActivityIndicator);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(activity.activities.find((a) => a.kind === 'warmup')).toBeUndefined();
+    expect(activity.activities.find((a) => a.kind === 'relation-rebuild')?.detail).toBe(
+      'building tag relations · 3s',
+    );
+  });
+
+  it('shows no rebuild job from a daemon that predates the field', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.health).mockResolvedValue({
+      ok: true,
+      watch: null,
+      scan: null,
+      warmup: warm,
+      relations: null,
+    });
+    render(ActivityIndicator);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(activity.activities.find((a) => a.kind === 'relation-rebuild')).toBeUndefined();
+  });
+
+  it('fails the rebuild job when the daemon goes away mid-rebuild', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.health)
+      .mockResolvedValueOnce({
+        ok: true,
+        watch: null,
+        scan: null,
+        warmup: warm,
+        relations: rebuilding('graph'),
+      })
+      .mockResolvedValue({ ok: false, watch: null, scan: null, warmup: null, relations: null });
+    render(ActivityIndicator);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(2000);
+    const job = activity.activities.find((a) => a.kind === 'relation-rebuild');
+    expect(job?.status).toBe('error');
+    expect(job?.message).toContain('lost contact');
+  });
+
+  // ---- OS taskbar sink hook-up (#281) --------------------------------
+  // Pure derivation/throttling are unit-tested in taskbar.test.ts; this just
+  // proves the component actually wires `activity.activities` into the sink.
+  it('drives the taskbar sink: indeterminate while a job runs, none once it settles', async () => {
+    vi.useFakeTimers();
+    render(ActivityIndicator);
+    await vi.advanceTimersByTimeAsync(0); // flush the initial health() poll + mount effect
+
+    const job = activity.begin({ label: 'Import', kind: 'import' });
+    await tick();
+    await vi.advanceTimersByTimeAsync(250); // past the sink's 200ms throttle
+    expect(vi.mocked(sendTaskbarProgress)).toHaveBeenCalledWith({
+      state: 'indeterminate',
+      fraction: null,
+    });
+
+    job.succeed();
+    await tick();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(vi.mocked(sendTaskbarProgress)).toHaveBeenLastCalledWith({
+      state: 'none',
+      fraction: null,
+    });
+  });
+
+  // ---- durable-session resume row labeling (#291) --------------------------
+  // resumeWorking used to be one global boolean: clicking resume on one row
+  // disabled every row's buttons but never told the clicked row apart from
+  // the rest, so the user got no feedback that their click landed.
+
+  const resumeSession = (id: number, label: string) => ({
+    session_id: id,
+    label,
+    file_count: 2,
+    plugin_ids: ['p'],
+    status: 'active',
+    created_at: 0,
+    updated_at: 0,
+    proposals_streamed_pairs: 1,
+    files_total_pairs: 2,
+    proposals_total: 1,
+  });
+
+  it('relabels only the clicked row\'s resume button as "resuming…" while it awaits, then restores it', async () => {
+    vi.mocked(api.listTagSessions).mockResolvedValue({
+      sessions: [resumeSession(1, 'Session A'), resumeSession(2, 'Session B')],
+    });
+    let resolveGet!: (v: Awaited<ReturnType<typeof api.getTagSession>>) => void;
+    const gate = new Promise<Awaited<ReturnType<typeof api.getTagSession>>>((res) => {
+      resolveGet = res;
+    });
+    vi.mocked(api.getTagSession).mockReturnValue(gate);
+
+    render(ActivityIndicator);
+    await fireEvent.click(dot());
+    await waitFor(() => expect(screen.getByText('Session A')).toBeTruthy());
+
+    const resumeButtons = () => screen.getAllByRole('button', { name: /^resume$/ });
+    expect(resumeButtons()).toHaveLength(2);
+
+    await fireEvent.click(resumeButtons()[0]);
+    await tick();
+
+    // Clicked row relabels and flags busy; the other row stays labeled
+    // "resume" but is disabled while any resume is in flight.
+    const busyBtn = screen.getByRole('button', { name: 'resuming…' });
+    expect(busyBtn.getAttribute('aria-busy')).toBe('true');
+    const stillResume = screen.getByRole('button', { name: /^resume$/ });
+    expect(stillResume).toBeTruthy();
+    // aria-disabled, not the real attribute (#291) — see the focus test below
+    // for why: a real `disabled` on the *clicked* row's button would kick
+    // focus off it the instant this state lands.
+    expect(stillResume.getAttribute('aria-disabled')).toBe('true');
+    expect((stillResume as HTMLButtonElement).disabled).toBe(false);
+
+    resolveGet({
+      session_id: 1,
+      file_hashes: [],
+      plugin_ids: [],
+      status: 'active',
+      label: 'Session A',
+      pairs: [],
+    });
+    // A successful resume also closes the panel; reopen it to inspect the
+    // remaining row.
+    await waitFor(() => expect(screen.queryByRole('region', { name: /activity/i })).toBeNull());
+    await fireEvent.click(dot());
+
+    // Session A resumed successfully and drops out of the list entirely;
+    // Session B's button is back to its normal, enabled "resume" label.
+    expect(screen.queryByText('Session A')).toBeNull();
+    const restored = screen.getByRole('button', { name: /^resume$/ });
+    expect((restored as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('keeps keyboard focus on the resume button while resuming (#291)', async () => {
+    // A real `disabled` attribute on the currently-focused element makes the
+    // browser move focus away (typically to <body>) the instant it is set —
+    // right when the user most wants to see their click landed. `aria-disabled`
+    // communicates the same state to assistive tech without doing that.
+    vi.mocked(api.listTagSessions).mockResolvedValue({
+      sessions: [resumeSession(1, 'Session A')],
+    });
+    let resolveGet!: (v: Awaited<ReturnType<typeof api.getTagSession>>) => void;
+    const gate = new Promise<Awaited<ReturnType<typeof api.getTagSession>>>((res) => {
+      resolveGet = res;
+    });
+    vi.mocked(api.getTagSession).mockReturnValue(gate);
+
+    render(ActivityIndicator);
+    await fireEvent.click(dot());
+    await waitFor(() => expect(screen.getByText('Session A')).toBeTruthy());
+
+    const resumeBtn = screen.getByRole('button', { name: /^resume$/ });
+    resumeBtn.focus();
+    expect(document.activeElement).toBe(resumeBtn);
+
+    await fireEvent.click(resumeBtn);
+    await tick();
+
+    const busyBtn = screen.getByRole('button', { name: 'resuming…' });
+    expect(busyBtn).toBe(resumeBtn); // same node — Svelte updates it in place
+    expect(document.activeElement).toBe(busyBtn);
+    expect(busyBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(busyBtn.hasAttribute('disabled')).toBe(false);
+
+    resolveGet({
+      session_id: 1,
+      file_hashes: [],
+      plugin_ids: [],
+      status: 'active',
+      label: 'Session A',
+      pairs: [],
+    });
   });
 });

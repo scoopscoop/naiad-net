@@ -1,0 +1,12 @@
+---
+source: crates/api/tests/wire_snapshots.rs
+expression: "PushServiceDto\n{\n    id: 1, name: \"my tags\".into(), origin: None, kind: \"manual\".into(),\n    mappings: 27, pushed: 12, selected: true,\n}"
+---
+{
+  "id": 1,
+  "name": "my tags",
+  "kind": "manual",
+  "mappings": 27,
+  "pushed": 12,
+  "selected": true
+}

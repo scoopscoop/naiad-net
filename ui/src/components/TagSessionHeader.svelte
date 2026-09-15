@@ -1,5 +1,7 @@
 <script lang="ts">
   import type { TaggerMethod } from '../lib/types';
+  import Spinner from './Spinner.svelte';
+  import { busyWriteLabel } from '../lib/tag-write-progress';
 
   interface Props {
     methods: TaggerMethod[];
@@ -59,6 +61,13 @@
      *  not just how far along it is. Null until the estimate is meaningful. */
     eta?: string | null;
     showProgress: boolean;
+    /** Files in the in-flight apply write, and how many have settled so far —
+     *  renders "Applying… N/M files" instead of a bare "Applying…" while the
+     *  write is in flight, so a long apply never looks idle (CLAUDE.md
+     *  progress mandate). Both default 0, which renders the bare label
+     *  (0 total = not yet known, e.g. during the pre-request curated-map walk). */
+    applyingDone?: number;
+    applyingTotal?: number;
     /** Called when the user toggles a method in the checklist. Menu stays open. */
     ontoggle: (id: string) => void;
     onrun: () => void;
@@ -68,6 +77,7 @@
   let {
     methods, selected, sourceLabel, sourceTitle, running, reconnecting = false, preparing = false, hydrating = false, runBlocked, canApply,
     applying, applied, acceptedCount, unitsDone, unitsTotal, runWithTags = 0, runErrored = 0, eta = null, showProgress,
+    applyingDone = 0, applyingTotal = 0,
     ontoggle, onrun, oncancel, onapply,
   }: Props = $props();
 
@@ -255,7 +265,12 @@
   </div>
 
   <button class="cta" type="button" onclick={onapply} disabled={!canApply}>
-    {applying ? 'Applying…' : `Apply ${acceptedCount} tags`}
+    {#if applying}
+      <Spinner size={12} />
+      <span>{busyWriteLabel('Applying', applyingDone, applyingTotal)}</span>
+    {:else}
+      Apply {acceptedCount} tags
+    {/if}
   </button>
 </header>
 
@@ -391,6 +406,10 @@
     }
   }
   .cta {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
     height: 32px;
     padding: 0 14px;
     border: 0;

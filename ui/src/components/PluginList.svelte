@@ -27,7 +27,8 @@
       plugins = await listPlugins();
       listError = null;
     } catch (e) {
-      listError = (e as Error).message;
+      console.warn('listPlugins failed', e);
+      listError = "Couldn't load plugins. Check the daemon is running, then try again.";
     } finally {
       loaded = true;
     }
@@ -48,7 +49,8 @@
       reloadMessage = reloadOutcome(before, plugins);
       reloadedTick++;
     } catch (e) {
-      listError = (e as Error).message;
+      console.warn('reloadPlugins failed', e);
+      listError = "Couldn't load plugins. Check the daemon is running, then try again.";
     } finally {
       reloading = false;
     }
@@ -140,13 +142,13 @@
             {#if isBroken(p) && p.reason}
               <p class="fail-reason" role="status">
                 <span class="fail-label">{p.state === 'quarantined' ? 'Quarantined' : 'Failed'}:</span>
-                {p.reason}
+                {p.reason.replace(/\.$/, '')}. Reload once it's fixed.
               </p>
             {/if}
             {#if p.id === 'hydrus'}
               {@render hydrusBody()}
             {:else if p.kind === 'builtin'}
-              <p class="sync-caption">Configured from the Sync tab — nothing to set here.</p>
+              <p class="sync-caption">Configured from the Pull tab: nothing to set here.</p>
             {:else}
               <PluginSettingsForm
                 pluginId={p.id}
@@ -163,10 +165,7 @@
 
   {#if plugins.length > 0 && !hasExternal}
     <p class="import-note">
-      No external plugins found. Naiad looks for a <code>plugins/</code> directory beside your
-      database, or a directory set by <code>[plugins].dir</code> in <code>naiad.toml</code>, the
-      <code>NAIAD_PLUGINS_DIR</code> environment variable, or <code>--plugins-dir</code>. Drop a
-      plugin folder there and press Reload.
+      No plugins found yet. Add a plugin folder next to your database, then press Reload.
     </p>
   {/if}
 </div>
@@ -355,10 +354,5 @@
     font: 500 11.5px/1.5 var(--mono);
     color: var(--text-mute);
     padding: 8px 0;
-  }
-
-  .import-note code {
-    font: inherit;
-    color: var(--text-dim);
   }
 </style>

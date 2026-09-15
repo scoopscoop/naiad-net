@@ -4,6 +4,7 @@
   import { fetchTagRelations } from '../lib/api';
   import { clampMenuPosition } from '../lib/menu-position';
   import type { TagRelations, RelationSection } from '../lib/types';
+  import Spinner from './Spinner.svelte';
 
   interface Props {
     /** Opens a gallery search for a tag (same action as the chip menu Search). */
@@ -13,6 +14,7 @@
 
   let el = $state<HTMLElement | undefined>(undefined);
   let data = $state<TagRelations | null>(null);
+  let failed = $state(false);
   let pos = $state({ x: 0, y: 0 });
   let controller: AbortController | null = null;
 
@@ -20,6 +22,7 @@
   $effect(() => {
     if (!tagRelationsPopover.open || !tagRelationsPopover.tag) {
       data = null;
+      failed = false;
       controller?.abort();
       controller = null;
       return;
@@ -30,14 +33,19 @@
     controller = new AbortController();
     const signal = controller.signal;
     data = null;
+    failed = false;
     fetchTagRelations(tag, hash, 10, signal)
       .then((r) => { if (!signal.aborted) data = r; })
-      .catch(() => { /* offline/error: render nothing, never block */ });
+      .catch(() => { if (!signal.aborted) failed = true; });
   });
 
   // Position after render: measure the mounted element, then clamp to viewport.
   $effect(() => {
     if (!tagRelationsPopover.open || !el || !tagRelationsPopover.anchor) return;
+    // Re-clamp when the frame's content swaps in: the popover grows from
+    // spinner-size to full height and would otherwise overflow the viewport.
+    void data;
+    void failed;
     const rect = el.getBoundingClientRect();
     pos = clampMenuPosition(
       tagRelationsPopover.anchor,
@@ -73,8 +81,9 @@
     };
     const onResize = () => tagRelationsPopover.close();
     const onBlur = () => tagRelationsPopover.close();
-    // Escape is handled here (gated on open only) so it fires even when the
-    // dialog is not rendered (e.g. fetch failed — data is null, {#if open && data} = false).
+    // Escape is handled here (gated on open only) rather than on the dialog
+    // element, so it still works during the pre-mount tick — before `el` is
+    // bound — and regardless of where focus currently sits.
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -103,49 +112,58 @@
   const nonEmpty = (s: RelationSection) => s.items.length > 0;
 </script>
 
-{#if tagRelationsPopover.open && data}
+{#if tagRelationsPopover.open}
   <div
     class="rpop"
     role="dialog"
-    aria-label={`relations for ${data.canonical}`}
+    aria-label={data ? `relations for ${data.canonical}` : `relations for ${tagRelationsPopover.tag ?? ''}`}
     tabindex="-1"
     bind:this={el}
     style="left: {pos.x}px; top: {pos.y}px"
   >
-    <section class="sec">
-      <h5 class="head">Shown as</h5>
-      <div class="canon-row">
-        <span class="canon">{data.canonical}</span>
-        <span class="cnt">{data.count}</span>
-      </div>
-      {#if data.via_alias}<div class="note">via an alias on this file</div>{/if}
-    </section>
+    {#if data}
+      <section class="sec">
+        <h5 class="head">Shown as</h5>
+        <div class="canon-row">
+          <span class="canon">{data.canonical}</span>
+          <span class="cnt">{data.count}</span>
+        </div>
+        {#if data.via_alias}<div class="note">via an alias on this file</div>{/if}
+      </section>
 
-    {#each [['Aliases', data.aliases], ['Implies', data.parents], ['Implied by', data.children]] as [title, sec] (title)}
-      {#if nonEmpty(sec as RelationSection)}
-        <section class="sec">
-          <h5 class="head">
-            <span>{title}</span>
-            <span class="hcnt">{(sec as RelationSection).total}</span>
-          </h5>
-          <!-- svelte-ignore a11y_interactive_supports_focus -->
-          <div role="menu">
-            {#each (sec as RelationSection).items as it (it.tag)}
-              <button type="button" class="row" role="menuitem" onclick={() => pick(it.tag)}>
-                <span class="rtag">{it.tag}</span>
-                <!-- Aliases usually have their own raw count of 0 (files are
-                     stored canonical); hide a 0 so the row reads as a spelling,
-                     not a tag with zero files. -->
-                {#if it.count > 0}<span class="cnt">{it.count}</span>{/if}
-              </button>
-            {/each}
-          </div>
-          {#if (sec as RelationSection).total > (sec as RelationSection).items.length}
-            <div class="more" aria-hidden="true">… {(sec as RelationSection).total - (sec as RelationSection).items.length} more</div>
-          {/if}
-        </section>
-      {/if}
-    {/each}
+      {#each [['Aliases', data.aliases], ['Implies', data.parents], ['Implied by', data.children]] as [title, sec] (title)}
+        {#if nonEmpty(sec as RelationSection)}
+          <section class="sec">
+            <h5 class="head">
+              <span>{title}</span>
+              <span class="hcnt">{(sec as RelationSection).total}</span>
+            </h5>
+            <!-- svelte-ignore a11y_interactive_supports_focus -->
+            <div role="menu">
+              {#each (sec as RelationSection).items as it (it.tag)}
+                <button type="button" class="row" role="menuitem" onclick={() => pick(it.tag)}>
+                  <span class="rtag">{it.tag}</span>
+                  <!-- Aliases usually have their own raw count of 0 (files are
+                       stored canonical); hide a 0 so the row reads as a spelling,
+                       not a tag with zero files. -->
+                  {#if it.count > 0}<span class="cnt">{it.count}</span>{/if}
+                </button>
+              {/each}
+            </div>
+            {#if (sec as RelationSection).total > (sec as RelationSection).items.length}
+              <div class="more" aria-hidden="true">… {(sec as RelationSection).total - (sec as RelationSection).items.length} more</div>
+            {/if}
+          </section>
+        {/if}
+      {/each}
+    {:else if failed}
+      <div class="note">couldn't load relations</div>
+    {:else}
+      <div class="rload" role="status">
+        <Spinner size={12} />
+        <span class="sr">loading relations</span>
+      </div>
+    {/if}
   </div>
 {/if}
 
@@ -211,4 +229,18 @@
   }
   .cnt { color: var(--text-faint); }
   .more { font: 500 11px/1 var(--mono); color: var(--text-faint); padding: 4px 6px 2px; }
+  .rload {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 12px 6px;
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
 </style>

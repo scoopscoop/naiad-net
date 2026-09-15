@@ -1,7 +1,16 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { completeTags } from '../lib/api';
-  import { lastToken, stripQuotes, applyCompletion, mergeNamespaces, type CompletionPick } from '../lib/completion';
+  import {
+    lastToken,
+    stripQuotes,
+    applyCompletion,
+    mergeNamespaces,
+    systemHints,
+    isSystemToken,
+    type CompletionPick,
+    type SystemHint,
+  } from '../lib/completion';
   import { registerSearchFocus } from '../lib/search-focus';
   import { categories } from '../lib/categories.svelte';
   import { categoryOf, OTHER_COLOR } from '../lib/namespace';
@@ -15,15 +24,19 @@
   interface Props {
     disabled?: boolean;
     initial?: string;
+    /** Narrow toolbar (#305): the submit button drops to its glyph so the
+     *  field keeps as much of the remaining width as possible. */
+    compact?: boolean;
     onsearch: (q: string) => void;
     /** Open a new gallery tab searching for a tag (suggestion-row catalog menu). */
     onsearchtag: (tag: string) => void;
   }
-  let { disabled = false, initial = '', onsearch, onsearchtag }: Props = $props();
+  let { disabled = false, initial = '', compact = false, onsearch, onsearchtag }: Props = $props();
 
   let query = $state('');
   let nsSuggestions = $state<NamespaceSuggestion[]>([]);
   let tagSuggestions = $state<TagSuggestion[]>([]);
+  let sysHints = $state<SystemHint[]>([]);
   let open = $state(false);
   let highlight = $state(-1);
   let busy = $state(false);
@@ -31,9 +44,11 @@
 
   type Row =
     | { kind: 'namespace'; namespace: string; count: number }
-    | { kind: 'tag'; namespace: string; subtag: string; count: number; alias_source?: string | null };
+    | { kind: 'tag'; namespace: string; subtag: string; count: number; alias_source?: string | null }
+    | { kind: 'system'; insert: string; label: string; hint: string; space: boolean };
 
   const rows = $derived<Row[]>([
+    ...sysHints.map((h): Row => ({ kind: 'system', ...h })),
     ...nsSuggestions.map(
       (n): Row => ({ kind: 'namespace', namespace: n.namespace, count: n.tag_count }),
     ),
@@ -55,6 +70,14 @@
     return () => registerSearchFocus(null);
   });
 
+  // Nothing scheduled may outlive the component: a debounce firing after
+  // teardown would issue a request for a dropdown that no longer exists.
+  $effect(() => () => {
+    clearTimeout(debounceId);
+    clearTimeout(graceId);
+    controller?.abort();
+  });
+
   const categoryNamespaceList = $derived(
     categories.list.flatMap((c) => c.namespaces).filter((ns) => ns !== ''),
   );
@@ -62,14 +85,31 @@
   // Suggestion rows use onmousedown + e.preventDefault() to prevent focus steal,
   // so clicking a row never blurs the input.  onblur fires only on Tab-away or
   // click-outside — both cases should close immediately, no timeout needed.
+  //
+  // closeDropdown() cancels only work already started. It deliberately leaves a
+  // pending debounce alone, because it also runs on the error path of a request
+  // the user has already typed past: killing that debounce would strand the
+  // newer token with no suggestions. Use dismiss() for user-driven closes.
   function closeDropdown() {
     open = false;
     highlight = -1;
     nsSuggestions = [];
     tagSuggestions = [];
+    sysHints = [];
     controller?.abort();
     clearTimeout(graceId);
     busy = false;
+  }
+
+  // The user is done with the dropdown (blur, Escape, submit): drop the
+  // scheduled completion pass too. Without this, a token typed within 120ms of
+  // leaving the field still ran afterwards and reopened the list over the
+  // gallery — visibly so for `system:` hints, which need no request to render
+  // and so were never covered by the abort above (#309).
+  function dismiss() {
+    clearTimeout(debounceId);
+    debounceId = undefined;
+    closeDropdown();
   }
 
   async function refresh(token: string) {
@@ -82,6 +122,21 @@
       closeDropdown();
       return;
     }
+    // A `system:` token replaces the dropdown with predicate hints and skips
+    // the tag request (no tag can match it, even once the user is past the
+    // predicate name); stale tag rows and the spinner are cleared so backspacing
+    // from a real tag into `sys` shows hints alone (#283).
+    if (isSystemToken(fragment)) {
+      controller = undefined;
+      sysHints = systemHints(fragment);
+      nsSuggestions = [];
+      tagSuggestions = [];
+      busy = false;
+      open = sysHints.length > 0;
+      highlight = -1;
+      return;
+    }
+    sysHints = [];
     const ac = new AbortController();
     controller = ac;
     // Grace period: only paint the spinner if the request is still in-flight
@@ -118,6 +173,7 @@
 
   function onInput() {
     clearTimeout(debounceId);
+    debounceId = undefined;
     if (query === '') {
       // Native ✕ or manual delete to empty → behave like Enter on an empty query.
       closeDropdown();
@@ -125,12 +181,13 @@
       return;
     }
     const { token } = lastToken(query);
-    debounceId = setTimeout(() => refresh(token), 120);
+    // Clearing the handle as the pass starts keeps `debounceId` an honest
+    // "a completion pass is scheduled" flag for dismiss() and Escape.
+    debounceId = setTimeout(() => { debounceId = undefined; refresh(token); }, 120);
   }
 
   function submit() {
-    clearTimeout(debounceId);
-    closeDropdown();
+    dismiss();
     onsearch(query);
   }
 
@@ -138,7 +195,9 @@
     const pick: CompletionPick =
       row.kind === 'namespace'
         ? { kind: 'namespace', namespace: row.namespace }
-        : { kind: 'tag', namespace: row.namespace, subtag: row.subtag };
+        : row.kind === 'system'
+          ? { kind: 'system', insert: row.insert, space: row.space }
+          : { kind: 'tag', namespace: row.namespace, subtag: row.subtag };
     query = applyCompletion(query, pick);
     if (row.kind === 'namespace') {
       // Keep choosing: load subtag suggestions for the new `ns:` token.
@@ -164,10 +223,12 @@
       e.preventDefault();
       if (rows.length > 0) highlight = (highlight - 1 + rows.length) % rows.length;
     } else if (e.key === 'Escape') {
-      if (open || busy) {
-        e.preventDefault();
-        closeDropdown();
-      }
+      // Escape always cancels completion work, including a debounce pending
+      // from the keystroke just typed. It only swallows the key when something
+      // is actually showing, so with a quiet dropdown the browser's native
+      // "clear the search field" still runs.
+      if (open || busy) e.preventDefault();
+      dismiss();
     } else if (e.key === 'Tab') {
       if (open && highlight >= 0) {
         e.preventDefault();
@@ -190,7 +251,9 @@
   function rowKey(row: Row): string {
     return row.kind === 'namespace'
       ? `ns:${row.namespace}`
-      : `tag:${row.namespace}:${row.subtag}`;
+      : row.kind === 'system'
+        ? `system:${row.insert}`
+        : `tag:${row.namespace}:${row.subtag}`;
   }
 
   function fullTag(row: { namespace: string; subtag: string }): string {
@@ -214,6 +277,7 @@
 <div
   class="search"
   class:dim={disabled}
+  class:compact
 >
   <form onsubmit={(e) => { e.preventDefault(); submit(); }}>
     <span class="field">
@@ -233,11 +297,20 @@
         {disabled}
         oninput={onInput}
         onkeydown={onKeydown}
-        onblur={closeDropdown}
+        onblur={dismiss}
       />
       {#if busy}<Spinner size={12} />{/if}
     </span>
-    <button type="submit" {disabled}>Search</button>
+    <!-- Compact drops the word, not the control: the button stays a real,
+         focusable submit at the same height, labelled for assistive tech. -->
+    <button
+      type="submit"
+      class:icon={compact}
+      aria-label={compact ? 'run search' : undefined}
+      {disabled}
+    >
+      {#if compact}<Icon name="search" size={14} />{:else}Search{/if}
+    </button>
   </form>
 
   {#if open && rows.length > 0}
@@ -254,6 +327,9 @@
           {#if row.kind === 'namespace'}
             <span class="ns">{row.namespace}:</span>
             <span class="count">{row.count.toLocaleString()} tags</span>
+          {:else if row.kind === 'system'}
+            <span class="ns">{row.label}</span>
+            <span class="count">{row.hint}</span>
           {:else}
             <span class="dot" style:background={dotColor(row)}></span>
             {#if view.showAliasSource && row.alias_source}
@@ -278,7 +354,14 @@
 <style>
   .search {
     position: relative;
-    flex: 1;
+    /* min-width:0 is the whole of #305: without it the flex item is floored at
+       the input's min-content width (~190px) plus the submit button, so the bar
+       overflowed its column and pushed Settings out of reach. */
+    flex: 1 1 0;
+    /* A floor low enough to still fit on one row in the compact toolbar, but
+       high enough that when the bar does wrap the field lands on its own row
+       with a usable width instead of collapsing to a few pixels (#305). */
+    min-width: 96px;
     max-width: 640px;
   }
   .search.dim {
@@ -290,6 +373,7 @@
   }
   .field {
     flex: 1;
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: 9px;
@@ -298,6 +382,13 @@
     background: var(--ink-900);
     border: 1px solid var(--line-soft);
     border-radius: 8px;
+  }
+  /* Chrome around the input costs ~47px before a character is typed; compact
+     trims the padding and gap so the shrinking field spends its width on text
+     (#305). The field's own box — ground, border, radius — is untouched. */
+  .search.compact .field {
+    gap: 6px;
+    padding: 0 8px;
   }
   .field:focus-within {
     border-color: var(--accent);
@@ -310,6 +401,7 @@
   }
   .field input[type='search'] {
     flex: 1;
+    min-width: 0;
     border: 0;
     background: transparent;
     color: var(--text);
@@ -320,6 +412,7 @@
     color: var(--text-mute);
   }
   button {
+    flex: none;
     height: 32px;
     padding: 0 14px;
     border: 0;
@@ -328,6 +421,17 @@
     color: var(--on-accent);
     font-weight: 600;
     cursor: pointer;
+  }
+  button.icon {
+    width: 32px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   .suggest {
     position: absolute;

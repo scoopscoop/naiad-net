@@ -1,0 +1,43 @@
+[package]
+name = "naiad-taskbar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+bench = false
+
+# NOTE: this crate deliberately does NOT use `[lints] workspace = true`.
+# The workspace sets `unsafe_code = "forbid"` (Cargo.toml), and `forbid`
+# cannot be relaxed per-item — but this crate *is* the FFI boundary: a COM
+# vtable call cannot be written in safe Rust. The clippy half is copied
+# verbatim from the workspace so nothing else is lost. All unsafe is confined
+# to the `#[cfg(windows)] mod win` block.
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[lints.rust]
+unsafe_code = "allow"
+
+# `windows-sys` 0.61 (already in the root Cargo.lock — zero new packages)
+# rather than the `windows` crate, which would drag in windows-core /
+# -implement / -interface / -result / -strings / -link and two proc-macro
+# crates for two method calls. windows-sys ships no COM interfaces at all, so
+# the ITaskbarList3 vtable is hand-declared below against the published ABI.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",   # HWND, S_OK / S_FALSE / RPC_E_CHANGED_MODE
+    "Win32_System_Com",   # CoInitializeEx / CoUninitialize / CoCreateInstance, CLSCTX
+    "Win32_UI_Shell",     # CLSID TaskbarList, TBPF_* flags
+] }
+
+# Session-bus signal emission for com.canonical.Unity.LauncherEntry (#289).
+# Linux-only via this cfg table, so it never lands in the Windows build graph
+# (the x86_64-pc-windows-gnu cross-check proves it).
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
+
+[dev-dependencies]
+tempfile.workspace = true

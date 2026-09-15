@@ -9,6 +9,7 @@ import type { MenuItem } from '../lib/menu-items';
 import type { FileDto, TagDetail } from '../lib/types';
 import { thumbQueue } from '../lib/thumb-queue';
 import { thumbStream } from '../lib/thumb-stream';
+import { tagData } from '../lib/tag-data.svelte';
 
 vi.mock('../lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof api>();
@@ -121,6 +122,23 @@ describe('Inspector', () => {
     expect(screen.getByText('1.5 KB')).toBeInTheDocument();
   });
 
+  // #314: a repo purge deletes mappings for the file that is still selected, so
+  // the file-change effect never fires — the hash has not moved.
+  it('re-reads the focused file’s tags when the tag data is invalidated', async () => {
+    render(Inspector, { file: aFile, onopen: () => {}, onerror: () => {}, onsearchtag: () => {} });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await screen.findByText('character:samus')).toBeInTheDocument();
+    expect(api.tagsDetailed).toHaveBeenCalledTimes(1);
+
+    // The purged repo supplied that tag; the refetch comes back without it.
+    vi.mocked(api.tagsDetailed).mockResolvedValue([]);
+    tagData.invalidate();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(api.tagsDetailed).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(screen.queryByText('character:samus')).toBeNull());
+  });
+
   it('drops stale tag responses when focus changes quickly', async () => {
     let resolveA!: (tags: TagDetail[]) => void;
     vi.mocked(api.tagsDetailed)
@@ -190,7 +208,7 @@ describe('Inspector', () => {
   it('narrowWindow=true forces the collapsed strip even when view.inspectorCollapsed is false', () => {
     view.inspectorCollapsed = false;
     render(Inspector, { file: file('a', 'a.png'), onopen: () => {}, onerror: () => {}, narrowWindow: true, onsearchtag: () => {} });
-    expect(screen.getByLabelText('window too narrow to expand inspector')).toBeInTheDocument();
+    expect(screen.getByLabelText('Not enough space to open the inspector. Widen the window to use it.')).toBeInTheDocument();
     expect(screen.queryByLabelText('collapse inspector')).toBeNull();
   });
 
@@ -205,19 +223,19 @@ describe('Inspector', () => {
   it('strip is disabled and labelled appropriately when narrowWindow=true', () => {
     view.inspectorCollapsed = false;
     render(Inspector, { file: file('a', 'a.png'), onopen: () => {}, onerror: () => {}, narrowWindow: true, onsearchtag: () => {} });
-    const strip = screen.getByLabelText('window too narrow to expand inspector') as HTMLButtonElement;
+    const strip = screen.getByLabelText('Not enough space to open the inspector. Widen the window to use it.') as HTMLButtonElement;
     expect(strip).toBeDisabled();
   });
 
   it('clicking disabled strip is a no-op: view.inspectorCollapsed unchanged', async () => {
     view.inspectorCollapsed = false;
     render(Inspector, { file: file('a', 'a.png'), onopen: () => {}, onerror: () => {}, narrowWindow: true, onsearchtag: () => {} });
-    const strip = screen.getByLabelText('window too narrow to expand inspector');
+    const strip = screen.getByLabelText('Not enough space to open the inspector. Widen the window to use it.');
     await fireEvent.click(strip);
     // Strip was disabled — preference must not have been set to false (already false) or true
     expect(view.inspectorCollapsed).toBe(false);
     // Still showing the narrow strip
-    expect(screen.getByLabelText('window too narrow to expand inspector')).toBeInTheDocument();
+    expect(screen.getByLabelText('Not enough space to open the inspector. Widen the window to use it.')).toBeInTheDocument();
   });
 
   it('clicking expand strip sets view.inspectorCollapsed=false without mutating narrowWindow', async () => {
@@ -230,7 +248,7 @@ describe('Inspector', () => {
       onsearchtag: () => {},
     });
     // Strip is visible and disabled because narrowWindow is true
-    expect(screen.getByLabelText('window too narrow to expand inspector')).toBeDisabled();
+    expect(screen.getByLabelText('Not enough space to open the inspector. Widen the window to use it.')).toBeDisabled();
     // Re-render with narrowWindow cleared — now the normal expand strip appears
     await rerender({ file: file('a', 'a.png'), onopen: () => {}, onerror: () => {}, narrowWindow: false, onsearchtag: () => {} });
     // view.inspectorCollapsed is still true, so the non-disabled expand strip shows

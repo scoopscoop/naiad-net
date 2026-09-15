@@ -101,7 +101,9 @@ warnings linger a few seconds, then decay to idle. Shorter waits — a search, t
 suggestions, loading/editing a file's tags, removing a root — show a small inline
 spinner instead, and only when slow enough to notice; while suggestions load the
 previous rows stay dimmed-but-clickable and `Esc` dismisses both spinner and
-dropdown.
+dropdown. `Esc`, leaving the field, and submitting all cancel the completion
+pass still queued behind the last keystroke, so the dropdown never reopens over
+the gallery once you have moved on.
 
 Typeahead is relation-aware: one canonical suggestion per concept, with a count
 that merges its aliases; typing an alias surfaces (and inserts) the canonical tag.
@@ -116,13 +118,22 @@ fills in:
 Selection follows file-manager conventions. A plain click selects that tile alone
 and drops the range **anchor** on it; `Shift`-click selects the contiguous run
 from that anchor (further `Shift`-clicks re-range from the *same* anchor, not the
-last click). `Ctrl`-click toggles individual tiles and moves the anchor; arrow
-keys move focus *and* anchor (Explorer-style); dragging empty space rubber-bands a
-region — hold `Ctrl` to add to the current selection. A single-tile selection
+last click). `Ctrl`-click toggles individual tiles and moves the anchor; plain
+arrow keys move focus *and* anchor (Explorer-style); dragging empty space
+rubber-bands a region — hold `Ctrl` to add to the current selection. A
+single-tile selection
 opens against the whole gallery; only a multi-file selection narrows the detail
 tab's next/prev sequence to that subset.
 
-Double-click a tile (or press `Enter`, or hit the inspector's `Open ⤢`) → the full
+`Shift`+arrow is the keyboard twin of `Shift`-click: it moves focus *and*
+extends the range from the anchor, so holding `Shift` grows the selection and
+walking back toward the anchor shrinks it again. The anchor itself never moves,
+`Ctrl`+`Shift`+arrow adds the range to what is already selected, and the active
+end scrolls into view even when its row is not rendered yet. Everything that
+reads the selection — the `t` tag session, opening a detail tab — sees the range
+you just built.
+
+Double-click a tile (or press `Enter`, or hit the inspector's **Open** button) → the full
 **detail tab** opens: the image fills the pane and tags/identity move into a
 resizable bottom drawer you can collapse. Middle-click opens the tab in the
 background. A plain click only selects and focuses, Explorer-style.
@@ -131,11 +142,12 @@ arrows, wheel/trackpad scrolling, and an all-tabs menu for jumping to (or
 closing) any tab directly; activating a tab always scrolls it into view.
 
 **Right-click any tag chip** (or `Shift+F10` / the Menu key on a focused chip)
-for its menu: **Search with tag**, **Copy tag**, **Relations…**, **Remove**, plus
-**Hide from repo ⊘** on pulled tags. Tags with relations also show a small `⇆`
+for its menu: **Search with tag**, **Copy tag**, **Relations…**, then —
+on pulled tags only — **Hide from repo ⊘** *before* **Remove ×**. Tags with relations also show a small `⇆`
 glyph; **left-click it** (or the `Relations…` row) to open a popover listing what
 the tag is shown as, its aliases, what it implies, and what implies it — click any
-related tag to search for it.
+related tag to search for it. Tags already pushed to a repo carry a small
+faint `↑`; hover or read it with a screen reader to see which repos.
 
 ### Frontend dev — hot reload
 
@@ -153,10 +165,63 @@ iterating on the Atelier styling.
 > `docs/Naiad (saved B + D).dc.html` (open it in a browser). The UI has since moved
 > past that rough pass into the **Atelier** three-pane workbench (nav rail +
 > inspector, pastel-dusk retint). Nav-rail v1 covers saved searches + namespaces;
-> deferred pieces still needing API data we don't return yet: SHA-256, the
-> Locations online/offline panel, the rest of the rail (contributors, repos, trust
-> bands), predicate chips, filmstrip/prev-next, and the Tags/Info/Relations/Notes
-> tabs.
+> prev/next paging (‹/› buttons, arrow keys, an "N / total" readout) and the
+> Notes/Info-known-URLs sections are shipped, as stacked drawer sections rather
+> than literal tabs. Still deferred, pending API data we don't return yet:
+> SHA-256, the Locations online/offline panel, the rest of the rail
+> (contributors, repos, trust bands), predicate chips, and the filmstrip
+> thumbnail strip.
+
+**Add one tag to multiple files.** Select files in the gallery, press `t`
+(**Tag files…**), and use **Manual tags** at the top. Type one tag, including
+its namespace if needed, then press Enter or **Add to all N files**. This
+saves under **my tags** for every file in that session, including rows hidden
+by a filter. It works without tagger plugins and does not publish anything.
+Progress and the result appear below the field and in the activity panel;
+switching tabs does not stop the write. Existing tags are skipped. If a write
+fails, the input is kept so you can correct it or retry safely; completed
+batches remain saved. The plugin Apply/Undo buttons only affect plugin results.
+
+> **Bulk tagging and taggers.** The `t` hotkey ("Tag files…") opens a resumable
+> bulk-tagging panel over the current selection, surfaced in the activity panel
+> if you leave it running. Per-plugin tagger settings live in Settings → Plugins;
+> see [plugin-authoring-guide.md](plugin-authoring-guide.md) for how taggers work.
+
+> **Filtering the grid without typing tags:** `system:untagged`, `system:imported_at<1d`,
+> and `name:IMG_*` (filename glob, not a tag) all work in the search bar too —
+> see the README's [search syntax token table](../README.md#searching--filtering)
+> for the full list.
+
+### Desktop shell on Linux (Plasma / GNOME)
+
+There is no Linux installer yet (ADR 0029) — build the shell, then register it
+with your desktop so app menus and docks can find it.
+
+Dev-library prerequisites (Tauri's build-time deps):
+
+```sh
+# Fedora
+sudo dnf install webkit2gtk4.1-devel gtk3-devel libayatana-appindicator-gtk3-devel
+# Debian/Ubuntu
+sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
+```
+
+Build and register (run from the repo root):
+
+```sh
+npm --prefix ui ci
+npm --prefix ui run build
+cargo build --release -p naiad-cli
+npm --prefix ui run tauri build -- --no-bundle
+scripts/install-desktop-entry.sh
+```
+
+Launch **Naiad from your application menu** (not `cargo run` — a dock matches
+progress to the installed `.desktop` file, not to an ad hoc process).
+
+**Acceptance check:** start a whole-library pull, minimize the window, and
+watch the task-manager/dock icon fill in as the pull progresses. A failed
+pull marks the entry urgent (red) until you dismiss it in the panel.
 
 ---
 
@@ -196,6 +261,11 @@ naiad search "text:solvent"                          # files whose notes mention
 naiad search "text:comm*"                            # prefix match
 naiad search 'character:samus text:commission'       # AND: tagged + note matches
 ```
+
+> **Back up the library:** `naiad backup` snapshots the database via SQLite
+> `VACUUM INTO` to a timestamped file under `<db_dir>/backups/` (or
+> `naiad backup <dest>` for an explicit path) while the daemon keeps running.
+> Same feature as Settings → Library → Backup in the desktop app (§6).
 
 ### Siblings (aliases) — collapse a bad tag to its ideal form
 
@@ -261,6 +331,16 @@ first signed submit — no registration step.
 > operator-facing guide — public hosting, accounts, the report queue, and key
 > management — see [operating-a-repo.md](operating-a-repo.md).
 
+> **Heads up — a subscription may already be live.** A fresh `naiad.toml`
+> (scaffolded on first daemon start, `crates/daemon/src/settings.rs`) ships
+> with an active, uncommented `[[repos]]` entry for the public `naiad-net`
+> repo, and the daemon subscribes to it on that first boot — before you've
+> run any `repo add` yourself. If you don't want that, open `naiad.toml`
+> beside your database *before* first launch and delete the trailing
+> `[[repos]]` block (`name = "naiad-net"`, three lines) — or prefix each of
+> those lines with `#` to comment it out. Already booted once? Run
+> `naiad repo remove naiad-net` instead.
+
 ### a. Stand up a repository node
 
 In a **third terminal**, seed a repo with tags for a hash you own (copy a real
@@ -268,8 +348,8 @@ hash from `naiad list`), then serve it:
 
 ```powershell
 # Seed (admin path — NOT the signed-submission protocol)
-cargo run -p naiad-server -- --db repo.db add <hash-you-own> character:samus
-cargo run -p naiad-server -- --db repo.db add <hash-you-own> series:metroid
+cargo run -p naiad-server -- --db repo.db seed <hash-you-own> character:samus
+cargo run -p naiad-server -- --db repo.db seed <hash-you-own> series:metroid
 
 # Serve it on :9090 (--repo-key <hex> advertises a repo identity for derived-key
 # anchoring; --k is the k-anonymity crowd-size floor; default 1000 means a small
@@ -280,11 +360,11 @@ $env:NAIAD_REPO_NAME="ptr"; cargo run -p naiad-server -- --db repo.db serve --k 
 ```
 
 Check the capabilities handshake the client uses to choose its pull strategy:
-**http://127.0.0.1:9090/repo/caps** → `{ "protocol": 6, "mode": "wholerepo",
+**http://127.0.0.1:9090/repo/caps** → `{ "version": 8, "mode": "wholerepo",
 "reports": true }` for a small repo (fewer than `--k` hashes). A repo with ≥ `k`
 hashes returns a `prefix_bits` in the mode, and the client pulls only the
 hash-prefix buckets covering the files it owns — never sending its exact hashes
-(k-anonymity, [ADR 0001](adr/0001-query-privacy-k-anonymity-buckets.md)).
+(k-anonymity, ADR 0001).
 To watch the bucket path locally, serve with a low floor (e.g. `--k 2`) over a
 repo holding several hashes.
 
@@ -318,11 +398,11 @@ naiad repo list                              # name + url
 naiad repo pull                              # pull all (or `naiad repo pull <name>` from `repo list`)
 ```
 
-**Expect:** `ptr: 1 file(s) tagged, 2 mapping(s) added`. Now:
+**Expect:** `ptr: 1 file(s) tagged, 2 mapping(s)`. Now:
 
 ```powershell
 naiad tag list <hash-you-own>        # the pulled character:samus / series:metroid appear
-naiad repo pull ptr                  # re-pull is idempotent → 0 mapping(s) added
+naiad repo pull ptr                  # re-pull is idempotent → 0 mapping(s)
 naiad repo remove ptr                # detach (keeps pulled tags by default)
 naiad repo remove ptr --purge        # detach AND delete all pulled tags
 ```
@@ -334,20 +414,48 @@ use the "also delete its pulled tags" checkbox in the Settings Repos UI.
 
 ### c. Publish a tag (signed submission)
 
-Your client has an Ed25519 account created lazily on first submit (key stored as
-`naiad.key` beside the DB — never inside it). Submit a tag for a file you own:
+Your client signs submissions with an Ed25519 key **derived per repo** from a
+local master seed (`naiad.master`, beside the DB) — not a single global
+account. See "Per-repo derived contributor keys" below for the full design.
+`naiad account` reports a *different* key: the global one at `naiad.key`,
+which this submit flow never touches. Submit a tag for a file you own:
 
 ```powershell
-naiad account                                    # shows your public key (or "no account yet")
 naiad repo submit ptr <file-or-hash> character:samus
 naiad repo pull ptr                              # the tag returns, attributed to you
 naiad repo submit ptr <file-or-hash> character:samus --remove
 naiad repo pull ptr                              # authoritative re-pull drops it
 ```
 
-**Expect:** after `submit`, `naiad account` reports a 64-char public key, and the
-repo's `/repo/snapshot` carries the tag under that key. `--remove` retracts your
+**Expect:** the tag round-trips through the pull in both directions above.
+`naiad account` still reports "no account yet" throughout this flow — it
+only reads the global `naiad.key`, which `repo submit` never creates. The
+client currently has no command that surfaces the derived pubkey your
+submission was actually signed with; the repo operator sees it via
+`naiad-repo account list` (relation submissions are the exception — their
+AUTHOR column is visible locally, see §d below). `--remove` retracts your
 own assertion; the next pull prunes it.
+
+**Push from the UI (#292).** `naiad repo submit` above is the CLI, one tag at
+a time; the desktop UI's **Push tags…** does the same signed submission in
+bulk. It shows up in two places: the gallery's selection context menu (**Push
+tags…**, present only once a repo is attached) pushes every eligible tag on
+the selected files, and a single tag chip's own context menu offers **Push to
+`<repo>` ↑** directly when three or fewer repos are attached, or **Push
+tags… ↑** (opening the same dialog, scoped to that file) beyond that. Either
+entry point opens the push dialog: pick the target repo, then tick or untick
+the local services contributing tags — each row shows how many of its
+mappings are still unpushed. Confirm signs and sends them with the same
+per-repo derived key `repo submit` uses; the dialog closes immediately and the
+job narrates itself through the activity indicator, not a modal you sit and
+watch. The push keeps the files and tag sources you selected when you
+confirmed, even after the dialog closes.
+The client keeps a ledger of what it has already pushed (ADR 0030), so
+**pushing the same selection twice sends nothing the second time** — already-
+pushed rows show as already-pushed rather than being re-signed and re-sent.
+A service whose plugin declares `[plugin] generated = true` (model/inference
+output, not a lookup) starts **unticked** by default; every other service
+starts ticked.
 
 ### d. Submit and pull tag relations (siblings/parents)
 
@@ -421,8 +529,8 @@ The reject action handles exactly that case.
   {tag} · Undo" flash appears immediately; clicking **Undo** in the flash window
   restores it. The same control appears as a **Restore** link in the per-file
   "Rejected" disclosure once the flash fades.
-- **The Hide item only appears on tags with `origin = 'pulled'`.** A tag you
-  applied yourself that a repo *also* asserts will show `origin = 'both'` —
+- **The Hide item only appears on tags with `presence = 'pulled'`.** A tag you
+  applied yourself that a repo *also* asserts will show `presence = 'both'` —
   the menu item is absent in that case, because rejecting the repo's copy would
   leave your local tag visible, reading as "rejected but still there". Delete
   your own local copy if you do not want it; **Hide from repo** will appear on
@@ -565,7 +673,9 @@ generation, Hydrus imports, searches, watch events, root changes) via `tracing`
 at `info` by default; set `RUST_LOG` (or `[log] level`) to change the filter.
 Each subsystem has its own target, so you can turn up just one:
 `RUST_LOG=naiad_daemon=info,thumb=debug,search=debug` — targets are `scan`,
-`tags`, `watch`, `thumb`, `search`, `hydrus`, `settings`, `startup`, `db`. The sidecar
+`tags`, `watch`, `thumb`, `search`, `hydrus`, `settings`, `startup`, `db`,
+`http`, `plugin`, and `sync` (the §5 repo pull/submit flow); the CLI adds `cli`
+and the repo server adds `bridge`, `repo`, `stats` and `mod` (see `docs/logging.md`). The sidecar
 daemon inherits the environment.
 
 `npm --prefix ui run tauri build` compiles **only the desktop shell** to
@@ -603,7 +713,7 @@ truth: workspace `Cargo.toml`), runs the build order, and hand-assembles
 `naiad-desktop.exe` + `naiad.exe` into the zip. Unzip anywhere and double-click
 **`naiad-desktop.exe`**; `naiad.db` and `thumbs.db` are created beside it.
 WebView2 (the evergreen system runtime on Win10/11) is the only prerequisite.
-See [ADR 0011](adr/0011-windows-portable-release.md).
+See ADR 0011.
 
 The server (repo node) has its own releases: `just package-server` builds the
 Windows zip `dist/Naiad-repo-<version>-windows-x64-portable.zip`, and
@@ -611,8 +721,8 @@ Windows zip `dist/Naiad-repo-<version>-windows-x64-portable.zip`, and
 `dist/naiad-repo-<version>-<target>.tar.gz` (default
 `x86_64-unknown-linux-musl`). Both contain the server binary, a sample
 `repo.toml`, and the operator guide. See `docs/operating-a-repo.md`,
-[ADR 0022](adr/0022-server-portable-release-and-repo-toml.md), and
-[ADR 0027](adr/0027-server-linux-macos-tarball.md).
+ADR 0022, and
+ADR 0027.
 
 > **Importing from the desktop app.** For the common case you no longer need the
 > terminal: click the **settings** button (the sliders glyph) in the top bar to
@@ -624,10 +734,20 @@ Windows zip `dist/Naiad-repo-<version>-windows-x64-portable.zip`, and
 > lets you stop watching one with the **×** button. That opens a confirm dialog:
 > **Keep files** leaves them indexed and visible, **Hide files** drops them from
 > the gallery (marked missing — nothing is deleted, and a re-scan brings them
-> back). Either way live-watching stops. The CLI rendezvous below is only
+> back). Either way live-watching stops immediately — the folder is released
+> from the running watcher, so changes made under it afterwards no longer enter
+> the library, with no daemon restart needed. The CLI rendezvous below is only
 > needed for scripted or headless scans.
 >
-> **Settings.** The **Settings** modal (the sliders glyph, top bar) is organized into tabs. **Display** holds the thumbnail size and a **local tags only** toggle that hides pulled (synced) tags from the gallery and search. **Library** holds the Folders controls (scan + watched roots). Changes autosave — a brief "Saved." confirms each.
+> **Settings.** The **Settings** modal (the sliders glyph, top bar) is organized
+> into five tabs. **Display** holds the thumbnail size and a **local tags
+> only** toggle that hides pulled (synced) tags from the gallery and search.
+> **Tags** covers tag category colors. **Library** holds the Folders controls
+> (scan + watched roots) and a **Backup** section (one-click DB snapshot, same
+> as `naiad backup`, §3). **Pull** is a GUI for all of §5's repo-management
+> flow — add/remove/purge repos, the k-anonymity slider. **Plugins** covers
+> Hydrus import and per-plugin tagger settings. Changes autosave — a brief
+> "Saved." confirms each.
 >
 > **CLI vs. the desktop app — mind the port.** The desktop app spawns its daemon
 > on an **ephemeral** port (discovered internally), while the standalone CLI
@@ -644,7 +764,7 @@ Windows zip `dist/Naiad-repo-<version>-windows-x64-portable.zip`, and
 ```powershell
 cargo test --workspace           # all Rust crates
 cargo fmt --all -- --check       # formatting
-cargo clippy --workspace --all-targets   # lints (workspace denies warnings)
+cargo clippy --workspace --all-targets -- -D warnings   # lints (denies warnings)
 
 npm --prefix ui run build        # svelte-check (0 errors) + production build
 npm --prefix ui test             # Vitest UI unit tests

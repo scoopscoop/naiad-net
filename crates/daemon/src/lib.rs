@@ -43,6 +43,10 @@ pub use ops::{
     report_mapping, rescan_roots, resolve_file, scan_streaming, search, set_repo_priority,
     submit_relation, submit_to_repo, tag_relations,
 };
+pub use ops::{
+    PushObserver, PushOutcome, PushScope, push_service_kind, push_services_setting_key,
+    push_to_repo,
+};
 pub use server::app;
 pub use settings::{
     DisplaySettings, PrivacySettings, Settings, SettingsStore, migrate_trust_floor_to_file,
@@ -106,6 +110,12 @@ pub struct AppState {
     /// and tag-detail reads. Its own connection keeps tag UI responsive when
     /// pooled readers are busy; dropping a lane request stops or skips its work.
     pub(crate) tag_db: Option<tag_lane::TagLane>,
+    /// Every relation-graph cache a search can rebuild through: the writer's
+    /// private one (index 0, always present — the fallback when there is no
+    /// read pool) and, after `with_read_db`, the one shared by the pool and
+    /// the tag lane. Held so `/api/health` can report a mid-session rebuild
+    /// without locking a connection.
+    pub(crate) relation_caches: Vec<naiad_db::SharedRelationCache>,
     pub(crate) thumb_store: thumb_store::ThumbStore,
     /// Thumbnail *generation* bounding-box edge, in px. Runtime-mutable so the
     /// Settings → Display control can change it live without a daemon restart
@@ -193,10 +203,12 @@ impl AppState {
     /// (the embedded Svelte UI is served); set it with [`AppState::with_ui_dir`].
     #[must_use]
     pub fn new(db: Db, thumb_store: thumb_store::ThumbStore, thumb_size: u32) -> Self {
+        let relation_caches = vec![db.relation_cache_handle()];
         Self {
             db: Arc::new(Mutex::new(db)),
             read_pool: None,
             tag_db: None,
+            relation_caches,
             thumb_store,
             thumb_size: Arc::new(AtomicU32::new(thumb_size)),
             thumb_permits: LifoPermits::new(default_thumb_concurrency()),
@@ -280,6 +292,7 @@ impl AppState {
         // lane): the ~600MB merged graph is built once on cold start, not once
         // per connection (#70).
         let cache = Db::new_relation_cache();
+        self.relation_caches.push(cache.clone());
         match read_pool::ReadPool::open(path, read_pool_size(), &cache) {
             Ok(pool) => self.read_pool = Some(pool),
             Err(e) => {
@@ -407,6 +420,8 @@ impl AppState {
             // The phase is set here, not derived from the gate, because the
             // timeout path leaves the gate unfired while the warmup is very much
             // working.
+            let overall_started = std::time::Instant::now();
+            tracing::info!(target: "startup", "cache warmup started");
             warmup.set(crate::warmup::WarmupPhase::Graph);
             let started = std::time::Instant::now();
             // Build the relation graph FIRST, then release the graph-wait: any
@@ -433,8 +448,13 @@ impl AppState {
             // Then warm the tag-completion index/table/count pages (#76), the
             // longer walk. This runs behind the graph build so a typed prefix
             // hits warm pages without waiting on the graph first.
+            let completion_started = std::time::Instant::now();
             match pool.run(move |db| db.warm_tag_completion()).await {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => tracing::info!(
+                    target: "startup",
+                    elapsed_ms = completion_started.elapsed().as_millis() as u64,
+                    "tag-completion cache warmed"
+                ),
                 Ok(Err(e)) => tracing::warn!(target: "startup", "completion warmup failed: {e}"),
                 Err(e) => tracing::warn!(target: "startup", "completion warmup panicked: {e}"),
             }
@@ -444,6 +464,11 @@ impl AppState {
             // health read that races the gate never reports an earlier phase
             // than the gate already implies.
             warmup.set(crate::warmup::WarmupPhase::Done);
+            tracing::info!(
+                target: "startup",
+                elapsed_ms = overall_started.elapsed().as_millis() as u64,
+                "cache warmup done"
+            );
             warmup_done.fire();
         });
     }

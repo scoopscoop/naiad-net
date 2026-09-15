@@ -42,10 +42,11 @@ function resultLine(matchedFiles: number, mappings: number, missingSha256: numbe
   const head = mappings <= 0 ? 'no new tags' : `pulled ${files}, ${maps}`;
   if (missingSha256 <= 0) return head;
   const skipped = `${missingSha256} file${missingSha256 === 1 ? '' : 's'}`;
-  // "sha256 unavailable" covers all three root causes (NULL, unparseable stored
-  // value, hash not in library). "rescan to fix" was only true for the NULL
-  // case; a corrupt or absent sha256 is never repaired by a library rescan.
-  return `${head} — ${skipped} skipped (sha256 unavailable)`;
+  // "couldn't be matched to a file" covers all three root causes (NULL,
+  // unparseable stored value, hash not in library). "rescan to fix" was only
+  // true for the NULL case; a corrupt or absent sha256 is never repaired by a
+  // library rescan.
+  return `${head} · ${skipped} skipped (couldn't be matched to a file)`;
 }
 
 /** Decimal (1000-based) byte formatting for the live pull label. Pinned here so
@@ -89,8 +90,20 @@ export function runPullTags(opts: PullRunOptions): () => void {
       // because apply typically dominates wall-time.
       const FETCH_FRAC = 0.4;
       if (s.phase === 'applying') {
-        // Apply segment: [FETCH_FRAC, 1). Guard chunk_total > 0.
-        if (s.chunk_total > 0)
+        // Apply segment: [FETCH_FRAC, 1). Prefer the bar-only work_done/
+        // work_total fraction (#284): it is monotonic across the leg
+        // boundary and lands on work_total at the final tick, instead of
+        // pinning at the distinct-file union early on a dual-domain pull
+        // (the label keeps using chunk/chunk_total — see the detail branch
+        // below — so the label stays byte-identical). Like chunk, it can
+        // rewind at an interning->writing sub-pass boundary within a leg
+        // (pre-existing #270 behaviour, unchanged by #284).
+        // Fall back to chunk/chunk_total when an old daemon omits the new
+        // fields (work_total defaults to 0/undefined) — this fallback path
+        // is what the existing #270 weighted-bar tests exercise.
+        const wt = s.work_total ?? 0;
+        if (wt > 0) lastFrac = FETCH_FRAC + (1 - FETCH_FRAC) * ((s.work_done ?? 0) / wt);
+        else if (s.chunk_total > 0)
           lastFrac = FETCH_FRAC + (1 - FETCH_FRAC) * (s.chunk / s.chunk_total);
       } else if (s.phase !== 'done') {
         // Fetch / retry / request / merging segment: [0, FETCH_FRAC).
@@ -144,7 +157,7 @@ export function runPullTags(opts: PullRunOptions): () => void {
         // row keeps "applying tags — N/M files" rather than showing the raw error
         // (which goes to the modal instead). Fall back to `line` when no stage
         // frame was ever received (e.g. old daemon or instant failure).
-        job.warn(`${names} failed`, { detail: lastStageLine ?? line, announce: false });
+        job.warn(`${names} didn't finish pulling. See the pull details.`, { detail: lastStageLine ?? line, announce: false });
         warnSettled = true;
         // Single-repo failure: the modal body already names the repo in its
         // header, so the error block only shows the bare daemon string.
@@ -191,12 +204,12 @@ export function runPullTags(opts: PullRunOptions): () => void {
         // tags". Settle as a warning so the real cause is visible in the
         // activity panel. The warning does not promise a rescan will help:
         // there are three root causes and only one of them is rescan-fixable.
-        job.warn(`${missing} file${missing === 1 ? '' : 's'} skipped (sha256 unavailable)`, { detail: line });
+        job.warn(`${missing} file${missing === 1 ? '' : 's'} skipped (couldn't be matched to a file)`, { detail: line });
         warnSettled = true;
       } else {
         job.succeed({ detail: line });
       }
-      // §7.3 / #179: surface any floor clamp-up advisory as a non-fatal toast,
+      // §7.3 / #179 (#300): surface any floor advisory as a non-fatal toast,
       // but only when no failure/missing warn already settled the job. The
       // warn-once dedup happens server-side, so a notice appears at most once
       // per repo+domain per session. The pull succeeded; this is advisory only.

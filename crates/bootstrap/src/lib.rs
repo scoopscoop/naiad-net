@@ -236,6 +236,124 @@ pub fn resolve_console(
     }
 }
 
+// ─── Desktop shell log level resolution ───────────────────────────────────────
+
+/// A bare log level word, as accepted by the desktop shell's single-level
+/// logger (`tauri-plugin-log`, which takes one [`log::LevelFilter`] rather
+/// than a `RUST_LOG`-style directive string).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Off,
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+/// Which configuration tier produced the resolved desktop shell log level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevelSource {
+    /// The `RUST_LOG` environment variable, when it parses as a bare level.
+    RustLog,
+    /// `[log].level` in `naiad.toml`, when it parses as a bare level.
+    Toml,
+    /// Built-in default (`Info`), used when neither tier above set a usable
+    /// value.
+    Default,
+}
+
+impl LogLevelSource {
+    /// Human-readable tier name for log messages.
+    pub fn name(&self) -> &'static str {
+        match self {
+            LogLevelSource::RustLog => "RUST_LOG env",
+            LogLevelSource::Toml => "naiad.toml [log].level",
+            LogLevelSource::Default => "built-in default",
+        }
+    }
+}
+
+/// The result of resolving the desktop shell's single log level through the
+/// ADR 0023 first-set-wins ladder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogLevelResolution {
+    /// The resolved level.
+    pub level: LogLevel,
+    /// Which tier produced the winning value.
+    pub source: LogLevelSource,
+    /// A non-blank tier that was **not** a plain level word (e.g.
+    /// `sync=debug,info`), skipped because the desktop shell's logger takes
+    /// a single level, not a `RUST_LOG`-style filter directive. The caller
+    /// should emit one `warn!` per entry.
+    pub skipped_directives: Vec<(LogLevelSource, String)>,
+}
+
+/// Parse a bare level word, case-insensitively, trimmed. `None` for anything
+/// that is not exactly one of `off`/`error`/`warn`/`info`/`debug`/`trace` —
+/// including a `RUST_LOG`-style filter directive such as `sync=debug`.
+pub fn parse_log_level(s: &str) -> Option<LogLevel> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "off" => Some(LogLevel::Off),
+        "error" => Some(LogLevel::Error),
+        "warn" => Some(LogLevel::Warn),
+        "info" => Some(LogLevel::Info),
+        "debug" => Some(LogLevel::Debug),
+        "trace" => Some(LogLevel::Trace),
+        _ => None,
+    }
+}
+
+/// Resolve the desktop shell's single log level using the ADR 0023
+/// first-set-wins ladder: `RUST_LOG` (plain level word) → `naiad.toml`
+/// `[log].level` (plain level word) → `Info`.
+///
+/// A tier that is set but is not a plain level word (a `RUST_LOG`-style
+/// filter directive like `sync=debug,info`) does not win — the shell's
+/// logger accepts only a single level — but it is recorded in
+/// `skipped_directives` so the caller can warn about it, and the ladder
+/// continues to the next tier.
+///
+/// # Parameters
+/// - `rust_log`: the raw `RUST_LOG` value if the variable exists, `None`
+///   otherwise. A blank (empty or all-whitespace) value is treated as
+///   absent.
+/// - `toml_level`: the raw `[log].level` value if the key is present in
+///   `naiad.toml`, `None` otherwise. A blank value is treated as absent.
+pub fn resolve_desktop_log_level(
+    rust_log: Option<&str>,
+    toml_level: Option<&str>,
+) -> LogLevelResolution {
+    let mut skipped_directives: Vec<(LogLevelSource, String)> = Vec::new();
+
+    for (source, raw) in [
+        (LogLevelSource::RustLog, rust_log),
+        (LogLevelSource::Toml, toml_level),
+    ] {
+        let Some(raw) = raw else { continue };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match parse_log_level(trimmed) {
+            Some(level) => {
+                return LogLevelResolution {
+                    level,
+                    source,
+                    skipped_directives,
+                };
+            }
+            None => skipped_directives.push((source, trimmed.to_string())),
+        }
+    }
+
+    LogLevelResolution {
+        level: LogLevel::Info,
+        source: LogLevelSource::Default,
+        skipped_directives,
+    }
+}
+
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -456,5 +574,134 @@ mod tests {
         assert!(!r.on);
         assert_eq!(r.source, ConsoleSource::Env);
         assert!(r.overridden.is_empty(), "agreeing lower tier must not warn");
+    }
+
+    // ── Desktop shell log level resolution ───────────────────────────────────
+
+    #[test]
+    fn log_level_source_names_are_exact() {
+        assert_eq!(LogLevelSource::RustLog.name(), "RUST_LOG env");
+        assert_eq!(LogLevelSource::Toml.name(), "naiad.toml [log].level");
+        assert_eq!(LogLevelSource::Default.name(), "built-in default");
+    }
+
+    #[test]
+    fn parse_log_level_accepts_case_and_whitespace() {
+        assert_eq!(parse_log_level("debug"), Some(LogLevel::Debug));
+        assert_eq!(parse_log_level("DEBUG"), Some(LogLevel::Debug));
+        assert_eq!(parse_log_level(" warn "), Some(LogLevel::Warn));
+        assert_eq!(parse_log_level("Warn"), Some(LogLevel::Warn));
+    }
+
+    #[test]
+    fn parse_log_level_accepts_off() {
+        assert_eq!(parse_log_level("off"), Some(LogLevel::Off));
+        assert_eq!(parse_log_level("OFF"), Some(LogLevel::Off));
+    }
+
+    #[test]
+    fn parse_log_level_accepts_error_info_trace() {
+        assert_eq!(parse_log_level("error"), Some(LogLevel::Error));
+        assert_eq!(parse_log_level("info"), Some(LogLevel::Info));
+        assert_eq!(parse_log_level("trace"), Some(LogLevel::Trace));
+    }
+
+    #[test]
+    fn parse_log_level_rejects_directives_and_junk() {
+        assert_eq!(parse_log_level("sync=debug"), None);
+        assert_eq!(parse_log_level("sync=debug,info"), None);
+        assert_eq!(parse_log_level(""), None);
+        assert_eq!(parse_log_level("nonsense"), None);
+    }
+
+    #[test]
+    fn log_level_rust_log_plain_word_wins() {
+        let r = resolve_desktop_log_level(Some("debug"), Some("warn"));
+        assert_eq!(r.level, LogLevel::Debug);
+        assert_eq!(r.source, LogLevelSource::RustLog);
+        assert!(r.skipped_directives.is_empty());
+    }
+
+    #[test]
+    fn log_level_winning_higher_tier_does_not_record_a_losing_directive() {
+        // RUST_LOG wins outright with a plain level word, so the lower toml
+        // tier is never consulted at all — even though it carries a filter
+        // directive, it must NOT show up in skipped_directives. Only a tier
+        // that was actually inspected and rejected belongs there.
+        let r = resolve_desktop_log_level(Some("debug"), Some("sync=warn"));
+        assert_eq!(r.level, LogLevel::Debug);
+        assert_eq!(r.source, LogLevelSource::RustLog);
+        assert!(r.skipped_directives.is_empty());
+    }
+
+    #[test]
+    fn log_level_toml_wins_when_rust_log_absent() {
+        let r = resolve_desktop_log_level(None, Some("warn"));
+        assert_eq!(r.level, LogLevel::Warn);
+        assert_eq!(r.source, LogLevelSource::Toml);
+        assert!(r.skipped_directives.is_empty());
+    }
+
+    #[test]
+    fn log_level_blank_rust_log_falls_through_to_toml() {
+        let r = resolve_desktop_log_level(Some(""), Some("debug"));
+        assert_eq!(r.level, LogLevel::Debug);
+        assert_eq!(r.source, LogLevelSource::Toml);
+        assert!(r.skipped_directives.is_empty(), "blank tier is not a skip");
+    }
+
+    #[test]
+    fn log_level_whitespace_only_rust_log_falls_through() {
+        let r = resolve_desktop_log_level(Some("   "), Some("debug"));
+        assert_eq!(r.level, LogLevel::Debug);
+        assert_eq!(r.source, LogLevelSource::Toml);
+        assert!(r.skipped_directives.is_empty());
+    }
+
+    #[test]
+    fn log_level_none_tiers_fall_through_to_default() {
+        let r = resolve_desktop_log_level(None, None);
+        assert_eq!(r.level, LogLevel::Info);
+        assert_eq!(r.source, LogLevelSource::Default);
+        assert!(r.skipped_directives.is_empty());
+    }
+
+    #[test]
+    fn log_level_directive_in_rust_log_is_skipped_and_toml_wins() {
+        // The motivating case: RUST_LOG carries a filter directive, not a
+        // plain level, so it cannot be used by the shell's single-level
+        // logger — it's recorded as skipped and the ladder falls through.
+        let r = resolve_desktop_log_level(Some("sync=debug"), Some("warn"));
+        assert_eq!(r.level, LogLevel::Warn);
+        assert_eq!(r.source, LogLevelSource::Toml);
+        assert_eq!(r.skipped_directives.len(), 1);
+        assert_eq!(r.skipped_directives[0].0, LogLevelSource::RustLog);
+        assert_eq!(r.skipped_directives[0].1, "sync=debug");
+    }
+
+    #[test]
+    fn log_level_directive_in_rust_log_trimmed_before_recording() {
+        let r = resolve_desktop_log_level(Some("  sync=debug,info  "), None);
+        assert_eq!(r.skipped_directives[0].1, "sync=debug,info");
+    }
+
+    #[test]
+    fn log_level_both_tiers_skipped_falls_through_to_default() {
+        let r = resolve_desktop_log_level(Some("sync=debug"), Some("http=trace"));
+        assert_eq!(r.level, LogLevel::Info);
+        assert_eq!(r.source, LogLevelSource::Default);
+        assert_eq!(r.skipped_directives.len(), 2);
+        assert_eq!(r.skipped_directives[0].0, LogLevelSource::RustLog);
+        assert_eq!(r.skipped_directives[0].1, "sync=debug");
+        assert_eq!(r.skipped_directives[1].0, LogLevelSource::Toml);
+        assert_eq!(r.skipped_directives[1].1, "http=trace");
+    }
+
+    #[test]
+    fn log_level_off_is_a_valid_level() {
+        let r = resolve_desktop_log_level(Some("off"), None);
+        assert_eq!(r.level, LogLevel::Off);
+        assert_eq!(r.source, LogLevelSource::RustLog);
+        assert!(r.skipped_directives.is_empty());
     }
 }

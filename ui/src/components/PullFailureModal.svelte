@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { trapFocus } from '../lib/focus-trap';
+  import { modalLayer } from '../lib/modal-stack.svelte';
   import type { PullPartial } from '../lib/pull-failure.svelte';
 
   interface Props {
@@ -23,7 +24,6 @@
   let previousFocus: HTMLElement | null = null;
 
   const names = $derived(repos.join(', '));
-  const plural = $derived(repos.length === 1 ? ' is' : 's are');
 
   onMount(() => {
     // Capture focus before we move it. Skip if already on body (e.g. a pull
@@ -64,6 +64,7 @@
   aria-describedby={message ? 'pull-failure-body pull-failure-error' : 'pull-failure-body'}
   tabindex="-1"
   use:trapFocus
+  use:modalLayer={'pull-failure'}
   onkeydown={(e) => {
     // Escape always dismisses. Enter: with no retry action the mapping stays
     // unambiguous single-action dismiss (#228 decision 4); with a "Retry pull"
@@ -88,7 +89,7 @@
       {#if partial}
         Pulled partially from <span class="em">{names}</span>: applied {partial.appliedMappings.toLocaleString('en-US')} mappings from {partial.appliedFiles.toLocaleString('en-US')} files, then failed after {partial.windowsDone}/{partial.windowsTotal} windows. Retry to resume from where it stopped.
       {:else}
-        Could not pull from <span class="em">{names}</span>. The repo{plural} still configured, but this pull returned nothing from it.
+        Could not pull from <span class="em">{names}</span>. Check the address in Settings, then try again.
       {/if}
     {:else}
       {#if partial}
@@ -100,8 +101,11 @@
   </p>
 
   <!-- Show the daemon's error string verbatim and selectable — the only text
-       that distinguishes "auth expired" from "connection refused" (#228 decision 4). -->
+       that distinguishes "auth expired" from "connection refused" (#228 decision 4).
+       Labeled "Details" and placed below the plain-cause sentence above so it
+       reads as supplementary, not the primary message (copy audit, 2026-09). -->
   {#if message}
+    <p class="details-label">Details</p>
     <p class="error-text" id="pull-failure-error">{message}</p>
   {/if}
 
@@ -199,6 +203,13 @@
   .btn-cta:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
+  }
+  .details-label {
+    margin: 0 0 -6px;
+    font: 600 10px/1 var(--mono);
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--text-faint);
   }
   .error-text {
     margin: 0;

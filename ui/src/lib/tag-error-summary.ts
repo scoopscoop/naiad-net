@@ -13,7 +13,7 @@
  *  event), so the single walk is off the streaming hot path. */
 
 export interface ErrorGroup {
-  /** The shared error message (or 'Unknown error' when a row carried none). */
+  /** The shared error message (or the FALLBACK text when a row carried none). */
   message: string;
   /** How many errored rows reported this message. */
   count: number;
@@ -34,7 +34,7 @@ interface RowLike {
   error?: string;
 }
 
-const FALLBACK = 'Unknown error';
+const FALLBACK = 'No error message was recorded';
 
 /** Collapse whitespace and trim so trivially-different renderings of the same
  *  message (a stray newline, doubled spaces) group together. Exported so the
